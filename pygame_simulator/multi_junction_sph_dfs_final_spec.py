@@ -127,7 +127,7 @@ GUARD_LATERAL_COVERAGE_BINS = 9
 GUARD_READINESS_LOG_PERIOD = 10
 GUARD_EDGE_SEAL_MARGIN_RATIO = 0.25
 GUARD_LATERAL_OVERLAP_RATIO = 0.90
-PROVISIONAL_WALL_SETTLED_RATIO = 0.95
+PROVISIONAL_WALL_SETTLED_RATIO = 1.00
 PROVISIONAL_WALL_STABILITY_DWELL = 0.18
 JUNCTION_ARRIVAL_RATIO_THRESHOLD = 0.45
 ANCHOR_ENTRANCE_STOP_TOLERANCE = 80.0
@@ -5431,7 +5431,7 @@ def configure_multi_test_geometry(
             return "J1_JUNCTION"
 
         if j1_up_rect.collidepoint(point):
-            return "J1_UP"
+            return "J1_UP"d
 
         if j1_down_rect.collidepoint(point):
             return "J1_DOWN"
@@ -10343,6 +10343,7 @@ def build_guard_entry_waypoints(
     geometry: ProvisionalGuardGeometry,
     slot: pygame.Vector2,
     slot_index: int | None = None,
+    start_position: pygame.Vector2 | None = None,
 ) -> list[pygame.Vector2]:
     """Build a collision-aware, lane-preserving path into one Guard slot.
 
@@ -10486,43 +10487,217 @@ def build_guard_entry_waypoints(
 
     waypoints: list[pygame.Vector2] = []
 
-    for waypoint in (
-        lane_join,
-        approach,
-        inside,
-        slot.copy(),
-    ):
-        if physical.is_walkable(
-            waypoint,
+    def segment_walkable(
+        start: pygame.Vector2,
+        end: pygame.Vector2,
+    ) -> bool:
+        """Check the whole Guard path segment, not only its endpoint."""
+
+        distance = start.distance_to(end)
+
+        if distance <= physical.EPSILON:
+            return True
+
+        sample_step = max(
+            0.75 * physical.ROBOT_RADIUS,
+            0.5,
+        )
+
+        sample_count = max(
+            1,
+            int(math.ceil(distance / sample_step)),
+        )
+
+        for sample_index in range(1, sample_count + 1):
+            alpha = sample_index / sample_count
+
+            point = start.lerp(
+                end,
+                alpha,
+            )
+
+            if not physical.is_walkable(
+                point,
+                physical.ROBOT_RADIUS,
+            ):
+                return False
+
+        return True
+
+
+    def append_waypoint(
+        point: pygame.Vector2,
+    ) -> None:
+
+        if not physical.is_walkable(
+            point,
             physical.ROBOT_RADIUS,
         ):
-            if (
-                not waypoints
-                or waypoint.distance_squared_to(
-                    waypoints[-1]
-                )
-                > physical.EPSILON
-            ):
-                waypoints.append(
-                    waypoint.copy()
-                )
+            return
+
+        if (
+            waypoints
+            and waypoints[-1].distance_squared_to(
+                point
+            )
+            <= physical.EPSILON
+        ):
+            return
+
+        waypoints.append(
+            point.copy()
+        )
+
+
+    # -------------------------------------------------
+    # A Guard can be selected close to a concave
+    # Junction corner.  Although lane_join itself is
+    # walkable, a direct diagonal segment from the
+    # robot's current pose can cut through the wall.
+    #
+    # Guard placement is the only localization-allowed
+    # stage, so use the actual selected Guard pose here
+    # only to construct a physically valid ingress path.
+    # -------------------------------------------------
+    if (
+        start_position is not None
+        and not segment_walkable(
+            start_position,
+            lane_join,
+        )
+    ):
+        # Move first into the Junction-side axial level
+        # while preserving the robot's current lateral
+        # coordinate in this Branch-local frame.
+        start_delta = (
+            start_position
+            - center
+        )
+
+        start_lateral = float(
+            start_delta.dot(normal)
+        )
+
+        corner_clearance = max(
+            3.0 * physical.ROBOT_RADIUS,
+            0.08 * mouth_span,
+        )
+
+        safe_lateral = float(
+            np.clip(
+                start_lateral,
+                -crossing_half_width
+                + corner_clearance,
+                crossing_half_width
+                - corner_clearance,
+            )
+        )
+
+        junction_ingress = (
+            center
+            - tangent * lane_join_backoff
+            + normal * safe_lateral
+        )
+
+        if (
+            physical.is_walkable(
+                junction_ingress,
+                physical.ROBOT_RADIUS,
+            )
+            and segment_walkable(
+                start_position,
+                junction_ingress,
+            )
+        ):
+            append_waypoint(
+                junction_ingress
+            )
+
+    append_waypoint(
+        lane_join
+    )
+
+    append_waypoint(
+        approach
+    )
+
+    append_waypoint(
+        inside
+    )
+
+    append_waypoint(
+        slot
+    )
 
     if not waypoints:
-        waypoints.append(
-            slot.copy()
-        )
-    elif (
-        waypoints[-1]
-        .distance_squared_to(slot)
-        > physical.EPSILON
-    ):
-        waypoints.append(
-            slot.copy()
+        raise RuntimeError(
+            "Guard waypoint construction produced no "
+            "walkable waypoint"
         )
 
-    return waypoints
+    return waypoints    
 
 
+
+
+
+def guard_entry_path_is_walkable(
+    physical: types.ModuleType,
+    start: pygame.Vector2,
+    waypoints: Sequence[pygame.Vector2],
+    radius: float,
+) -> bool:
+    """Check every physical segment of a Guard placement route.
+
+    Guard selection/placement is the only localization-allowed stage.
+    A waypoint being walkable is not sufficient: the straight segment
+    from the robot to that waypoint must also remain inside free space.
+    """
+
+    current = start.copy()
+
+    sample_step = max(
+        0.5,
+        0.5 * float(radius),
+    )
+
+    for target in waypoints:
+
+        delta = target - current
+        distance = delta.length()
+
+        if distance <= physical.EPSILON:
+            current = target.copy()
+            continue
+
+        sample_count = max(
+            1,
+            int(math.ceil(distance / sample_step)),
+        )
+
+        for sample_index in range(
+            1,
+            sample_count + 1,
+        ):
+            alpha = (
+                sample_index
+                / sample_count
+            )
+
+            probe = (
+                current
+                + delta * alpha
+            )
+
+            if not physical.is_walkable(
+                probe,
+                radius,
+            ):
+                return False
+
+        current = target.copy()
+
+    return True
 
 
 def compute_full_guard_slot_assignment(
@@ -10736,11 +10911,12 @@ def activate_guard_cohort(
         before = robot.position.copy()
         robot.role = "JUNCTION_GUARD"
         robot.integration_guard_waypoints = build_guard_entry_waypoints(
-            physical,
-            geometry,
-            slot,
-            slot_index,
-        )
+                physical,
+                geometry,
+                slot,
+                slot_index,
+                start_position=robot.position.copy(),
+            )
         robot.integration_guard_final_anchor = slot.copy()
         robot.integration_guard_slot_index = slot_index
         robot.junction_guard_anchor = (
@@ -10938,6 +11114,39 @@ def update_guard_readiness_and_activation(
 
             slot = geometry.slots[slot_index]
 
+            slot_waypoints = (
+                build_guard_entry_waypoints(
+                    physical,
+                    geometry,
+                    slot,
+                    slot_index,
+                )
+            )
+
+            feasible_available = [
+                candidate
+                for candidate in available
+                if guard_entry_path_is_walkable(
+                    physical,
+                    candidate.position,
+                    slot_waypoints,
+                    candidate.radius,
+                )
+            ]
+
+            if not feasible_available:
+                if frame % 20 == 0:
+                    print(
+                        "[GuardRouteBlocked] "
+                        f"uid={geometry.provisional_uid} "
+                        f"slot={slot_index} "
+                        f"layer="
+                        f"{slot_index // geometry.columns} "
+                        f"candidates={len(available)} "
+                        "feasible=0"
+                    )
+                continue
+
             # -------------------------------------------------
             # Collision-aware WHO -> lane assignment.
             #
@@ -10997,7 +11206,7 @@ def update_guard_readiness_and_activation(
                 )
 
             robot = min(
-                available,
+                feasible_available,
                 key=guard_lane_key,
             )
 
@@ -11006,12 +11215,10 @@ def update_guard_readiness_and_activation(
             # 즉시 Guard로 전환
             robot.role = "JUNCTION_GUARD"
 
-            robot.integration_guard_waypoints = build_guard_entry_waypoints(
-                physical,
-                geometry,
-                slot,
-                slot_index,
-            )
+            robot.integration_guard_waypoints = [
+                waypoint.copy()
+                for waypoint in slot_waypoints
+            ]
 
             robot.integration_guard_final_anchor = (
                 slot.copy()
@@ -12267,19 +12474,32 @@ def evaluate_frontier_dead_end(
     #
     # commanded_velocity is control intent, not a world-position test.
     # ---------------------------------------------------------
-    commanded_speeds = [
-        max(
-            0.0,
-            float(
+    commanded_speeds: list[float] = []
+
+    for robot in frontier_members:
+        intended_forward_speed = getattr(
+            robot,
+            "integration_frontier_intended_forward_speed",
+            None,
+        )
+
+        # Fallback for Frontier implementations that do not
+        # yet provide the explicit pre-safety control intent.
+        if intended_forward_speed is None:
+            intended_forward_speed = float(
                 getattr(
                     robot,
                     "commanded_velocity",
                     pygame.Vector2(),
                 ).dot(tangent)
-            ),
+            )
+
+        commanded_speeds.append(
+            max(
+                0.0,
+                float(intended_forward_speed),
+            )
         )
-        for robot in frontier_members
-    ]
 
     diagnostics.command_forward_speed = (
         float(np.median(commanded_speeds))
@@ -18749,6 +18969,26 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
             maximum_step,
         )
 
+        # -------------------------------------------------
+        # Preserve Frontier CONTROL INTENT before
+        # collision / wall / communication safety clipping.
+        #
+        # Dead-end detection must compare:
+        # intended forward motion vs actual forward motion.
+        # -------------------------------------------------
+        intended_forward_speed = (
+            requested_delta
+            / max(
+                dt,
+                physical.EPSILON,
+            )
+        )
+
+        for member in members:
+            member.integration_frontier_intended_forward_speed = (
+                intended_forward_speed
+            )
+
         frontier_ids = {
             robot.robot_id
             for robot in members
@@ -18773,6 +19013,104 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
             not in frontier_ids
         ]
 
+        def _pair_step_is_safe(
+            member: Any,
+            delta: pygame.Vector2,
+            other: Any,
+            fraction: float,
+        ) -> bool:
+            """Swept collision test for Frontier vs external robot.
+
+            Existing contact/overlap may separate.
+            Deeper penetration and tunneling are forbidden.
+            """
+            other_radius = float(
+                getattr(
+                    other,
+                    "radius",
+                    physical.ROBOT_RADIUS,
+                )
+            )
+
+            minimum_distance = (
+                float(member.radius)
+                + other_radius
+            )
+
+            other_delta = (
+                getattr(
+                    other,
+                    "velocity",
+                    pygame.Vector2(),
+                )
+                * dt
+                * fraction
+            )
+
+            relative_start = (
+                member.position
+                - other.position
+            )
+
+            relative_movement = (
+                delta
+                - other_delta
+            )
+
+            c = (
+                relative_start.length_squared()
+                - minimum_distance
+                * minimum_distance
+            )
+
+            # Already touching/overlapping:
+            # allow motion that maintains or increases separation.
+            if c <= 0.0:
+                return (
+                    relative_start.dot(
+                        relative_movement
+                    )
+                    >= -physical.EPSILON
+                )
+
+            a = (
+                relative_movement
+                .length_squared()
+            )
+
+            if a <= physical.EPSILON:
+                return True
+
+            b = (
+                2.0
+                * relative_start.dot(
+                    relative_movement
+                )
+            )
+
+            discriminant = (
+                b * b
+                - 4.0 * a * c
+            )
+
+            if discriminant < 0.0:
+                return True
+
+            hit_alpha = (
+                -b
+                - math.sqrt(
+                    discriminant
+                )
+            ) / (
+                2.0 * a
+            )
+
+            return not (
+                0.0
+                <= hit_alpha
+                <= 1.0
+            )
+
         def group_step_is_safe(
             fraction: float,
         ) -> bool:
@@ -18796,39 +19134,17 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
                 ):
                     return False
 
-                # Physical robot collision is checked group-wide.
+                # Universal robot-body collision for the whole rigid wall.
+                #
+                # Existing touching pairs are allowed to separate.
+                # No pair may move deeper into overlap or tunnel through
+                # another robot during the common Frontier step.
                 for other in external_robots:
-                    other_radius = float(
-                        getattr(
-                            other,
-                            "radius",
-                            physical.ROBOT_RADIUS,
-                        )
-                    )
-
-                    other_candidate = (
-                        other.position
-                        + getattr(
-                            other,
-                            "velocity",
-                            pygame.Vector2(),
-                        )
-                        * dt
-                        * fraction
-                    )
-
-                    minimum_distance = (
-                        float(member.radius)
-                        + other_radius
-                    )
-
-                    if (
-                        candidate
-                        .distance_squared_to(
-                            other_candidate
-                        )
-                        < minimum_distance
-                        * minimum_distance
+                    if not _pair_step_is_safe(
+                        member,
+                        delta,
+                        other,
+                        fraction,
                     ):
                         return False
 
@@ -18898,6 +19214,260 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
                     high = middle
 
             safe_fraction = low
+
+                # DEBUG ONLY:
+        # When the common Frontier step collapses to almost zero,
+        # identify which physical constraint rejects even a tiny
+        # positive forward step.
+        if (
+            requested_delta > physical.EPSILON
+            and safe_fraction < 0.001
+            and frame % 10 == 0
+        ):
+            probe_fraction = 1.0 / 4096.0
+
+            probe_delta = (
+                tangent
+                * requested_delta
+                * probe_fraction
+            )
+            debug_normal = pygame.Vector2(
+                -tangent.y,
+                tangent.x,
+            )
+
+            if (
+                debug_normal.length_squared()
+                > physical.EPSILON
+            ):
+                debug_normal = (
+                    debug_normal.normalize()
+                )
+
+            frontier_centroid = (
+                pygame.Vector2()
+            )
+
+            for debug_member in members:
+                frontier_centroid += (
+                    debug_member.position
+                )
+
+            frontier_centroid /= max(
+                len(members),
+                1,
+            )
+
+            walkable_details: list[dict] = []
+
+            walkable_blockers: list[int] = []
+            robot_blockers: list[
+                tuple[int, int, str]
+            ] = []
+            comm_blockers: list[
+                tuple[int, int, float]
+            ] = []
+
+            for member in members:
+                candidate = (
+                    member.position
+                    + probe_delta
+                )
+
+                candidate_walkable = (
+                    physical.is_walkable(
+                        candidate,
+                        member.radius,
+                    )
+                )
+
+                if not candidate_walkable:
+                    walkable_blockers.append(
+                        member.robot_id
+                    )
+
+                    relative_to_group = (
+                        member.position
+                        - frontier_centroid
+                    )
+
+                    diagnostic_step = max(
+                        0.05,
+                        float(member.radius)
+                        * 0.10,
+                    )
+
+                    walkable_details.append(
+                        {
+                            "id": member.robot_id,
+                            "pos": (
+                                round(
+                                    float(
+                                        member.position.x
+                                    ),
+                                    3,
+                                ),
+                                round(
+                                    float(
+                                        member.position.y
+                                    ),
+                                    3,
+                                ),
+                            ),
+                            "current": (
+                                physical.is_walkable(
+                                    member.position,
+                                    member.radius,
+                                )
+                            ),
+                            "fwd": (
+                                physical.is_walkable(
+                                    member.position
+                                    + tangent
+                                    * diagnostic_step,
+                                    member.radius,
+                                )
+                            ),
+                            "back": (
+                                physical.is_walkable(
+                                    member.position
+                                    - tangent
+                                    * diagnostic_step,
+                                    member.radius,
+                                )
+                            ),
+                            "lat_plus": (
+                                physical.is_walkable(
+                                    member.position
+                                    + debug_normal
+                                    * diagnostic_step,
+                                    member.radius,
+                                )
+                            ),
+                            "lat_minus": (
+                                physical.is_walkable(
+                                    member.position
+                                    - debug_normal
+                                    * diagnostic_step,
+                                    member.radius,
+                                )
+                            ),
+                            "rel_axial": round(
+                                float(
+                                    relative_to_group.dot(
+                                        tangent
+                                    )
+                                ),
+                                3,
+                            ),
+                            "rel_lateral": round(
+                                float(
+                                    relative_to_group.dot(
+                                        debug_normal
+                                    )
+                                ),
+                                3,
+                            ),
+                        }
+                    )
+
+                for other in external_robots:
+                    if not _pair_step_is_safe(
+                        member,
+                        probe_delta,
+                        other,
+                        probe_fraction,
+                    ):
+                        robot_blockers.append(
+                            (
+                                member.robot_id,
+                                other.robot_id,
+                                str(
+                                    getattr(
+                                        other,
+                                        "role",
+                                        "?",
+                                    )
+                                ),
+                            )
+                        )
+                        break
+
+                parent = getattr(
+                    member,
+                    "comm_parent",
+                    None,
+                )
+
+                if (
+                    parent is not None
+                    and getattr(
+                        member,
+                        "connected_to_base",
+                        False,
+                    )
+                ):
+                    parent_candidate = (
+                        parent.position
+                        + probe_delta
+                        if getattr(
+                            parent,
+                            "robot_id",
+                            None,
+                        )
+                        in frontier_ids
+                        else parent.position
+                    )
+
+                    parent_distance = (
+                        candidate.distance_to(
+                            parent_candidate
+                        )
+                    )
+
+                    if (
+                        parent_distance
+                        > hard_limit
+                    ):
+                        comm_blockers.append(
+                            (
+                                member.robot_id,
+                                int(
+                                    getattr(
+                                        parent,
+                                        "robot_id",
+                                        -1,
+                                    )
+                                ),
+                                float(
+                                    parent_distance
+                                ),
+                            )
+                        )
+
+            print(
+                "[FrontierRigidBlockReason] "
+                f"frame={frame} "
+                f"branch={branch} "
+                f"probe_delta="
+                f"{probe_delta.length():.6f} "
+                f"walkable="
+                f"{len(walkable_blockers)} "
+                f"walkable_ids="
+                f"{walkable_blockers[:8]} "
+                f"walkable_details="
+                f"{walkable_details[:3]} "
+                f"robot="
+                f"{len(robot_blockers)} "
+                f"robot_pairs="
+                f"{robot_blockers[:5]} "
+                f"comm="
+                f"{len(comm_blockers)} "
+                f"comm_pairs="
+                f"{comm_blockers[:5]} "
+                f"hard_limit="
+                f"{hard_limit:.3f}"
+            )
 
         actual_delta = (
             requested_delta
@@ -26780,6 +27350,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     robot.position.copy()
                 )
 
+                debug_guard_motion = (
+                    robot.role == "JUNCTION_GUARD"
+                    and robot.junction_guard_anchor is not None
+                    and robot.position.distance_to(
+                        robot.junction_guard_anchor
+                    )
+                    > physical.JUNCTION_GUARD_POSITION_TOLERANCE
+                    and frame_count % 20 == 0
+                )
+
+                debug_guard_target = (
+                    robot.junction_guard_anchor.copy()
+                    if debug_guard_motion
+                    else None
+                )
+
+                debug_guard_error_before = (
+                    robot.position.distance_to(
+                        debug_guard_target
+                    )
+                    if debug_guard_target is not None
+                    else 0.0
+                )
+
                 robot.update(
                     dt
                 )
@@ -26787,6 +27381,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 proposed_position = (
                     robot.position.copy()
                 )
+                if debug_guard_motion:
+                    debug_guard_after_update = (
+                        proposed_position.copy()
+                    )
 
                 limited_position = (
                     physical
@@ -26797,6 +27395,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                         dt,
                     )
                 )
+
+                if debug_guard_motion:
+                    print(
+                        "[GuardMotionAudit] "
+                        f"frame={frame_count} "
+                        f"id={robot.robot_id} "
+                        f"layer={robot.junction_guard_layer} "
+                        f"slot="
+                        f"{getattr(robot, 'integration_guard_slot_index', -1)} "
+                        f"error_before="
+                        f"{debug_guard_error_before:.3f} "
+                        f"robot_update_step="
+                        f"{debug_guard_after_update.distance_to(before_update):.6f} "
+                        f"collision_limited_step="
+                        f"{limited_position.distance_to(before_update):.6f} "
+                        f"collision_changed="
+                        f"{limited_position.distance_squared_to(debug_guard_after_update) > 1.0e-12} "
+                        f"target="
+                        f"({debug_guard_target.x:.3f},"
+                        f"{debug_guard_target.y:.3f}) "
+                        f"before="
+                        f"({before_update.x:.3f},"
+                        f"{before_update.y:.3f}) "
+                        f"after_update="
+                        f"({debug_guard_after_update.x:.3f},"
+                        f"{debug_guard_after_update.y:.3f})"
+                    )
+
 
                 if (
                     limited_position

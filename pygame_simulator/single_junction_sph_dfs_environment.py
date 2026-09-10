@@ -1227,7 +1227,7 @@ LOCAL_GUARD_LATERAL_RECRUIT_MARGIN = max(
     SAFE_RADIUS,
 )
 LOCAL_GUARD_ORTHOGONAL_EPSILON = 1.0e-5
-JUNCTION_GUARD_MOVE_SPEED = 46.0 * MOTION_SPEED_MULTIPLIER
+JUNCTION_GUARD_MOVE_SPEED = 65.0 * MOTION_SPEED_MULTIPLIER
 JUNCTION_GUARD_POSITION_TOLERANCE = 3.0 * MAP_SCALE
 JUNCTION_GUARD_FORM_DWELL = 0.10
 JUNCTION_GUARD_FORM_TIMEOUT = 1.50
@@ -2116,22 +2116,20 @@ class Robot:
             return
 
         if self.role == "JUNCTION_GUARD" and self.junction_guard_anchor is not None:
-            error = self.junction_guard_anchor - self.position
-            step = JUNCTION_GUARD_MOVE_SPEED * dt
-            next_position = (
-                self.junction_guard_anchor.copy()
-                if error.length() <= step
-                else self.position + error.normalize() * step
-            ) if error.length_squared() > EPSILON else self.position.copy()
-            # During initial full-Guard formation, the assigned local group is
-            # the connectivity structure.  A transient global comm_parent can
-            # point behind a moving row and permanently clamp an otherwise
-            # walkable anchor.  Apply this consistently to every layer of a
-            # thick wall; rows are already released sequentially by the LiDAR
-            # adapter, deepest first.
-            if not (
+            error = (
+                self.junction_guard_anchor
+                - self.position
+            )
+
+            step = (
+                JUNCTION_GUARD_MOVE_SPEED
+                * dt
+            )
+
+            guard_placement_active = (
                 (
-                    phase == SimulationPhase.FORM_JUNCTION_GUARDS
+                    phase
+                    == SimulationPhase.FORM_JUNCTION_GUARDS
                     or globals().get(
                         "integration_provisional_guard_active",
                         False,
@@ -2139,18 +2137,141 @@ class Robot:
                 )
                 and pending_branch_start is None
                 and self.junction_guard_layer >= 0
+            )
+
+            if (
+                error.length_squared()
+                > EPSILON
             ):
-                next_position = limit_communication_proposed_position(
-                    self,
-                    next_position,
-                    old_position,
+                next_position = (
+                    self.junction_guard_anchor.copy()
+                    if error.length() <= step
+                    else (
+                        self.position
+                        + error.normalize() * step
+                    )
                 )
-            if is_walkable(next_position, self.radius):
-                self.position = next_position
-            self.velocity.update(0.0, 0.0)
-            self.acceleration.update(0.0, 0.0)
-            self.filtered_acceleration.update(0.0, 0.0)
-            self.previous_position = old_position
+            else:
+                next_position = (
+                    self.position.copy()
+                )
+
+            # -------------------------------------------------
+            # Outside Guard placement, retain the original
+            # communication safety constraint.
+            # -------------------------------------------------
+            if not guard_placement_active:
+                next_position = (
+                    limit_communication_proposed_position(
+                        self,
+                        next_position,
+                        old_position,
+                    )
+                )
+
+            # -------------------------------------------------
+            # Normal case:
+            # direct Guard motion is physically walkable.
+            # -------------------------------------------------
+            if is_walkable(
+                next_position,
+                self.radius,
+            ):
+                self.position = (
+                    next_position
+                )
+
+            # -------------------------------------------------
+            # Guard-placement-only corner fallback.
+            #
+            # A straight diagonal step can become blocked at a
+            # concave Junction corner even when both the current
+            # position and the target waypoint are individually
+            # walkable.
+            #
+            # Guard selection/placement is the only localization-
+            # allowed stage, so try one-axis physical microsteps
+            # without teleporting or crossing a wall.
+            # -------------------------------------------------
+            elif (
+                guard_placement_active
+                and error.length_squared()
+                > EPSILON
+            ):
+                fallback_candidates = []
+
+                x_step = float(
+                    clamp(
+                        error.x,
+                        -step,
+                        step,
+                    )
+                )
+
+                if abs(x_step) > EPSILON:
+                    x_candidate = pygame.Vector2(
+                        self.position.x + x_step,
+                        self.position.y,
+                    )
+
+                    if is_walkable(
+                        x_candidate,
+                        self.radius,
+                    ):
+                        fallback_candidates.append(
+                            x_candidate
+                        )
+
+                y_step = float(
+                    clamp(
+                        error.y,
+                        -step,
+                        step,
+                    )
+                )
+
+                if abs(y_step) > EPSILON:
+                    y_candidate = pygame.Vector2(
+                        self.position.x,
+                        self.position.y + y_step,
+                    )
+
+                    if is_walkable(
+                        y_candidate,
+                        self.radius,
+                    ):
+                        fallback_candidates.append(
+                            y_candidate
+                        )
+
+                if fallback_candidates:
+                    self.position = min(
+                        fallback_candidates,
+                        key=lambda candidate:
+                            candidate.distance_squared_to(
+                                self.junction_guard_anchor
+                            ),
+                    )
+
+            self.velocity.update(
+                0.0,
+                0.0,
+            )
+
+            self.acceleration.update(
+                0.0,
+                0.0,
+            )
+
+            self.filtered_acceleration.update(
+                0.0,
+                0.0,
+            )
+
+            self.previous_position = (
+                old_position
+            )
+
             self._record_motion()
             return
 
