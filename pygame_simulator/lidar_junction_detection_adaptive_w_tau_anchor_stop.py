@@ -1045,6 +1045,531 @@ def _refine_boundary_from_gradient(
 def _positive_ccw_width(start_angle: float, end_angle: float) -> float:
     return float((end_angle - start_angle) % 360.0)
 
+def _strong_gradient_edges(
+    gradient: np.ndarray,
+    threshold: float,
+    *,
+    positive: bool,
+) -> list[int]:
+    """Return one strongest edge index from each threshold-crossing run."""
+
+    mask = (
+        gradient >= threshold
+        if positive
+        else gradient <= -threshold
+    )
+
+    edges: list[int] = []
+
+    for run in _circular_runs(mask, value=True):
+        if positive:
+            index = int(
+                run[
+                    np.argmax(
+                        gradient[run]
+                    )
+                ]
+            )
+        else:
+            index = int(
+                run[
+                    np.argmin(
+                        gradient[run]
+                    )
+                ]
+            )
+
+        edges.append(index)
+
+    return sorted(edges)
+
+def detect_wall_edge_candidates(
+    angles_deg: Sequence[float],
+    ranges: Sequence[float],
+    *,
+    smoothing_window_size: int = 5,
+    gradient_threshold: Optional[float] = None,
+    gradient_mad_scale: float = 4.0,
+    min_gradient_threshold: float = 0.05,
+    min_candidate_width_deg: float = 5.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Detect wall-discontinuity pairs only.
+
+    No Opening threshold T is used here.
+    """
+
+    angles, raw, angular_steps = _validate_circular_scan(
+        angles_deg,
+        ranges,
+    )
+
+    smoothed = smooth_ranges(
+        raw,
+        smoothing_window_size,
+    )
+
+    boundary_angles, gradient = circular_range_gradient(
+        angles,
+        smoothed,
+    )
+
+    grad_threshold = (
+        float(gradient_threshold)
+        if gradient_threshold is not None
+        else _automatic_gradient_threshold(
+            gradient,
+            gradient_mad_scale,
+            min_gradient_threshold,
+        )
+    )
+
+    rising_edges = _strong_gradient_edges(
+        gradient,
+        grad_threshold,
+        positive=True,
+    )
+
+    falling_edges = _strong_gradient_edges(
+        gradient,
+        grad_threshold,
+        positive=False,
+    )
+
+    n = len(angles)
+
+    candidates: list[dict[str, Any]] = []
+
+    # =====================================================
+    # Pair wall discontinuities by their circular order.
+    #
+    # A valid candidate must appear as:
+    #
+    #     positive gradient  -> candidate interior
+    #                        -> negative gradient
+    #
+    # If another positive edge appears before a negative
+    # edge, the earlier positive edge is not paired across
+    # the whole scan.
+    # =====================================================
+
+    events: list[tuple[int, int]] = [
+        (int(index), +1)
+        for index in rising_edges
+    ] + [
+        (int(index), -1)
+        for index in falling_edges
+    ]
+
+    events.sort(
+        key=lambda item: item[0]
+    )
+
+    if events:
+
+        for event_order, (start_edge, sign) in enumerate(events):
+
+            # Candidate must start at a positive discontinuity.
+            if sign != +1:
+                continue
+
+            next_order = (
+                event_order + 1
+            ) % len(events)
+
+            end_edge, next_sign = events[next_order]
+
+            # -------------------------------------------------
+            # IMPORTANT:
+            # Only pair this rising edge when the immediately
+            # following significant discontinuity is negative.
+            #
+            # Example:
+            #
+            #   +  +  -
+            #
+            # The first '+' is discarded.
+            # The second '+' pairs with '-'.
+            #
+            # This prevents a rising edge from jumping across
+            # an already matched edge and creating a 200+ deg
+            # false candidate.
+            # -------------------------------------------------
+            if next_sign != -1:
+                continue
+
+            forward_steps = (
+                end_edge - start_edge
+            ) % n
+
+            if forward_steps <= 0:
+                continue
+
+            start_angle = float(
+                boundary_angles[start_edge]
+            )
+
+            end_angle = float(
+                boundary_angles[end_edge]
+            )
+
+            width_deg = _positive_ccw_width(
+                start_angle,
+                end_angle,
+            )
+
+            if width_deg < min_candidate_width_deg:
+                continue
+
+            # gradient[k] lies between ray k and ray k+1.
+            #
+            # Rising edge:
+            #   ray k     = wall side
+            #   ray k + 1 = candidate interior
+            #
+            # Falling edge:
+            #   ray k     = candidate interior
+            #   ray k + 1 = wall side
+
+            e_wall_ray_index = int(
+                start_edge
+            )
+
+            c_wall_ray_index = int(
+                (end_edge + 1) % n
+            )
+
+            interior_start = (
+                start_edge + 1
+            ) % n
+
+            interior_end = int(
+                end_edge
+            )
+
+            if interior_start <= interior_end:
+
+                interior_indices = np.arange(
+                    interior_start,
+                    interior_end + 1,
+                    dtype=int,
+                )
+
+            else:
+
+                interior_indices = np.concatenate(
+                    (
+                        np.arange(
+                            interior_start,
+                            n,
+                            dtype=int,
+                        ),
+                        np.arange(
+                            0,
+                            interior_end + 1,
+                            dtype=int,
+                        ),
+                    )
+                )
+
+            candidates.append(
+                {
+                    "start_edge_index":
+                        int(start_edge),
+
+                    "end_edge_index":
+                        int(end_edge),
+
+                    "e_wall_ray_index":
+                        e_wall_ray_index,
+
+                    "c_wall_ray_index":
+                        c_wall_ray_index,
+
+                    "start_angle":
+                        float(start_angle),
+
+                    "end_angle":
+                        float(end_angle),
+
+                    "width_deg":
+                        float(width_deg),
+
+                    "interior_indices":
+                        interior_indices,
+                }
+            )
+
+    return candidates, {
+        "smoothed_ranges": smoothed,
+        "angular_steps": angular_steps,
+        "boundary_angles": boundary_angles,
+        "gradient": gradient,
+        "gradient_threshold": grad_threshold,
+        "rising_edges": rising_edges,
+        "falling_edges": falling_edges,
+    }
+
+
+def lidar_polar_to_local(
+    range_value: float,
+    bearing_deg: float,
+) -> np.ndarray:
+    """Convert one LiDAR range-bearing sample to Anchor-local xy."""
+
+    phi = math.radians(
+        float(bearing_deg)
+    )
+
+    return np.array(
+        [
+            float(range_value) * math.cos(phi),
+            float(range_value) * math.sin(phi),
+        ],
+        dtype=float,
+    )
+
+def candidate_center_direction_local(
+    candidate: dict[str, Any],
+) -> tuple[float, np.ndarray]:
+    """
+    Return the candidate Branch center bearing and unit direction
+    in the Anchor-local LiDAR frame.
+
+    No Branch angle is predefined.
+    """
+
+    center_angle_deg = float(
+        _normalize_angles(
+            candidate["start_angle"]
+            + 0.5 * candidate["width_deg"]
+        )
+    )
+
+    center_angle_rad = math.radians(
+        center_angle_deg
+    )
+
+    direction = np.array(
+        [
+            math.cos(center_angle_rad),
+            math.sin(center_angle_rad),
+        ],
+        dtype=float,
+    )
+
+    return center_angle_deg, direction
+
+
+def candidate_branch_edges_local(
+    candidate: dict[str, Any],
+    angles_deg: np.ndarray,
+    smoothed_ranges: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """
+    Convert one wall-discontinuity pair into Branch-local
+    left/right wall-edge points.
+
+    Returns:
+        E_left
+        E_right
+        branch_bearing_deg
+        branch_direction
+
+    The left/right labels are determined from the detected
+    Branch direction itself.  No LEFT/RIGHT/UP Branch angle
+    is predefined.
+    """
+
+    start_index = int(
+        candidate["e_wall_ray_index"]
+    )
+
+    end_index = int(
+        candidate["c_wall_ray_index"]
+    )
+
+    start_point = lidar_polar_to_local(
+        smoothed_ranges[start_index],
+        angles_deg[start_index],
+    )
+
+    end_point = lidar_polar_to_local(
+        smoothed_ranges[end_index],
+        angles_deg[end_index],
+    )
+
+    (
+        branch_bearing_deg,
+        branch_direction,
+    ) = candidate_center_direction_local(
+        candidate
+    )
+
+    # Branch-local left direction:
+    #
+    # if forward = (fx, fy),
+    # left = (-fy, fx)
+    branch_left_axis = np.array(
+        [
+            -branch_direction[1],
+            branch_direction[0],
+        ],
+        dtype=float,
+    )
+
+    start_lateral = float(
+        np.dot(
+            start_point,
+            branch_left_axis,
+        )
+    )
+
+    end_lateral = float(
+        np.dot(
+            end_point,
+            branch_left_axis,
+        )
+    )
+
+    if start_lateral >= end_lateral:
+        E_left = start_point
+        E_right = end_point
+    else:
+        E_left = end_point
+        E_right = start_point
+
+    return (
+        E_left,
+        E_right,
+        branch_bearing_deg,
+        branch_direction,
+    )
+
+
+def identify_ingress_candidate_index(
+    candidates: Sequence[dict[str, Any]],
+) -> int | None:
+    """
+    Identify the candidate corresponding to the Branch
+    from which the Anchor entered the current region.
+
+    Anchor-local convention:
+        +x = current approach/forward direction
+        -x = ingress/parent return direction
+
+    The parent candidate is selected by directional alignment,
+    not by a hard-coded Branch angle such as 180 deg.
+    """
+
+    if not candidates:
+        return None
+
+    ingress_direction_local = np.array(
+        [-1.0, 0.0],
+        dtype=float,
+    )
+
+    best_index: int | None = None
+    best_alignment = -math.inf
+
+    for candidate_index, candidate in enumerate(
+        candidates
+    ):
+
+        _, candidate_direction = (
+            candidate_center_direction_local(
+                candidate
+            )
+        )
+
+        alignment = float(
+            np.dot(
+                candidate_direction,
+                ingress_direction_local,
+            )
+        )
+
+        if alignment > best_alignment:
+            best_alignment = alignment
+            best_index = candidate_index
+
+    return best_index
+
+def compute_candidate_geometry(
+    E_left: np.ndarray,
+    E_right: np.ndarray,
+) -> dict[str, float] | None:
+    """
+    Compute the geometry needed by the final
+    candidate-specific adaptive threshold.
+
+    A = (0, 0) in the Anchor-local LiDAR frame.
+
+    For candidate Branch k:
+
+        d_k,L = ||E_k,L - A||
+        d_k,R = ||E_k,R - A||
+
+        d_max,k = max(d_k,L, d_k,R)
+
+    No E=B assumption.
+    No corridor-center assumption.
+    No Branch-angle assumption.
+    No cosine law is required.
+    """
+
+    A = np.zeros(
+        2,
+        dtype=float,
+    )
+
+    d_left = float(
+        np.linalg.norm(
+            E_left - A
+        )
+    )
+
+    d_right = float(
+        np.linalg.norm(
+            E_right - A
+        )
+    )
+
+    branch_width = float(
+        np.linalg.norm(
+            E_right - E_left
+        )
+    )
+
+    if (
+        d_left <= DETECTOR_EPSILON
+        or d_right <= DETECTOR_EPSILON
+        or branch_width <= DETECTOR_EPSILON
+    ):
+        return None
+
+    d_max = float(
+        max(
+            d_left,
+            d_right,
+        )
+    )
+
+    return {
+        "w_k":
+            branch_width,
+
+        "d_left":
+            d_left,
+
+        "d_right":
+            d_right,
+
+        "d_max":
+            d_max,
+    }
+
 
 def _detect_openings_with_diagnostics(
     angles_deg: Sequence[float],
@@ -1813,6 +2338,7 @@ def compute_adaptive_safe_threshold_interval(
     tau: float,
     margin_ratio: float = ADAPTIVE_W_MARGIN_RATIO,
 ) -> tuple[float, float, bool]:
+
     """Use the configured W margin below and noise bound above."""
     if margin_ratio < 0.0:
         raise ValueError("adaptive W margin ratio must be non-negative")
@@ -1821,6 +2347,233 @@ def compute_adaptive_safe_threshold_interval(
     )
     upper_bound = float(max_range - tau)
     return lower_bound, upper_bound, lower_bound < upper_bound
+
+def compute_candidate_adaptive_threshold(
+    d_max: float,
+    max_range: float,
+    tau: float,
+    margin_ratio: float,
+) -> tuple[float, float, bool, float | None]:
+    """
+    Compute the final candidate-specific adaptive threshold.
+
+    Tmin,k = d_max,k * (1 + m)
+
+    Tmax = Rmax - tau
+
+    Valid safe interval:
+
+        Tmin,k < T_k < Tmax
+
+    T_k is fixed to the midpoint of the interval:
+
+        T_k = (Tmin,k + Tmax) / 2
+    """
+
+    if (
+        not math.isfinite(d_max)
+        or d_max <= 0.0
+    ):
+        return (
+            math.nan,
+            math.nan,
+            False,
+            None,
+        )
+
+    if margin_ratio < 0.0:
+        raise ValueError(
+            "candidate threshold margin ratio "
+            "must be non-negative"
+        )
+
+    threshold_min = float(
+        d_max
+        * (1.0 + margin_ratio)
+    )
+
+    threshold_max = float(
+        max_range - tau
+    )
+
+    interval_valid = bool(
+        threshold_min
+        < threshold_max
+    )
+
+    if not interval_valid:
+
+        selected_threshold = None
+
+    else:
+
+        selected_threshold = float(
+            0.5
+            * (
+                threshold_min
+                + threshold_max
+            )
+        )
+
+    return (
+        threshold_min,
+        threshold_max,
+        interval_valid,
+        selected_threshold,
+    )
+
+
+
+def verify_candidate_opening(
+    candidate: dict[str, Any],
+    smoothed_ranges: np.ndarray,
+    angular_steps: np.ndarray,
+    threshold: float | None,
+    min_support_width_deg: float,
+) -> dict[str, Any]:
+    """
+    Verify one wall-edge candidate using only rays inside
+    the candidate E~C angular interval.
+
+    E and C have already been detected from range
+    discontinuities.  Threshold T is used only here,
+    for Opening verification.
+    """
+
+    interior_indices = np.asarray(
+        candidate["interior_indices"],
+        dtype=int,
+    )
+
+    if (
+        threshold is None
+        or interior_indices.size == 0
+    ):
+        return {
+            "confirmed": False,
+            "support_count": 0,
+            "support_width_deg": 0.0,
+            "support_indices": np.array(
+                [],
+                dtype=int,
+            ),
+            "best_run_indices": np.array(
+                [],
+                dtype=int,
+            ),
+        }
+
+    # -------------------------------------------------
+    # Threshold is applied ONLY inside E~C.
+    # It is NOT used to discover E or C.
+    # -------------------------------------------------
+    local_support = (
+        smoothed_ranges[interior_indices]
+        >= float(threshold)
+    )
+
+    support_indices = interior_indices[
+        local_support
+    ]
+
+    # -------------------------------------------------
+    # Find consecutive OPEN-support runs in the
+    # ordered E~C candidate interval.
+    #
+    # Do not circularly connect the two ends here:
+    # they are the physical candidate boundaries.
+    # -------------------------------------------------
+    runs: list[np.ndarray] = []
+
+    run_start: int | None = None
+
+    for local_index, supported in enumerate(
+        local_support
+    ):
+
+        if supported and run_start is None:
+            run_start = local_index
+
+        is_last = (
+            local_index
+            == len(local_support) - 1
+        )
+
+        if run_start is not None and (
+            (not supported)
+            or is_last
+        ):
+
+            if supported and is_last:
+                run_end = local_index
+            else:
+                run_end = local_index - 1
+
+            runs.append(
+                interior_indices[
+                    run_start:run_end + 1
+                ]
+            )
+
+            run_start = None
+
+    # No deep consecutive ray sequence.
+    if not runs:
+        return {
+            "confirmed": False,
+            "support_count": int(
+                support_indices.size
+            ),
+            "support_width_deg": 0.0,
+            "support_indices": support_indices,
+            "best_run_indices": np.array(
+                [],
+                dtype=int,
+            ),
+        }
+
+    # -------------------------------------------------
+    # Measure each consecutive run by angular width,
+    # not merely by number of LiDAR samples.
+    # -------------------------------------------------
+    run_widths = [
+        float(
+            np.sum(
+                angular_steps[run]
+            )
+        )
+        for run in runs
+    ]
+
+    best_run_index = int(
+        np.argmax(run_widths)
+    )
+
+    best_run = runs[
+        best_run_index
+    ]
+
+    best_width_deg = float(
+        run_widths[best_run_index]
+    )
+
+    confirmed = bool(
+        best_width_deg
+        >= min_support_width_deg
+    )
+
+    return {
+        "confirmed": confirmed,
+        "support_count": int(
+            support_indices.size
+        ),
+        "support_width_deg":
+            best_width_deg,
+        "support_indices":
+            support_indices,
+        "best_run_indices":
+            best_run,
+    }
 
 
 def _audit_frozen_detector_defaults() -> dict[str, Any]:
@@ -2107,6 +2860,41 @@ class AdaptiveSession:
             self.config,
             self.rng,
         )
+        edge_candidates, edge_diag = detect_wall_edge_candidates(
+            angles,
+            measured_ranges,
+            smoothing_window_size=self.config.smoothing_window,
+        )
+
+        if edge_candidates:
+
+            edge_pairs = [
+                (
+                    round(
+                        candidate["start_angle"],
+                        1,
+                    ),
+                    round(
+                        candidate["end_angle"],
+                        1,
+                    ),
+                    round(
+                        candidate["width_deg"],
+                        1,
+                    ),
+                )
+                for candidate in edge_candidates
+            ]
+
+            print(
+                "[WallEdgeCandidates] "
+                f"frame={frame} "
+                f"count={len(edge_candidates)} "
+                f"pairs(start,end,width)="
+                f"{edge_pairs}"
+            )
+
+        
         smoothed_for_lateral = smooth_ranges(
             measured_ranges, self.config.smoothing_window
         )
@@ -2116,6 +2904,257 @@ class AdaptiveSession:
             LIDAR_MAX_RANGE,
             window_size=self.config.smoothing_window,
         )
+
+
+        # =====================================================
+        # GENERAL CANDIDATE-BRANCH ADAPTIVE THRESHOLD
+        #
+        # A:
+        #   Mobile LiDAR Anchor
+        #
+        # B/C:
+        #   current +90/-90 deg corridor wall points
+        #
+        # The incoming/Base candidate is excluded first.
+        #
+        # Remaining candidates:
+        #   B1, B2, ..., BN
+        #
+        # Each candidate has:
+        #   E_k,L / E_k,R
+        #
+        # No Branch count, Branch direction, or Branch angle
+        # is predefined.
+        # =====================================================
+
+        candidate_geometry_records: list[
+            dict[str, Any]
+        ] = []
+
+        # -----------------------------------------------------
+        # B and C are current incoming-corridor wall points.
+        # They are NOT assumed equal to any candidate edge.
+        # -----------------------------------------------------
+
+        
+
+        # -----------------------------------------------------
+        # Identify and remove the incoming/Base branch.
+        # It must NOT receive B1/B2/... numbering.
+        # -----------------------------------------------------
+
+        ingress_candidate_index = (
+            identify_ingress_candidate_index(
+                edge_candidates
+            )
+        )
+
+        if ingress_candidate_index is not None:
+
+            ingress_candidate = edge_candidates[
+                ingress_candidate_index
+            ]
+
+            (
+                ingress_bearing,
+                _,
+            ) = candidate_center_direction_local(
+                ingress_candidate
+            )
+
+            print(
+                "[IngressCandidateExcluded] "
+                f"frame={frame} "
+                f"candidate={ingress_candidate_index} "
+                f"bearing={ingress_bearing:.2f}"
+            )
+
+        new_branch_candidates = [
+            (
+                original_index,
+                candidate,
+            )
+            for original_index, candidate
+            in enumerate(edge_candidates)
+            if original_index
+            != ingress_candidate_index
+        ]
+
+        angular_steps = np.asarray(
+            edge_diag["angular_steps"],
+            dtype=float,
+        )
+
+        # -----------------------------------------------------
+        # Number ONLY newly discovered outgoing candidates:
+        #
+        # B1, B2, ..., BN
+        #
+        # Base/Parent is not included.
+        # -----------------------------------------------------
+
+        for (
+            branch_number,
+            (
+                original_candidate_index,
+                candidate,
+            ),
+        ) in enumerate(
+            new_branch_candidates,
+            start=1,
+        ):
+
+            (
+                E_left,
+                E_right,
+                branch_bearing_deg,
+                branch_direction,
+            ) = candidate_branch_edges_local(
+                candidate,
+                angles,
+                smoothed_for_lateral,
+            )
+
+            geometry = compute_candidate_geometry(
+                E_left,
+                E_right,
+            )
+
+            if geometry is None:
+                continue
+
+            (
+                candidate_t_min,
+                candidate_t_max,
+                candidate_interval_valid,
+                candidate_threshold,
+            ) = compute_candidate_adaptive_threshold(
+                geometry["d_max"],
+                LIDAR_MAX_RANGE,
+                self.config.tau,
+                ADAPTIVE_W_MARGIN_RATIO,
+            )
+
+            opening_verification = (
+                verify_candidate_opening(
+                    candidate,
+                    smoothed_for_lateral,
+                    angular_steps,
+                    candidate_threshold,
+                    FROZEN_PARAMETERS[
+                        "min_opening_width_deg"
+                    ],
+                )
+            )
+
+            branch_id = (
+                f"B{branch_number}"
+            )
+
+            candidate_geometry_records.append(
+                {
+                    "branch_id":
+                        branch_id,
+
+                    "original_candidate_index":
+                        original_candidate_index,
+
+                    "candidate":
+                        candidate,
+
+                    "E_left":
+                        E_left,
+
+                    "E_right":
+                        E_right,
+
+                    "branch_bearing_deg":
+                        branch_bearing_deg,
+
+                    "branch_direction":
+                        branch_direction,
+
+                    "w_k":
+                        geometry["w_k"],
+
+                    "d_left":
+                        geometry["d_left"],
+
+                    "d_right":
+                        geometry["d_right"],
+
+                    "d_max":
+                        geometry["d_max"],
+
+                    "threshold_min":
+                        candidate_t_min,
+
+                    "threshold_max":
+                        candidate_t_max,
+
+                    "threshold_interval_valid":
+                        candidate_interval_valid,
+
+                    "threshold":
+                        candidate_threshold,
+
+                    "opening_confirmed":
+                        opening_verification[
+                            "confirmed"
+                        ],
+
+                    "support_count":
+                        opening_verification[
+                            "support_count"
+                        ],
+
+                    "support_width_deg":
+                        opening_verification[
+                            "support_width_deg"
+                        ],
+                }
+            )
+
+            threshold_text = (
+                "INVALID"
+                if candidate_threshold is None
+                else f"{candidate_threshold:.2f}"
+            )
+
+            print(
+                "[CandidateAdaptiveThreshold] "
+                f"frame={frame} "
+                f"branch={branch_id} "
+                f"source_candidate="
+                f"{original_candidate_index} "
+                f"bearing="
+                f"{branch_bearing_deg:.2f} "
+                f"E_L=("
+                f"{E_left[0]:.2f},"
+                f"{E_left[1]:.2f}) "
+                f"E_R=("
+                f"{E_right[0]:.2f},"
+                f"{E_right[1]:.2f}) "
+                f"wk={geometry['w_k']:.2f} "
+                f"dL={geometry['d_left']:.2f} "
+                f"dR={geometry['d_right']:.2f} "
+                f"dmax={geometry['d_max']:.2f} "
+                f"Tmin="
+                f"{candidate_t_min:.2f} "
+                f"Tmax="
+                f"{candidate_t_max:.2f} "
+                f"T={threshold_text} "
+                f"valid="
+                f"{candidate_interval_valid} "
+                f"support_count="
+                f"{opening_verification['support_count']} "
+                f"support_width="
+                f"{opening_verification['support_width_deg']:.2f} "
+                f"opening="
+                f"{opening_verification['confirmed']}"
+            )
+
+
         current_adaptive_w = compute_adaptive_worst_wall_range(
             current_left, current_right
         )
