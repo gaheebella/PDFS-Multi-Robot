@@ -21,16 +21,19 @@ import pygame
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
 PHYSICAL_SOURCE = HERE / "single_junction_sph_dfs_environment.py"
-ADAPTIVE_SOURCE = HERE / "lidar_junction_detection_adaptive_w_tau_anchor_stop.py"
+ADAPTIVE_SOURCE =(
+HERE 
+/"lidar_junction_detection_adaptive_w_tau_anchor_stop_before_geometry.py"
+)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from pygame_simulator import (
-    lidar_junction_detection_adaptive_w_tau_anchor_stop as adaptive,
+    lidar_junction_detection_adaptive_w_tau_anchor_stop_before_geometry as adaptive,
 )
 
 WINDOW_SIZE = (1440, 900)
-ROBOT_MOTION_SPEED_SCALE = 1.5
+ROBOT_MOTION_SPEED_SCALE = 2.5
 MAIN_RECT = pygame.Rect(16, 54, 824, 830)
 PROFILE_RECT = pygame.Rect(870, 72, 540, 410)
 DIAGNOSTIC_RECT = pygame.Rect(870, 506, 540, 370)
@@ -68,10 +71,9 @@ SMOOTHING_WINDOW =5
 ALPHA =0.5 
 NOISE_FRACTION =adaptive .DEFAULT_NOISE_FRACTION 
 TAU =MAX_RANGE *NOISE_FRACTION 
-ADAPTIVE_W_MARGIN_RATIO =0.05 
-STATIONARY_SAMPLE_STRIDE = 6
-STATIONARY_WINDOW = 20
-MIN_PERSISTENT_OBSERVATIONS = 12
+ADAPTIVE_W_MARGIN_RATIO =adaptive .ADAPTIVE_W_MARGIN_RATIO 
+STATIONARY_WINDOW = 120
+MIN_PERSISTENT_OBSERVATIONS = 72
 
 MOVING_PERSISTENCE_WINDOW = 20
 MOVING_MIN_PERSISTENT_OBSERVATIONS = 12
@@ -6348,123 +6350,7 @@ class AdaptivePerception :
         smoothing_window_size =SMOOTHING_WINDOW ,
         )
 
-        edge_candidates ,edge_diag =(
-        adaptive .detect_wall_edge_candidates (
-        self .sensor .angles ,
-        raw ,
-        smoothing_window_size =SMOOTHING_WINDOW ,
-        )
-        )
-
-        if self .frame %5 ==0 :
-            print (
-            "[MainWallEdgeCandidates] "
-            f"frame={self .frame } "
-            f"count={len (edge_candidates )} "
-            f"candidates="
-            f"{[(round (float (c ['start_angle']),1 ),round (float (c ['end_angle']),1 ),round (float (c ['width_deg']),1 ))for c in edge_candidates ]}"
-            )
-
-        angular_steps =np .asarray (
-        edge_diag ["angular_steps"],
-        dtype =float ,
-        )
-
-        ingress_candidate_index =(
-        adaptive .identify_ingress_candidate_index (
-        edge_candidates ,
-        np .array ([-1.0 ,0.0 ],dtype =float ),
-        )
-        )
-
-        outgoing_candidates =[
-        (original_index ,candidate )
-        for original_index ,candidate 
-        in enumerate (edge_candidates )
-        if original_index !=ingress_candidate_index 
-        ]
-
-        if self .frame %5 ==0 :
-            print (
-            "[MainIngressAudit] "
-            f"frame={self .frame } "
-            f"ingress_index={ingress_candidate_index } "
-            f"outgoing_count={len (outgoing_candidates )}"
-            )
-
-        continuation_original_index :int |None =None 
-        continuation_candidates_only =[
-        candidate 
-        for _ ,candidate 
-        in outgoing_candidates 
-        ]
-
-        if self .continuation_reference is None :
-            continuation_local_index =(
-            adaptive .identify_continuation_candidate_index (
-            continuation_candidates_only ,
-            self .continuation_bearing_deg ,
-            )
-            )
-        else :
-            continuation_local_index =(
-            adaptive .associate_candidate_to_reference (
-            continuation_candidates_only ,
-            self .continuation_reference ,
-            ASSOCIATION_TOLERANCE_DEG ,
-            ASSOCIATION_TOLERANCE_DEG ,
-            )
-            )
-
-        if continuation_local_index is not None :
-            (
-            continuation_original_index ,
-            continuation_candidate ,
-            )=outgoing_candidates [
-            continuation_local_index 
-            ]
-            continuation_bearing_deg ,_ =(
-            adaptive .candidate_center_direction_local (
-            continuation_candidate 
-            )
-            )
-            self .continuation_bearing_deg =float (
-            continuation_bearing_deg 
-            )
-            self .continuation_reference =(
-            adaptive .build_candidate_track_reference (
-            continuation_candidate 
-            )
-            )
-
-            if self .state ==PerceptionState .MOVING :
-                self .moving_continuation_candidate =dict (
-                continuation_candidate 
-                )
-
-        new_wall_candidates =[
-        (original_index ,candidate )
-        for original_index ,candidate 
-        in outgoing_candidates 
-        if original_index !=continuation_original_index 
-        ]
-
-        if self .frame %5 ==0 :
-            print (
-            "[MainCandidateSplit] "
-            f"frame={self .frame } "
-            f"edge_count={len (edge_candidates )} "
-            f"ingress={ingress_candidate_index } "
-            f"continuation={continuation_original_index } "
-            f"outgoing={len (outgoing_candidates )} "
-            f"new={len (new_wall_candidates )} "
-            f"prev_cont={self .continuation_bearing_deg }"
-            )
-
-
-
         rear_sector_deg =45.0 
-
         rear_openings =[
         opening 
         for opening in openings 
@@ -6474,7 +6360,6 @@ class AdaptivePerception :
         )
         <=rear_sector_deg 
         ]
-
         outgoing_evidence_openings =[
         opening 
         for opening in openings 
@@ -6484,24 +6369,11 @@ class AdaptivePerception :
         )
         >rear_sector_deg 
         ]
-
-        if (
-        self .state ==PerceptionState .MOVING 
-        and not self .junction_candidate_detected 
-        ):
-            self .moving_persistent_tracks =(
-            self ._update_moving_opening_persistence (
-            [
-            candidate 
-            for _ ,candidate in new_wall_candidates 
-            ]
-            )
-            )
-
-        evidence =(
-        self .state ==PerceptionState .MOVING 
-        and bool (self .moving_persistent_tracks )
+        evidence =bool (
+        valid 
+        and len (outgoing_evidence_openings )>=2 
         )
+
         result =LidarFrame (
         frame =self .frame ,
         angles =self .sensor .angles .copy (),
@@ -6519,195 +6391,155 @@ class AdaptivePerception :
         current_evidence =evidence ,
         )
         self .last_frame =result 
-        if (
-        new_wall_candidates 
-        and self .first_junction_evidence_frame is None 
-        ):
-            self .first_junction_evidence_frame =self .frame 
-            print (
-            "[FirstMovingWallCandidate] "
-            f"frame={self .frame } "
-            f"count={len (new_wall_candidates )}"
-            )
+
         if np .any (result .support )and self .first_open_support_frame is None :
             self .first_open_support_frame =self .frame 
             print (f"[LiDAR] first_open_support_frame={self .frame }")
+
         if self .frame %60 ==0 :
             print (
-            f"[LiDAR] adaptive W={adaptive_w :.2f} Tmin={lower :.2f} "
-            f"Tmax={upper :.2f} selected={selected } openings={len (openings )}"
+            "[LiDAR] "
+            f"adaptive W={adaptive_w :.2f} "
+            f"Tmin={lower :.2f} "
+            f"Tmax={upper :.2f} "
+            f"selected={selected } "
+            f"openings={len (openings )}"
             )
+
         if evidence and not self .junction_candidate_detected :
+            self .first_junction_evidence_frame =self .frame 
             self .junction_candidate_detected =True 
             self .junction_candidate_frame =self .frame 
             self .candidate_lidar_frame =result 
-            self .moving_persistent_candidates =[
-            dict (track .latest_candidate )
-            for track in self .moving_persistent_tracks 
-            ]
-
-
-
-            self .anchor_fixed =True 
-            self .anchor_fix_frame =self .frame 
-            self .anchor_position =self .leader .position .copy ()
-
-            self .physical .integration_anchor_position =(
-            self .anchor_position .copy ()
-            )
-
-            self .pre_detection_travel =(
-            self .anchor_position .distance_to (
-            self .initial_leader_position 
-            )
-            )
-
-            self .leader .is_fixed_anchor =True 
-            self .leader .base_reserve =True 
-
-            self .physical .integration_guard_hold_active =False 
-
-            self .anchor_fixed_mean_normal_forward_speed =(
-            self .mean_normal_forward_speed ()
-            )
-
-            self .state =PerceptionState .FIXED_ACCUMULATING 
+            self .state =PerceptionState .JUNCTION_APPROACH 
 
             print (
-            "[MovingPersistentOpeningCandidate] "
-            f"frame={self .frame } "
-            f"tracks="
-            f"{[track .track_id for track in self .moving_persistent_tracks ]} "
-            f"counts="
-            f"{[len (track .observation_frames )for track in self .moving_persistent_tracks ]} "
-            "junction_suspected=True"
+            "[LiDAR] junction evidence "
+            f"raw_openings={len (openings )} "
+            f"rear={len (rear_openings )} "
+            f"outgoing={len (outgoing_evidence_openings )}"
             )
+            print ("[LiDAR] parent_source=INGRESS_LOCAL_HISTORY")
             print (
-            "[ProvisionalAnchorStop] "
+            "[JunctionCandidate] "
             f"frame={self .frame } "
-            f"lidar_id={self .leader .robot_id } "
-            "state=FIXED_ACCUMULATING"
+            "anchor_fixed=False "
+            f"state={self .state .name }"
             )
-            print ("[Opening] stationary accumulation started")
+
+        if (
+        self .state ==PerceptionState .JUNCTION_APPROACH 
+        and not self .anchor_fixed 
+        ):
+            entrance =estimate_junction_entrance (self ,result )
+
+            if entrance is not None :
+                self .entrance_detected =entrance .valid 
+                self .entrance_detection_frame =self .frame 
+                self .entrance_left_endpoint_local =entrance .left_endpoint 
+                self .entrance_right_endpoint_local =entrance .right_endpoint 
+                self .entrance_center_local =entrance .center 
+                self .entrance_depth =entrance .depth 
+                self .entrance_confidence =min (
+                1.0 ,
+                entrance .width /max (result .adaptive_w ,1.0 ),
+                )
+                self .entrance_history .append (
+                (entrance .depth ,entrance .width )
+                )
+                self .entrance_history =self .entrance_history [-8 :]
+
+            stable =(
+            self .entrance_detected 
+            and len (self .entrance_history )
+            >=ENTRANCE_STABILITY_FRAMES 
+            )
+
+            if (
+            stable 
+            and self .entrance_depth is not None 
+            and anchor_entrance_stop_reached (self .entrance_depth )
+            and self .frame >int (self .junction_candidate_frame or -1 )
+            ):
+                self .anchor_fixed =True 
+                self .anchor_fix_frame =self .frame 
+                self .anchor_position =self .leader .position .copy ()
+                self .physical .integration_anchor_position =(
+                self .anchor_position .copy ()
+                )
+                self .pre_detection_travel =(
+                self .anchor_position .distance_to (
+                self .initial_leader_position 
+                )
+                )
+                self .leader .is_fixed_anchor =True 
+                self .leader .base_reserve =True 
+                self .physical .integration_guard_hold_active =False 
+                self .anchor_fixed_mean_normal_forward_speed =(
+                self .mean_normal_forward_speed ()
+                )
+                self .state =PerceptionState .FIXED_ACCUMULATING 
+
+                print (
+                "[AnchorFix] "
+                f"candidate_frame={self .junction_candidate_frame } "
+                f"fix_frame={self .anchor_fix_frame }"
+                )
+                print ("[Opening] stationary accumulation started")
+
         if self .anchor_fixed :
             self .stationary_samples +=1 
+
             if self .state ==PerceptionState .FIXED_ACCUMULATING :
                 normal_speed =self .mean_normal_forward_speed ()
                 self .pre_topology_normal_forward_speeds .append (normal_speed )
-                if self .stationary_samples %30 ==0 :
-                    print (
-                    "[FlowAudit] pre_topology_mean_normal_forward_speed="
-                    f"{float (np .mean (self .pre_topology_normal_forward_speeds )):.6f} "
-                    f"instant={normal_speed :.6f}"
-                    )
-            boundary_angles =np .asarray (
-            edge_diag ["boundary_angles"],
-            dtype =float ,
-            )
-            stationary_edge_indices =sorted (
-            set (
-            edge_diag ["rising_edges"]
-            +edge_diag ["falling_edges"]
-            )
-            )
-            self .stationary_boundary_observations .append (
-            [
-            float (boundary_angles [index ])
-            for index in stationary_edge_indices 
-            ]
-            )
-            self .stationary_smoothed_scans .append (
-            smoothed .copy ()
-            )
+
+            self ._associate (openings )
 
             if self .stationary_samples %10 ==0 :
-                boundary_clusters =(
-                adaptive .cluster_stationary_boundary_angles (
-                self .stationary_boundary_observations ,
-                ASSOCIATION_TOLERANCE_DEG ,
-                )
-                )
                 count =sum (
-                int (cluster ["observations"])
+                len (track .observations )
                 >=MIN_PERSISTENT_OBSERVATIONS 
-                for cluster in boundary_clusters 
+                for track in self .tracks 
                 )
                 print (
-                f"[Boundary] persistent count={count } "
+                "[Opening] "
+                f"persistent count={count } "
                 f"samples={self .stationary_samples }"
                 )
+
             if (
             self .state ==PerceptionState .FIXED_ACCUMULATING 
-            and self .stationary_samples >=STATIONARY_WINDOW 
+            and self ._persistent_ready ()
             ):
-                junction_ready =(
-                self ._reconstruct_stationary_openings (
-                boundary_angles ,
-                angular_steps ,
+                self .junction_confirmed =True 
+                self .confirmation_frame =self .frame 
+                self .confirmation_time =simulation_time 
+                self .state =PerceptionState .BRANCHES_READY 
+                self .topology_ready_frame =self .frame 
+                self .integration_detected_branch_order =[
+                track .persistent_id for track in self .outgoing 
+                ]
+
+                print (
+                f"[Topology] parent={self .parent .persistent_id}"
                 )
+                print (
+                f"[Topology] parent_source={self .parent_source}"
+                )
+                print (
+                "[Topology] "
+                f"outgoing="
+                f"{[track .persistent_id for track in self .outgoing ]}"
+                )
+                print (
+                "[Timeline] "
+                f"TOPOLOGY_READY frame={self .frame }"
                 )
 
-                if junction_ready :
-                    self .junction_confirmed =True 
-                    self .confirmation_frame =self .frame 
-                    self .confirmation_time =simulation_time 
-
-                    self .state =PerceptionState .BRANCHES_READY 
-                    self .topology_ready_frame =self .frame 
-                    self .integration_detected_branch_order =[
-                    track .persistent_id for track in self .outgoing 
-                    ]
-
-                    print (
-                    "[JunctionConfirmed] "
-                    f"frame={self .frame } "
-                    f"outgoing={len (self .outgoing )} "
-                    "action=KEEP_ANCHOR_FIXED"
-                    )
-
-                else :
-                    print (
-                    "[JunctionTopologyRejected] "
-                    f"frame={self .frame } "
-                    f"tracks={len (self .tracks )} "
-                    f"outgoing={len (self .outgoing )} "
-                    "action=RELEASE_ANCHOR"
-                    )
-
-                    self .anchor_fixed =False 
-                    self .anchor_position =None 
-
-                    self .leader .is_fixed_anchor =False 
-                    self .leader .base_reserve =False 
-
-                    self .physical .integration_anchor_position =None 
-
-                    self .state =PerceptionState .MOVING 
-
-                    self .junction_candidate_detected =False 
-                    self .junction_candidate_frame =None 
-                    self .candidate_lidar_frame =None 
-                    self .anchor_fix_frame =None 
-
-                    self .stationary_samples =0 
-                    self .stationary_boundary_observations =[]
-                    self .stationary_smoothed_scans =[]
-
-                    self .tracks =[]
-                    self .parent =None 
-                    self .parent_source =None 
-                    self .outgoing =[]
-
-                    self .continuation_bearing_deg =None 
-                    self .continuation_reference =None 
-
-                    if hasattr (
-                    self ,
-                    "stationary_verified_openings",
-                    ):
-                        self .stationary_verified_openings =[]
         self .frame +=1 
         return result 
+
 
     def enforce_anchor (self )->None :
         if self .anchor_fixed and self .anchor_position is not None :
@@ -23939,7 +23771,13 @@ robots :Sequence [Any ],
         left_axis =lateral_axis 
         axial_velocity =anchor .velocity .dot (tangent )
         lateral_velocity =anchor .velocity .dot (left_axis )
+        PREP_CRUISE_SPEED =(
+        16.0 *ROBOT_MOTION_SPEED_SCALE 
+        )
+        PREP_VELOCITY_GAIN =8.0 
         if guard_gap is not None and guard_center_lateral is not None :
+            axial_error =guard_gap -guard_standoff 
+            lateral_error =guard_center_lateral 
             mouth_axial =(
             0.0 
             if opening_center is None 
@@ -23951,73 +23789,43 @@ robots :Sequence [Any ],
             if opening_center is None 
             else opening_center [2 ]
             )
-            target_speed =float (
-            np .clip (
-            1.5 *(
-            guard_gap 
-            -guard_standoff 
-            ),
-            -3.0 ,
-            8.0 ,
-            )
-            )
-
-
-
-            lateral_target =guard_center_lateral 
-
         else :
             physical .integration_anchor_prep_stable_frames =0 
-
             if opening_center is not None :
                 mouth_axial ,mouth_lateral ,mouth_width =(
                 opening_center 
                 )
-
                 mouth_standoff =max (
-                1.5 
-                *float (
-                physical .ROBOT_RADIUS 
-                ),
-                0.5 
-                *float (
-                physical .GRID_ROW_SPACING 
-                ),
+                1.5 *float (physical .ROBOT_RADIUS ),
+                0.5 *float (physical .GRID_ROW_SPACING ),
                 )
-
-                target_speed =float (
-                np .clip (
-                0.80 
-                *(
-                mouth_axial 
-                -mouth_standoff 
-                ),
-                0.0 ,
-                6.0 ,
-                )
-                )
+                axial_error =max (0.0 ,mouth_axial -mouth_standoff )
+                lateral_error =mouth_lateral 
             else :
                 mouth_axial =0.0 
                 mouth_lateral =0.0 
                 mouth_width =0.0 
-                target_speed =2.0 
-
-
-
-            lateral_target =0.0 
-
-        lateral_command =float (np .clip (
-        6.0 *lateral_target -3.5 *lateral_velocity ,
-        -0.35 *physical .MAX_ACCELERATION ,
-        0.35 *physical .MAX_ACCELERATION ,
-        ))
+                axial_error =physical .COMM_RANGE 
+                lateral_error =0.0 
+        target_vector =tangent *axial_error +lateral_axis *lateral_error 
+        target_distance =target_vector .length ()
+        if target_distance >physical .EPSILON :
+            desired_speed =min (PREP_CRUISE_SPEED ,3.0 *target_distance )
+            desired_velocity =target_vector .normalize ()*desired_speed 
+        else :
+            desired_velocity =pygame .Vector2 ()
+        target_speed =desired_velocity .dot (tangent )
+        current_velocity =(
+        tangent *anchor .velocity .dot (tangent )
+        +lateral_axis *anchor .velocity .dot (lateral_axis )
+        )
+        control =PREP_VELOCITY_GAIN *(desired_velocity -current_velocity )
+        maximum_acceleration =0.60 *physical .MAX_ACCELERATION 
+        if control .length ()>maximum_acceleration :
+            control .scale_to_length (maximum_acceleration )
         anchor .acceleration -=tangent *anchor .acceleration .dot (tangent )
         anchor .acceleration -=lateral_axis *anchor .acceleration .dot (lateral_axis )
-        anchor .acceleration +=tangent *float (np .clip (
-        7.0 *(target_speed -axial_velocity ),
-        -0.25 *physical .MAX_ACCELERATION ,
-        0.25 *physical .MAX_ACCELERATION ,
-        ))+left_axis *lateral_command 
+        anchor .acceleration +=control 
         guard_lateral_ready_tolerance =max (
         2.0 *float (physical .ROBOT_RADIUS ),
         float (physical .GRID_SPACING ),
@@ -24598,7 +24406,7 @@ physical :types .ModuleType ,
 
 
     physical .integration_frontier_cruise_speed =(
-    10.0 *ROBOT_MOTION_SPEED_SCALE 
+    35.0 *ROBOT_MOTION_SPEED_SCALE 
     )
 
     physical .integration_child_pressure_push_speed =(
@@ -24830,6 +24638,44 @@ physical :types .ModuleType ,
             requested_depth =applied_depth 
 
         requested_delta =requested_depth -applied_depth 
+
+        intended_forward_speed =0.0 
+
+        if (
+        junction is not None 
+        and junction .branch_phase in {
+        BranchPhase .FRONTIER_BOOTSTRAP ,
+        BranchPhase .EXPLORE ,
+        }
+        ):
+            maximum_step =(
+            float (
+            physical .integration_frontier_cruise_speed 
+            )
+            *dt 
+            )
+
+            requested_delta =max (
+            0.0 ,
+            min (
+            requested_delta ,
+            maximum_step ,
+            ),
+            )
+
+            intended_forward_speed =(
+            requested_delta 
+            /max (
+            dt ,
+            physical .EPSILON ,
+            )
+            )
+
+            for member in members :
+                member .integration_frontier_intended_forward_speed =(
+                intended_forward_speed 
+                )
+
         boundary_ids ={robot .robot_id for robot in members }
 
         external_robots =[
@@ -25491,13 +25337,22 @@ physical :types .ModuleType ,
         tangent =tangent .normalize ()
         normal =normal .normalize ()
 
-        drive_force =float (
+        base_drive_force =float (
         getattr (
         physical ,
         "ROUTE_FORCE",
         adaptive .LOCAL_FORWARD_DRIVE_FORCE ,
         )
         )
+
+        if branch_phase in {
+        BranchPhase .FRONTIER_BOOTSTRAP ,
+        BranchPhase .EXPLORE ,
+        BranchPhase .FILL ,
+        }:
+            drive_force =3.0 *base_drive_force 
+        else :
+            drive_force =base_drive_force 
 
         centering_gain =float (
         getattr (
@@ -26281,33 +26136,95 @@ branch_uid :str ,
         "count":0 ,"coverage":0.0 ,"mean_density":0.0 ,
         "mean_pressure":0.0 ,"low_speed_ratio":0.0 ,
         }
-    reference =min (
-    wall ,
-    key =lambda robot :float (offsets .get (robot .robot_id ,(0.0 ,0.0 ))[0 ]),
+    if not offsets :
+        return {
+        "count":0 ,"coverage":0.0 ,"mean_density":0.0 ,
+        "mean_pressure":0.0 ,"low_speed_ratio":0.0 ,
+        }
+
+    rear_axial =min (
+    float (offset [0 ])
+    for offset in offsets .values ()
     )
-    reference_lateral =float (
-    offsets .get (reference .robot_id ,(0.0 ,0.0 ))[1 ]
+    rear_row_tolerance =max (
+    0.35 *float (physical .GRID_ROW_SPACING ),
+    0.75 *float (physical .ROBOT_RADIUS ),
     )
+    rear_observers =[
+    robot 
+    for robot in wall 
+    if (
+    robot .robot_id in offsets 
+    and abs (
+    float (offsets [robot .robot_id ][0 ])
+    -rear_axial 
+    )
+    <=rear_row_tolerance 
+    )
+    ]
+
+    if not rear_observers :
+        return {
+        "count":0 ,"coverage":0.0 ,"mean_density":0.0 ,
+        "mean_pressure":0.0 ,"low_speed_ratio":0.0 ,
+        }
+
+    _ ,lateral_axis =physical .descriptor_local_basis (
+    descriptor 
+    )
+    pack_normal_by_id ={}
+
+    for observer in rear_observers :
+        observer_offset =offsets .get (
+        observer .robot_id ,
+        (rear_axial ,0.0 ),
+        )
+        observer_lateral =float (observer_offset [1 ])
+        observations =observe_local_neighbors (
+        observer ,
+        robots ,
+        descriptor .local_outgoing_direction ,
+        lateral_axis =lateral_axis ,
+        max_range =physical .COMM_RANGE ,
+        predicate =lambda robot :(
+        robot .role =="NORMAL"
+        and not robot .base_reserve 
+        and not bool (getattr (robot ,"is_fixed_anchor",False ))
+        ),
+        )
+
+        for observation in observations :
+            branch_lateral =float (
+            observation .relative_lateral 
+            +observer_lateral 
+            )
+
+            if not (
+            -pack_depth 
+            <=observation .relative_axial 
+            <=physical .ROBOT_RADIUS 
+            ):
+                continue 
+
+            if abs (branch_lateral )>usable_half :
+                continue 
+
+            robot_id =observation .robot .robot_id 
+            previous =pack_normal_by_id .get (robot_id )
+
+            if (
+            previous is None 
+            or observation .relative_range <previous [2 ]
+            ):
+                pack_normal_by_id [robot_id ]=(
+                observation .robot ,
+                branch_lateral ,
+                float (observation .relative_range ),
+                )
+
     pack_normals =[
-    (
-    observation .robot ,
-    float (observation .relative_lateral +reference_lateral ),
-    )
-    for observation in observe_local_neighbors (
-    reference ,
-    robots ,
-    descriptor .local_outgoing_direction ,
-    lateral_axis =physical .descriptor_local_basis (descriptor )[1 ],
-    max_range =physical .COMM_RANGE ,
-    predicate =lambda robot :(
-    robot .role =="NORMAL"
-    and not robot .base_reserve 
-    and not bool (getattr (robot ,"is_fixed_anchor",False ))
-    ),
-    )
-    if -pack_depth <=observation .relative_axial 
-    <=physical .ROBOT_RADIUS 
-    and abs (observation .relative_lateral +reference_lateral )<=usable_half 
+    (robot ,lateral )
+    for robot ,lateral ,_ in pack_normal_by_id .values ()
     ]
 
     if not pack_normals :
@@ -27660,6 +27577,12 @@ dt :float ,
     }:
         return 
 
+    frame =getattr (
+    physical ,
+    "integration_frame",
+    -1 ,
+    )
+
     offsets =(
     physical .integration_frontier_offsets 
     )
@@ -27946,12 +27869,6 @@ dt :float ,
         )
         )
 
-        frame =getattr (
-        physical ,
-        "integration_frame",
-        -1 ,
-        )
-
         if frame %10 ==0 :
             print (
             "[ChildBackflowGate] "
@@ -28227,36 +28144,41 @@ dt :float ,
     )
 
     if dead_end .confirmed :
-        dead_end_depth =float (
-        physical .integration_frontier_depth 
-        )
-
-        if (
+        actual_dead_end_depth =float (
         lifecycle .get (
-        "frontier_contact_centroid_depth"
+        "rigid_applied_depth",
+        physical .integration_frontier_depth ,
         )
-        is None 
-        ):
-            lifecycle [
-            "frontier_contact_centroid_depth"
-            ]=dead_end_depth 
+        )
 
-            print (
-            "[ChildFrontierDeadEndConfirmed] "
-            f"branch={uid } "
-            f"depth={dead_end_depth :.3f} "
-            f"command_speed="
-            f"{dead_end .command_forward_speed :.3f} "
-            f"actual_speed="
-            f"{dead_end .actual_forward_speed :.3f} "
-            f"lidar_blocked="
-            f"{dead_end .lidar_blocked } "
-            f"blocked_ratio="
-            f"{dead_end .forward_blocked_ratio :.3f} "
-            f"no_junction="
-            f"{dead_end .no_junction_evidence } "
-            f"dwell={dead_end .dwell :.3f}"
-            )
+        physical .integration_frontier_depth =actual_dead_end_depth 
+        lifecycle [
+        "frontier_contact_centroid_depth"
+        ]=actual_dead_end_depth 
+        lifecycle [
+        "child_shepherd_odometry_depth"
+        ]=actual_dead_end_depth 
+        lifecycle [
+        "child_shepherd_odometry_time"
+        ]=float (physical .simulation_time )
+        lifecycle ["rigid_cache_frame"]=-1 
+
+        print (
+        "[ChildFrontierDeadEndConfirmed] "
+        f"branch={uid } "
+        f"depth={actual_dead_end_depth :.3f} "
+        f"command_speed="
+        f"{dead_end .command_forward_speed :.3f} "
+        f"actual_speed="
+        f"{dead_end .actual_forward_speed :.3f} "
+        f"lidar_blocked="
+        f"{dead_end .lidar_blocked } "
+        f"blocked_ratio="
+        f"{dead_end .forward_blocked_ratio :.3f} "
+        f"no_junction="
+        f"{dead_end .no_junction_evidence } "
+        f"dwell={dead_end .dwell :.3f}"
+        )
 
         promote_current_frontier_to_shepherd (
         physical ,
