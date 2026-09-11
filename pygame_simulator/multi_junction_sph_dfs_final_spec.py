@@ -6213,12 +6213,44 @@ class AdaptivePerception :
             )
             d_max =float (geometry ["d_max"])
 
-            candidate_t_min ,candidate_t_max ,interval_valid ,candidate_threshold =(
-            adaptive .compute_candidate_adaptive_threshold (
-            d_max ,
+            # -------------------------------------------------
+            # Adaptive threshold policy:
+            #
+            # Keep the latest cleaned stationary geometry /
+            # candidate-verification pipeline, but do NOT use
+            # candidate d_max to define the OPEN/WALL threshold.
+            #
+            # The threshold remains the same Adaptive-W policy
+            # used by the moving detector:
+            #
+            #   T_min = W * (1 + m)
+            #   T_max = R_max - tau
+            #   T     = select(T_min, T_max, alpha)
+            #
+            # d_max is retained only as stationary geometry
+            # diagnostics and is not a threshold input.
+            # -------------------------------------------------
+            threshold_w =float (
+            self .last_valid_w
+            if self .last_valid_w is not None
+            else 0.62 *MAX_RANGE
+            )
+
+            candidate_t_min ,candidate_t_max ,interval_valid =(
+            adaptive .compute_adaptive_safe_threshold_interval (
+            threshold_w ,
             MAX_RANGE ,
             TAU ,
-            ADAPTIVE_W_MARGIN_RATIO ,
+            margin_ratio =ADAPTIVE_W_MARGIN_RATIO ,
+            )
+            )
+
+            candidate_threshold =(
+            adaptive .select_threshold_in_safe_interval (
+            candidate_t_min ,
+            candidate_t_max ,
+            interval_valid ,
+            ALPHA ,
             )
             )
 
