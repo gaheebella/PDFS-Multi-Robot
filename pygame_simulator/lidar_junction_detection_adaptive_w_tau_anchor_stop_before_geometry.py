@@ -1633,7 +1633,7 @@ class BaseRenderer:
 ROOT = Path(__file__).resolve().parent
 EXPERIMENT_NAME = "Adaptive Anchor Threshold Baseline"
 DEFAULT_OUTPUT = ROOT / "lidar_junction_detection_adaptive_w_tau_anchor_stop_output"
-ADAPTIVE_W_MARGIN_RATIO = 0.10
+ADAPTIVE_W_MARGIN_RATIO = 0.05
 FROZEN_PARAMETERS = {
     "smoothing_window_size": 5,
     "wall_reference_quantile": 0.25,
