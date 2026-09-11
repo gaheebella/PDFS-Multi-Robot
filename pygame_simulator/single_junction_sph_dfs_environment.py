@@ -1,31 +1,4 @@
-"""SPH-based single-junction Physical DFS prototype.
 
-Implemented research components
--------------------------------
-1. Emmons-inspired, normalized local angular distributions are accumulated
-   sequentially to infer a Junction from lateral expansion and persistent,
-   traversable directional cohorts.
-2. NORMAL-to-NORMAL local voting commits only branches discovered by the
-   emergent-distribution observer. Completed children are remembered by
-   informational Pebbles at their locally observed entrances.
-3. Branch order is selected from locally observable transport, deformation,
-   turn, contact, communication, guard, and short SPH-rollout costs.
-4. Eguchi-inspired command-observed velocity discrepancy is integrated per
-   robot.  Detected collision positions become virtual boundary samples and
-   weak/strong state-dependent obstacle repulsion sources.
-5. Dead ends are confirmed from frontier-wide contact evidence, low observed
-   forward velocity, density, lateral escape, and dwell time--not from a known
-   terminal coordinate alone.
-6. Width-adaptive Shepherd election, pressure backflow, Base-rooted LOS
-   communication, and reactive Breadcrumb relays complete the physical DFS.
-
-Scope limitation
-----------------
-The renderer and collision mask still provide the single-cross test fixture,
-but Junction/dead-end decisions do not consume its labelled detection regions.
-The code implements DFS child ordering at one junction, not recursive
-multi-junction DFS-tree repair.
-"""
 
 from __future__ import annotations
 
@@ -532,9 +505,6 @@ initial_release_event_time: Optional[float] = None
 initial_release_flow_count = 0
 initial_release_flow_ratio = 0.0
 initial_release_average_speed = 0.0
-viscoelastic_step = 0
-viscoelastic_rest_lengths: dict[tuple[int, int], float] = {}
-viscoelastic_last_seen: dict[tuple[int, int], int] = {}
 
 communication_sequence = 0
 last_message_signature = None
@@ -622,41 +592,26 @@ GRID_ROW_SPACING = 3.80 * MAP_SCALE
 
 SMOOTHING_LENGTH = 22.0 * MAP_SCALE
 PRESSURE_GAIN = 2800.0
-SPH_MOTION_PRESSURE_BOOST = 3.00
-SHEPHERD_PACKED_PRESSURE_BOOST = 5.00
-STIFFNESS_EXPONENT = 0.5
+STIFFNESS_EXPONENT = 0.2
 VISCOSITY_XI1 = 0.9
 VISCOSITY_XI2 = 1.2
-MOTION_SPEED_MULTIPLIER = 3.0
+MOTION_SPEED_MULTIPLIER = 4.5
 DAMPING = 4.0
 SAFE_RADIUS = 7.5 * MAP_SCALE
 REPULSION_GAIN = 260.0
 NORMAL_EQUILIBRIUM_SCALE = 1.48
+
+REFERENCE_EQUILIBRIUM_SPACING = max(
+    GRID_SPACING,
+    SAFE_RADIUS * NORMAL_EQUILIBRIUM_SCALE,
+)
 # Physical-robot command conditioning.  Longitudinal motion remains fast,
 # while high-frequency SPH reversals and corridor-crossing zigzags are damped.
 ACCELERATION_FILTER_ALPHA = 0.18
 CORRIDOR_LATERAL_VELOCITY_DAMPING = 12.0
 SPH_PRESSURE_FORCE_LIMIT = 420.0 * MOTION_SPEED_MULTIPLIER
 SPH_VISCOSITY_FORCE_LIMIT = 150.0 * MOTION_SPEED_MULTIPLIER
-VISCOELASTIC_LINK_RADIUS = SAFE_RADIUS * 1.45
-VISCOELASTIC_REST_MIN = ROBOT_RADIUS * 2.05
-VISCOELASTIC_REST_MAX = SAFE_RADIUS * 1.65
-VISCOELASTIC_ELASTIC_GAIN = 42.0
-VISCOELASTIC_DASHPOT_GAIN = 8.0
-VISCOELASTIC_REST_RELAXATION = 0.85
-VISCOELASTIC_EQUILIBRIUM_ADAPTATION = 4.0
-VISCOELASTIC_VELOCITY_CONSENSUS_GAIN = 6.0
-VISCOELASTIC_FORCE_LIMIT = 75.0 * MOTION_SPEED_MULTIPLIER
-VISCOELASTIC_LINK_STALE_STEPS = 3
-COMPRESSION_RELEASE_DENSITY_RATIO = 1.20
-COMPRESSION_RELEASE_RADIUS = (
-    SAFE_RADIUS * NORMAL_EQUILIBRIUM_SCALE * 1.15
-)
-COMPRESSION_RELEASE_GAIN = 135.0
-COMPRESSION_RELEASE_FORCE_LIMIT = 180.0 * MOTION_SPEED_MULTIPLIER
-COMPRESSION_RELEASE_RAMP_TIME = 0.24
-PRESSURE_POLICY_VERSION = "SPH_SELF_EXPANSION_V1"
-VISCOELASTIC_MODEL_VERSION = "KELVIN_VOIGT_SPH_V2_SPACED"
+PRESSURE_POLICY_VERSION = "SIGNED_SPH_PRESSURE_V1"
 MOTION_POLICY_VERSION = "FAST_STABLE_COMMAND_V3"
 
 ROUTE_FORCE = 22.0 * MOTION_SPEED_MULTIPLIER
@@ -673,7 +628,6 @@ FILL_FEED_RAMP_TIME = 0.50
 # crowded tail is gently accelerated and expanded until the hole closes.
 FILL_BRANCH_CRUISE_MIN_SCALE = 0.30
 FILL_TAIL_FEED_BOOST = 1.10
-FILL_TAIL_EQUILIBRIUM_EXPANSION = 0.35
 FILL_LANE_LOOKAHEAD = SMOOTHING_LENGTH * 0.80
 FILL_LANE_WALL_CLEARANCE = max(ROBOT_RADIUS * 2.5, 3.0 * MAP_SCALE)
 FILL_BRANCH_LANE_CENTERING_GAIN = 6.0
@@ -690,7 +644,6 @@ BRANCH_FILL_QUOTA_POLICY_VERSION = "LENGTH_WIDTH_EQUILIBRIUM_QUOTA_V3"
 COHORT_FLOW_POLICY_VERSION = "LANE_PRESERVING_DENSITY_CONTINUITY_V4"
 FLOW_BACKTRACK_FORCE = 46.0 * MOTION_SPEED_MULTIPLIER
 FINAL_GATHER_FORCE = 58.0 * MOTION_SPEED_MULTIPLIER
-PRESSURE_BACKTRACK_BODY_FORCE = 8.0 * MOTION_SPEED_MULTIPLIER
 
 # Cross-branch momentum carry.  When a completed branch returns to the Junction,
 # the measured residual NORMAL speed is converted into a short, decaying route
@@ -709,28 +662,14 @@ EPSILON = 1e-8
 
 INITIAL_INGRESS_FORCE = 2.5 * MOTION_SPEED_MULTIPLIER
 BASE_COMPRESSION_DURATION = 0.65
-BASE_EXPANSION_BOOST_DURATION = 3.20
+INITIAL_SAFETY_WINDOW_DURATION = 3.20
 BASE_COMPRESSION_FORCE = 80.0 * MOTION_SPEED_MULTIPLIER
 BASE_COMPRESSION_RISE_FRACTION = 0.20
 BASE_COMPRESSION_FALL_START_FRACTION = 0.80
-BASE_COMPRESSION_PRESSURE_SCALE = 0.35
-BASE_EXPANSION_PRESSURE_SCALE = 5.20
-BASE_EXPANSION_RAMP_FRACTION = 0.22
-BASE_PACKED_EQUILIBRIUM_SCALE = 0.60
-BASE_EQUILIBRIUM_RELEASE_DURATION = 0.40
-BASE_STORED_PRESSURE_FLOOR = 0.85
-BASE_STORED_PRESSURE_DECAY_START = 2.80
-BASE_STORED_PRESSURE_DURATION = 6.00
-BASE_STORED_PRESSURE_RISE_TIME = 0.12
-BASE_PISTON_REACTION_GAIN = 260.0 * MOTION_SPEED_MULTIPLIER
-BASE_PISTON_REACTION_FORCE_LIMIT = 260.0 * MOTION_SPEED_MULTIPLIER
-BASE_PISTON_REACTION_RISE_TIME = 0.25
-BASE_PISTON_REACTION_DURATION = 5.00
-BASE_PISTON_REACTION_DEPTH_START = 0.00
-INITIAL_RELEASE_PRESSURE_FORCE_LIMIT = 260.0 * MOTION_SPEED_MULTIPLIER
-INITIAL_RELEASE_VISCOSITY_MULTIPLIER = 1.35
-INITIAL_RELEASE_EXTRA_DAMPING = 6.0
-INITIAL_RELEASE_ACCELERATION_FILTER_ALPHA = 0.12
+INITIAL_SAFETY_PRESSURE_FORCE_LIMIT = 260.0 * MOTION_SPEED_MULTIPLIER
+INITIAL_SAFETY_VISCOSITY_MULTIPLIER = 1.35
+INITIAL_SAFETY_EXTRA_DAMPING = 6.0
+INITIAL_SAFETY_ACCELERATION_FILTER_ALPHA = 0.12
 INITIAL_INGRESS_LANE_GAIN = 0.25
 INITIAL_INGRESS_LANE_MAX_FORCE = 5.0
 # Blind straight-ahead probe along the incoming corridor heading.  The target
@@ -756,20 +695,13 @@ INITIAL_RELEASE_FLOW_RATIO_THRESHOLD = 0.40
 INITIAL_RELEASE_FLOW_AVERAGE_SPEED_THRESHOLD = 4.0
 INITIAL_RELEASE_FLOW_DWELL_TIME = 0.12
 INITIAL_RELEASE_EVENT_DECAY_TIME = 0.45
-INITIAL_RELEASE_EDF_BLEND_TIME = 0.25
-INITIAL_IMPULSE_POLICY_VERSION = "EVENT_GATED_FLOW_RELEASE_V7"
+INITIAL_SAFETY_POLICY_VERSION = "EVENT_GATED_INITIAL_CONDITIONING_V1"
 
 RETURN_EGRESS_FORCE = 42.0 * MOTION_SPEED_MULTIPLIER
 RETURN_LANE_GAIN = 1.15
 RETURN_LANE_MAX_FORCE = 22.0
 RETURN_BRAKE_DISTANCE = 34.0 * MAP_SCALE
 RETURN_MIN_FORCE_SCALE = 0.20
-# Repack the swarm while gathering inside the finite Base corridor.  Without
-# this return-only spacing/pressure mode, normal SPH expansion can balance the
-# downward route force and leave one or more robots hovering in the Junction,
-# so the exact all-robots-in-BOTTOM completion condition never becomes true.
-RETURN_PACKED_EQUILIBRIUM_SCALE = BASE_PACKED_EQUILIBRIUM_SCALE
-RETURN_PACKING_PRESSURE_SCALE = BASE_COMPRESSION_PRESSURE_SCALE
 RETURN_TRUNK_RETRACT_DWELL = 0.55
 RETURN_TRUNK_RELEASE_INITIAL_SPEED = 12.0
 RETURN_TRUNK_READY_BOTTOM_TOLERANCE = 2
@@ -783,13 +715,6 @@ NORMAL_PHYSICS_MAX_DT = 0.05
 
 ISOLATION_NEIGHBOR_THRESHOLD = 6
 ISOLATION_ROUTE_BOOST = 1.1
-# Density-adaptive attraction for sparse sections of the continuous fluid
-# body.  It is stronger than the former fixed cohesion only when both the
-# local neighbor count and density are low, so packed regions are unaffected.
-LOCAL_COHESION_GAIN = 32.0
-LOCAL_COHESION_DENSITY_TARGET_RATIO = 1.15
-LOCAL_COHESION_DENSITY_BOOST = 1.25
-LOCAL_COHESION_FORCE_LIMIT = 60.0
 
 JUNCTION_ENTRY_COUNT = 18
 JUNCTION_SWITCH_COUNT = 18
@@ -797,9 +722,9 @@ JUNCTION_SWITCH_DWELL_TIME = 0.25
 FINAL_GATHER_DWELL_TIME = 0.55
 
 PEBBLE_POLICY_VERSION = "LOCAL_VISITED_MARKER_FLOW_V2"
-# Pebbles remain force-free markers. These gains only condition the NORMAL
-# decision-layer force (route + EDF); no SPH, collision, or connectivity term
-# is projected or attenuated.
+# Pebbles remain force-free markers. These gains condition only the
+# Physical-DFS route force. SPH, goal attraction, and collision repulsion
+# are applied independently.
 PEBBLE_GUIDANCE_RADIUS = corridor_width * 1.10
 PEBBLE_MOUTH_RADIUS = SMOOTHING_LENGTH * 1.60
 PEBBLE_BRANCH_LATERAL_MARGIN = SMOOTHING_LENGTH * 0.75
@@ -840,7 +765,7 @@ PRESSURE_START_POLICY_VERSION = (
     "LOCAL_PACKED_OVERRIDES_GLOBAL_CONTINUITY_V1"
 )
 LONG_BRANCH_FILL_LENGTH_RATIO = 1.50
-LONG_BRANCH_FILL_EQUILIBRIUM_SCALE = 1.58
+LONG_BRANCH_FILL_PLANNING_SCALE = 1.58
 
 # Do not start Backtracking while the selected Branch still contains the
 # visible sparse middle band.  Base/Junction robots continue the ordinary
@@ -849,7 +774,7 @@ BRANCH_CONTINUITY_SLICE_DEPTH = SMOOTHING_LENGTH
 BRANCH_CONTINUITY_MIN_ROBOTS_PER_SLICE = 8
 BRANCH_CONTINUITY_REQUIRED_SLICE_RATIO = 0.90
 BRANCH_CONTINUITY_MAX_DEPTH_GAP = (
-    SAFE_RADIUS * LONG_BRANCH_FILL_EQUILIBRIUM_SCALE * 1.35
+    SAFE_RADIUS * LONG_BRANCH_FILL_PLANNING_SCALE * 1.35
 )
 BRANCH_CONTINUITY_DWELL_TIME = 0.28
 BRANCH_CONTINUITY_FILL_TIMEOUT = 3.50
@@ -859,16 +784,10 @@ BRANCH_CONTINUITY_FILL_TIMEOUT = 3.50
 SHEPHERD_BOUNDARY_WALL_CLEARANCE = 14.0 * MAP_SCALE
 SHEPHERD_FILL_GAP = 38.0 * MAP_SCALE
 SHEPHERD_FILL_REGION_DEPTH = 62.0 * MAP_SCALE
-SHEPHERD_PACKED_EQUILIBRIUM_SCALE = 0.46
 # The RIGHT corridor is twice as long as the other branches.  Keep the dense
 # layer immediately behind the Shepherd unchanged, but let the ordinary body
 # behind that layer use a slightly wider equilibrium spacing.  This covers the
 # long corridor without increasing the already expensive 680-robot simulation.
-# Keep the Base/Junction tail compact enough to continuously feed the selected
-# branch.  The former 1.55x spacing decompressed the tail and starved the
-# Junction mouth during FILL_BEHIND_SHEPHERD.
-JUNCTION_TAIL_EQUILIBRIUM_SCALE = 1.42
-SHEPHERD_FILL_COMPRESSION_PRESSURE_SCALE = 0.22
 SHEPHERD_FILL_FORCE_MULTIPLIER = 3.6
 SHEPHERD_MIN_COUNT = 5
 SHEPHERD_MAX_COUNT = 22
@@ -900,12 +819,6 @@ SHEPHERD_POLICY_VERSION = "DENSITY_RELEASE_PHYSICAL_LINE_V4"
 SHEPHERD_PIPELINE_POLICY_VERSION = "PACK_READY_IMMEDIATE_HANDOFF_V3"
 PIPELINE_SOURCE_STRAGGLER_LIMIT = 6
 PRE_SHEPHERD_PACK_DWELL_TIME = 0.08
-SHEPHERD_PRESSURE_FACTOR = 7.5
-VIRTUAL_PRESSURE_RADIUS = 60.0 * MAP_SCALE
-VIRTUAL_PRESSURE_FORCE = 110.0
-SHEPHERD_VIRTUAL_FORCE_LIMIT = 140.0 * MOTION_SPEED_MULTIPLIER
-PRESSURE_RAMP_TIME = 0.55
-
 SHEPHERD_LOCAL_FLOW_DEPTH = 58.0 * MAP_SCALE
 SHEPHERD_LOCAL_FLOW_FORWARD_ALLOWANCE = 6.0 * MAP_SCALE
 SHEPHERD_MIN_PUSH_TIME = 0.20
@@ -914,14 +827,10 @@ FLOW_RATIO_THRESHOLD = 0.45
 FLOW_AVERAGE_SPEED_THRESHOLD = 1.8
 FLOW_ESTABLISH_DWELL_TIME = 0.12
 FLOW_MIN_NORMAL_COUNT = 6
-FLOW_FALLBACK_TIME = 1.25
 BRANCH_CLEAR_LIMIT = 1
 
 # Communication
 COMM_RANGE = 54.0 * MAP_SCALE
-# The local cohesion term cannot bridge two fluid components after their
-# spacing exceeds the SPH support radius.  A broad Base-front equilibrium
-# field extends the attraction range without assigning special robot roles.
 COMM_LOS_SAMPLE_SPACING = 6.0 * MAP_SCALE
 COMM_LOS_CLEARANCE = 0.0
 COMM_SAFE_DISTANCE = 40.0 * MAP_SCALE
@@ -938,26 +847,14 @@ TRANSFER_CONTINUITY_DANGER_GAP = (
 )
 TRANSFER_CONTINUITY_ENTRANCE_DEPTH = SMOOTHING_LENGTH * 1.50
 TRANSFER_CONTINUITY_MIN_ENTRANCE_ROBOTS = JUNCTION_SWITCH_COUNT
-BASE_FRONT_EQUILIBRIUM_RADIUS = COMM_RANGE * 2.80
-BASE_FRONT_EQUILIBRIUM_DISTANCE = (
-    SAFE_RADIUS * NORMAL_EQUILIBRIUM_SCALE
-)
-BASE_FRONT_BAND_DEPTH = SMOOTHING_LENGTH * 2.20
-BASE_FRONT_BRANCH_TAIL_DEPTH = SMOOTHING_LENGTH * 5.00
-BASE_FRONT_LINKS_PER_ROBOT = 4
-BASE_FRONT_EQUILIBRIUM_EXPANSION = 0.55
-BASE_FRONT_EQUILIBRIUM_GAIN = 3.00
-BASE_FRONT_EQUILIBRIUM_DAMPING_GAIN = 0.65
-BASE_FRONT_EQUILIBRIUM_FORCE_LIMIT = ROUTE_FORCE * 4.00
-BASE_FRONT_EQUILIBRIUM_TAPER_START_RATIO = 0.85
-BASE_FRONT_FILL_ACTIVATION_FLOOR = 0.45
-BASE_FRONT_HANDOFF_ACTIVATION_FLOOR = 0.25
-BASE_FRONT_TAIL_REACTION_SCALE = 0.70
-BASE_FRONT_FOLLOW_MIN_WEIGHT = 0.35
-BASE_FRONT_FOLLOW_FORCE_BOOST = 1.40
-BASE_FRONT_FOLLOW_MAX_ROUTE_SCALE = 2.10
-COLLECTIVE_EQUILIBRIUM_POLICY_VERSION = (
-    "LANE_MAPPED_BIDIRECTIONAL_CROSS_SECTION_V3"
+TRANSFER_FRONT_FOLLOW_BAND_DEPTH = SMOOTHING_LENGTH * 2.20
+TRANSFER_FOLLOW_FILL_ACTIVATION_FLOOR = 0.45
+TRANSFER_FOLLOW_HANDOFF_ACTIVATION_FLOOR = 0.25
+TRANSFER_FOLLOW_MIN_WEIGHT = 0.35
+TRANSFER_FOLLOW_ROUTE_BOOST = 1.40
+TRANSFER_FOLLOW_MAX_ROUTE_SCALE = 2.10
+TRANSFER_FOLLOW_POLICY_VERSION = (
+    "LANE_MAPPED_TRANSFER_FOLLOW_V1"
 )
 TRANSFER_CONTINUITY_MIN_TARGET_SCALE = 0.22
 TRANSFER_CONTINUITY_SOURCE_FORCE_BOOST = 2.0
@@ -1048,7 +945,6 @@ BRANCH_COST_WALL_RISK_WEIGHT = 0.07
 BRANCH_COST_COLLISION_RISK_WEIGHT = 0.07
 BRANCH_COST_ROLLOUT_COMM_WEIGHT = 0.09
 BRANCH_COST_RELAY_WEIGHT = 0.07
-BRANCH_COST_LAMBDA_MODE_WEIGHT = 0.04
 BRANCH_COST_STABILIZATION_WEIGHT = 0.04
 
 BRANCH_COST_TRANSPORT_WEIGHT = 0.08
@@ -1077,13 +973,6 @@ FLOW_ROLLOUT_COLLISION_DISTANCE = SAFE_RADIUS
 FLOW_ROLLOUT_DENSITY_NORMALIZER = 0.35
 FLOW_ROLLOUT_VELOCITY_NORMALIZER = FLOW_ROLLOUT_REFERENCE_SPEED
 
-# Adaptive stiffness used both in virtual rollouts and in the real branch-entry
-# phase.  A large turn temporarily lowers lambda; it then recovers smoothly.
-STIFFNESS_EXPONENT_RIGID = STIFFNESS_EXPONENT
-STIFFNESS_EXPONENT_SOFT = 0.22
-STIFFNESS_EXPONENT_PRESSURE_PUSH = max(STIFFNESS_EXPONENT_RIGID, 0.62)
-BRANCH_STIFFNESS_RECOVERY_TIME = 1.20
-selected_branch_entry_lambda = STIFFNESS_EXPONENT_RIGID
 branch_entry_timer = 0.0
 cross_branch_carry_until = float("-inf")
 cross_branch_carry_peak_scale = 1.0
@@ -1118,22 +1007,11 @@ PROXY_ROLLOUT_MIN_PRIMARY = 6
 PROXY_CONTEXT_HOLD_GAIN = 3.2
 PROXY_CONTEXT_MAX_SPEED_SCALE = 0.28
 
-# Geodesic EDF guidance. Runtime branch-mouth control is implemented by
-# physical JUNCTION_GUARD robots, not map-aware virtual valves/geofences.
-EDF_FINITE_EPSILON = 1e-6
-EDF_PROPULSION_POLICY_VERSION = "POST_RELEASE_BRANCH_CRUISE_EDF_V5"
-EDF_PRESSURE_COUPLING_GAIN = 36.0 * MOTION_SPEED_MULTIPLIER
-EDF_PRESSURE_FORCE_LIMIT = 48.0 * MOTION_SPEED_MULTIPLIER
-EDF_PRESSURE_RAMP_TIME = 0.25
-EXPLORATION_PRESSURE_FLOOR = 0.85
-EXPLORATION_PRESSURE_FLOOR_RAMP_TIME = 0.45
-EXPLORATION_CRUISE_EDF_MULTIPLIER = 1.75
-EXPLORATION_EDF_FORCE_LIMIT = 64.0 * MOTION_SPEED_MULTIPLIER
-TRANSFER_PRESSURE_FLOOR = 0.65
-TRANSFER_EDF_FORCE_MULTIPLIER = 1.25
-VIRTUAL_VALVE_RADIUS = 46.0 * MAP_SCALE
-VIRTUAL_VALVE_GAIN = 92.0
-FINAL_RETURN_VALVE_GAIN_MULTIPLIER = 4.0
+# HydroSwarm Eq. (15): pressure-independent goal attraction
+GOAL_EPSILON = 1.0e-6
+GOAL_GAIN = 36.0 * MOTION_SPEED_MULTIPLIER
+GOAL_POLICY_VERSION = "HYDROSWARM_EQ15_GEODESIC_V1"
+FLOW_ROLLOUT_VALVE_RADIUS = 46.0 * MAP_SCALE
 FINAL_GATE_POLICY_VERSION = "PHYSICAL_GUARD_NO_GEOFENCE_V1"
 
 # Centralized sampled-data approximation of HydroSwarm's local stability
@@ -1331,7 +1209,7 @@ DEAD_END_FAST_MIN_BRANCH_ROBOTS = 32
 DEAD_END_FAST_CONFIRM_DWELL = 0.12
 DEAD_END_INFERENCE_POLICY_VERSION = "SHEPHERD_CONTACT_STALL_PRIMARY_V4"
 
-CELL_SIZE = max(SMOOTHING_LENGTH, VIRTUAL_PRESSURE_RADIUS, COMM_RANGE)
+CELL_SIZE = max(SMOOTHING_LENGTH, COMM_RANGE)
 SPH_CELL_SIZE = SMOOTHING_LENGTH
 
 # =========================================================
@@ -1521,6 +1399,33 @@ def spiky_gradient(r_ij: pygame.Vector2, h: float) -> pygame.Vector2:
     return magnitude * (r_ij / distance)
 
 
+def compute_reference_density_from_spacing(
+    spacing: float,
+    h: float,
+) -> float:
+    """Reference density of an ideal 2-D lattice at the desired spacing."""
+
+    spacing = max(spacing, EPSILON)
+    max_offset = math.ceil(h / spacing)
+
+    rho0 = 0.0
+
+    for ix in range(-max_offset, max_offset + 1):
+        for iy in range(-max_offset, max_offset + 1):
+            distance = math.hypot(
+                ix * spacing,
+                iy * spacing,
+            )
+
+            if distance <= h:
+                rho0 += spiky_kernel(
+                    distance,
+                    h,
+                )
+
+    return max(rho0, EPSILON)
+
+
 def interpolate_color(a, b, ratio):
     ratio = clamp(ratio, 0.0, 1.0)
     return tuple(int(a[i] + (b[i] - a[i]) * ratio) for i in range(3))
@@ -1705,28 +1610,29 @@ def get_shepherd_pack_limit_depth(branch: str) -> float:
     )
 
 
-def branch_fill_equilibrium_spacing(branch: str) -> float:
-    """Return the intended center spacing for the ordinary Branch body."""
-    equilibrium_scale = (
-        LONG_BRANCH_FILL_EQUILIBRIUM_SCALE
-        if BRANCH_LENGTHS[branch]
+def branch_fill_planning_spacing(branch: str) -> float:
+    """Geometric spacing used only for branch-fill quota planning."""
+    if (
+        BRANCH_LENGTHS[branch]
         >= normal_length * LONG_BRANCH_FILL_LENGTH_RATIO
-        else NORMAL_EQUILIBRIUM_SCALE
-    )
-    return max(
-        GRID_SPACING,
-        SAFE_RADIUS * equilibrium_scale,
-    )
+    ):
+        return max(
+            REFERENCE_EQUILIBRIUM_SPACING,
+            SAFE_RADIUS * LONG_BRANCH_FILL_PLANNING_SCALE,
+        )
+
+    return REFERENCE_EQUILIBRIUM_SPACING
 
 
 def calculate_branch_fill_quota(robots, branch: str) -> int:
     """Calculate how many mobile robots are needed to fill one Branch.
 
     The target follows the physical Branch length and width.  Its lane count is
-    derived from the same equilibrium spacing used by the SPH body, while a
-    small mobile reserve remains outside the Branch for Junction continuity.
+    derived from a geometric planning spacing used only to estimate the
+    required branch occupancy, while a small mobile reserve remains outside
+    the Branch for Junction continuity.
     """
-    spacing = branch_fill_equilibrium_spacing(branch)
+    spacing = branch_fill_planning_spacing(branch)
     usable_width = max(
         spacing,
         corridor_width - 2.0 * FILL_LANE_WALL_CLEARANCE,
@@ -1983,10 +1889,7 @@ class Robot:
         self.density_ratio = 1.0
         self.pressure = 0.0
         self.last_sph_pressure_force = 0.0
-        self.last_compression_release_force = 0.0
-        self.last_shepherd_force = 0.0
-        self.last_base_piston_force = 0.0
-        self.last_edf_force = 0.0
+        self.last_goal_force = 0.0
         self.commanded_velocity = pygame.Vector2()
         self.observed_velocity = pygame.Vector2()
         self.tracking_error_integral = 0.0
@@ -2429,7 +2332,7 @@ class Robot:
         speed_limit = MAX_SPEED
         if (
             phase == SimulationPhase.MOVE_TO_JUNCTION
-            or initial_pressure_release_active()
+            or initial_safety_conditioning_active()
         ):
             speed_limit = (
                 INITIAL_JUNCTION_MAX_SPEED
@@ -5687,68 +5590,6 @@ def constrain_communication_parent_separation(robot, old_position):
         robot.velocity -= outward * relative_outward_speed
 
 
-def compute_connectivity_force(robot, grid):
-    if base_station is None or robot.role in {"PEBBLE", "RELAY", "TRUNK_RELAY"}:
-        return pygame.Vector2()
-    if robot.connected_to_base:
-        parent = robot.comm_parent
-        if parent is None:
-            return pygame.Vector2()
-        delta = parent.position - robot.position
-        distance = delta.length()
-        if distance <= COMM_GUARD_START or distance <= EPSILON:
-            return pygame.Vector2()
-        toward_parent = delta / distance
-        barrier_ratio = smoothstep01(
-            (distance - COMM_GUARD_START)
-            / max(
-                COMM_GUARD_HARD_LIMIT - COMM_GUARD_START,
-                EPSILON,
-            )
-        )
-        parent_velocity = get_communication_parent_velocity(robot)
-        relative_velocity = robot.velocity - parent_velocity
-        outward_speed = max(
-            0.0,
-            -relative_velocity.dot(toward_parent),
-        )
-        spring_force = toward_parent * (
-            COMM_PARENT_SPRING_GAIN
-            * (distance - COMM_GUARD_START)
-            * barrier_ratio
-            + COMM_PARENT_DAMPING_GAIN
-            * outward_speed
-            * barrier_ratio
-        )
-        velocity_match_force = (
-            parent_velocity - robot.velocity
-        ) * (
-            COMM_PARENT_VELOCITY_MATCH_GAIN
-            * barrier_ratio
-        )
-        return limit_vector(
-            spring_force + velocity_match_force,
-            COMM_GUARD_FORCE_LIMIT,
-        )
-    target = find_nearest_connected_robot(robot, grid)
-    if target is None:
-        return pygame.Vector2()
-    delta = target.position - robot.position
-    distance = delta.length()
-    if distance <= EPSILON:
-        return pygame.Vector2()
-    toward_target = delta / distance
-    target_velocity = getattr(target, "velocity", pygame.Vector2())
-    recovery_force = (
-        toward_target
-        * COMM_RECOVERY_GAIN
-        * min(distance, COMM_RECOVERY_RANGE)
-        + (target_velocity - robot.velocity)
-        * COMM_PARENT_VELOCITY_MATCH_GAIN
-    )
-    return limit_vector(recovery_force, COMM_GUARD_FORCE_LIMIT)
-
-
 def get_communication_stats(robots):
     if base_station is None:
         return {
@@ -7685,14 +7526,14 @@ def get_collective_transfer_direction(
     if region not in {"BOTTOM", "JUNCTION"}:
         return next_direction, 0.0
 
-    frontier_weight = base_front_equilibrium_weight(robot)
-    continuity_weight = collective_equilibrium_activation()
+    frontier_weight = transfer_front_follow_weight(robot)
+    continuity_weight = transfer_follow_activation()
     follow_weight = (
         continuity_weight
         * (
-            BASE_FRONT_FOLLOW_MIN_WEIGHT
+            TRANSFER_FOLLOW_MIN_WEIGHT
             + (
-                1.0 - BASE_FRONT_FOLLOW_MIN_WEIGHT
+                1.0 - TRANSFER_FOLLOW_MIN_WEIGHT
             )
             * frontier_weight
         )
@@ -7710,43 +7551,28 @@ def get_collective_transfer_direction(
     return blended.normalize(), follow_weight
 
 
-def compute_pressure_coupled_edf_force(
+def compute_goal_force(
     robot: "Robot",
 ) -> pygame.Vector2:
-    """Project available SPH pressure along the selected branch EDF."""
+    """HydroSwarm Eq. (15): pressure-independent goal attraction."""
+
     if (
         robot.role != "NORMAL"
         or not robot.connected_to_base
     ):
         return pygame.Vector2()
+
     region = get_robot_region(robot.position)
+
+    # Current DFS-selected branch is the active goal region.
     if (
         phase == SimulationPhase.EXPLORE_BRANCH
         and region in {"JUNCTION", active_branch}
     ):
         target_branch = active_branch
-        ramp = smoothstep01(
-            branch_entry_timer / max(EDF_PRESSURE_RAMP_TIME, EPSILON)
-        )
-        # Open sustained cruise from the measured RIGHT-flow event rather
-        # than waiting for the full Base pulse timer.  A short smooth blend
-        # avoids replacing the old pressure oscillation with an EDF step.
-        cruise_blend = get_initial_release_cruise_blend()
-        phase_multiplier = (
-            1.0
-            + (
-                EXPLORATION_CRUISE_EDF_MULTIPLIER - 1.0
-            )
-            * cruise_blend
-        )
-        force_limit = (
-            EDF_PRESSURE_FORCE_LIMIT
-            + (
-                EXPLORATION_EDF_FORCE_LIMIT
-                - EDF_PRESSURE_FORCE_LIMIT
-            )
-            * cruise_blend
-        )
+
+    # During physical backtracking/transfer,
+    # the next DFS branch becomes the goal region.
     elif (
         phase in {
             SimulationPhase.PRESSURE_PUSH,
@@ -7757,63 +7583,26 @@ def compute_pressure_coupled_edf_force(
         and region in {"BOTTOM", "JUNCTION", transfer_branch}
     ):
         target_branch = transfer_branch
-        ramp = (
-            1.0
-            if phase == SimulationPhase.FLOW_BACKTRACK
-            else smoothstep01(
-                pressure_push_timer / max(PRESSURE_RAMP_TIME, EPSILON)
-            )
-        )
-        phase_multiplier = (
-            TRANSFER_EDF_FORCE_MULTIPLIER
-            * transfer_target_motion_scale
-        )
-        force_limit = EDF_PRESSURE_FORCE_LIMIT
+
     else:
         return pygame.Vector2()
-    normalized_pressure = max(
-        0.0,
-        robot.pressure
-        / max(PRESSURE_GAIN * robot.density, EPSILON),
-    )
-    magnitude = min(
-        force_limit,
-        EDF_PRESSURE_COUPLING_GAIN
-        * normalized_pressure
-        * ramp
-        * phase_multiplier
-        * relay_motion_scale,
-    )
-    if (
-        phase == SimulationPhase.EXPLORE_BRANCH
-        and region == "JUNCTION"
-    ):
-        # Quota closure controls only the source-side feed.  Robots that have
-        # already entered the Branch retain the original pressure-coupled EDF
-        # so their frontier/SPH behavior is unchanged.
-        magnitude *= branch_fill_feed_scale
-    if (
-        phase in {
-            SimulationPhase.PRESSURE_PUSH,
-            SimulationPhase.FLOW_BACKTRACK,
-        }
-        and transfer_branch is not None
-        and region in {"BOTTOM", "JUNCTION"}
-    ):
-        edf_direction, _ = get_collective_transfer_direction(
-            robot,
-        )
-    else:
-        edf_direction = geodesic_edf_direction(
-            robot.position,
-            target_branch,
-        )
-    return edf_direction * magnitude
 
+    # geodesic_edf_direction() already returns the
+    # normalized negative gradient direction -∇phi / ||∇phi||.
+    negative_gradient = geodesic_edf_direction(
+        robot.position,
+        target_branch,
+    )
 
-def compute_virtual_valve_force(robot: "Robot") -> pygame.Vector2:
-    """Compatibility no-op: runtime valves are physical robot formations."""
-    return pygame.Vector2()
+    if negative_gradient.length_squared() <= EPSILON:
+        return pygame.Vector2()
+
+    return (
+        GOAL_GAIN
+        * negative_gradient
+        / (negative_gradient.length() + GOAL_EPSILON)
+    )
+
 
 def get_branch_ordering_robots(robots) -> list["Robot"]:
     """Return mobile Base-connected mass used by the branch-ordering layer."""
@@ -8124,12 +7913,12 @@ def rollout_virtual_valve_force(
             continue
         entrance = get_branch_entrance(closed_branch)
         distance = position.distance_to(entrance)
-        if distance >= VIRTUAL_VALVE_RADIUS:
+        if distance >= FLOW_ROLLOUT_VALVE_RADIUS:
             continue
         inward = junction_center - entrance
         if inward.length_squared() <= EPSILON:
             continue
-        ratio = 1.0 - distance / VIRTUAL_VALVE_RADIUS
+        ratio = 1.0 - distance / FLOW_ROLLOUT_VALVE_RADIUS
         force += inward.normalize() * FLOW_ROLLOUT_VALVE_GAIN * ratio**2
     return force
 
@@ -8154,32 +7943,14 @@ def compute_rollout_densities(particles: list[RolloutParticle]) -> None:
 def compute_rollout_pressures(
     particles: list[RolloutParticle],
     reference_density: float,
-    stiffness_exponent: float,
 ) -> None:
     for particle in particles:
         ratio = particle.density / max(reference_density, EPSILON)
         particle.pressure = (
             PRESSURE_GAIN
             * particle.density
-            * (ratio**stiffness_exponent - 1.0)
+            * (ratio**STIFFNESS_EXPONENT - 1.0)
         )
-
-
-def rollout_stiffness_for_branch(
-    branch: str,
-    incoming_direction: pygame.Vector2,
-) -> tuple[float, float]:
-    """Return temporary lambda and normalized material-mode transition cost."""
-    turn_ratio = angle_between(
-        incoming_direction,
-        BRANCH_DIRECTIONS[branch],
-    ) / math.pi
-    mode_cost = clamp(turn_ratio, 0.0, 1.0)
-    stiffness = (
-        STIFFNESS_EXPONENT_RIGID
-        - (STIFFNESS_EXPONENT_RIGID - STIFFNESS_EXPONENT_SOFT) * mode_cost
-    )
-    return stiffness, mode_cost
 
 
 def evaluate_rollout_communication_risk(
@@ -8284,18 +8055,12 @@ def evaluate_flow_preserving_rollout(
             "rollout_connected_ratio": 0.0,
             "rollout_margin": -COMM_RANGE,
             "stabilization": 1.0,
-            "lambda_mode": 1.0,
-            "rollout_lambda": STIFFNESS_EXPONENT_SOFT,
             "predicted_entry_ratio": 0.0,
             "rollout_robot_count": 0,
             "proxy_primary_count": 0,
             "proxy_context_count": 0,
         }
 
-    rollout_lambda, lambda_mode_cost = rollout_stiffness_for_branch(
-        branch,
-        incoming_direction,
-    )
     particles = [
         RolloutParticle(
             robot_id=robot.robot_id,
@@ -8324,7 +8089,6 @@ def evaluate_flow_preserving_rollout(
         compute_rollout_pressures(
             particles,
             reference_density,
-            rollout_lambda,
         )
         accelerations = [pygame.Vector2() for _ in particles]
 
@@ -8392,16 +8156,19 @@ def evaluate_flow_preserving_rollout(
                     accelerations[i] += viscosity_force
                     accelerations[j] -= viscosity_force
 
-                if distance < SAFE_RADIUS:
-                    direction_away = r_ij / distance
-                    penetration_ratio = (SAFE_RADIUS - distance) / SAFE_RADIUS
-                    repulsion = (
-                        REPULSION_GAIN
-                        * penetration_ratio
-                        * direction_away
+                repulsion = (
+                    REPULSION_GAIN
+                    * (
+                        1.0
+                        / max(distance, SAFE_RADIUS) ** 2
                     )
-                    accelerations[i] += repulsion
-                    accelerations[j] -= repulsion
+                    * (
+                        r_ij
+                        / (distance + EPSILON)
+                    )
+                )
+                accelerations[i] += repulsion
+                accelerations[j] -= repulsion
 
         for index, particle in enumerate(particles):
             region = get_robot_region(particle.position)
@@ -8551,8 +8318,6 @@ def evaluate_flow_preserving_rollout(
         "rollout_connected_ratio": connected_ratio,
         "rollout_margin": robust_margin,
         "stabilization": stabilization,
-        "lambda_mode": lambda_mode_cost,
-        "rollout_lambda": rollout_lambda,
         "predicted_entry_ratio": entered / max(primary_count, 1),
         "rollout_robot_count": len(particles),
         "proxy_primary_count": primary_count,
@@ -8639,7 +8404,6 @@ def branch_efficiency_cost(
         + BRANCH_COST_COLLISION_RISK_WEIGHT * rollout["collision_risk"]
         + BRANCH_COST_ROLLOUT_COMM_WEIGHT * rollout["rollout_comm"]
         + BRANCH_COST_RELAY_WEIGHT * relay
-        + BRANCH_COST_LAMBDA_MODE_WEIGHT * rollout["lambda_mode"]
         + BRANCH_COST_STABILIZATION_WEIGHT * rollout["stabilization"]
         + BRANCH_COST_TRANSPORT_WEIGHT * transport
         + BRANCH_COST_PROXY_MASS_WEIGHT * proxy_mass
@@ -9185,7 +8949,7 @@ def choose_next_branch(robots, reference_density: float):
     global last_flow_rollout_scores
     global detected_branch_candidates, collision_points
     global effective_branch_widths
-    global selected_branch_entry_lambda, branch_entry_timer
+    global branch_entry_timer
     global cross_branch_carry_until, cross_branch_carry_peak_scale
 
     selected_uid = distributed_consensus_branch
@@ -9216,10 +8980,6 @@ def choose_next_branch(robots, reference_density: float):
     active_branch_uid = selected_uid
     branch_order_plan.append(selected_uid)
     branch_fixture_order_plan.append(selected)
-    selected_branch_entry_lambda, _ = rollout_stiffness_for_branch(
-        selected,
-        previous_branch_direction,
-    )
     branch_entry_timer = 0.0
     initialize_relay_plan(selected)
 
@@ -9249,8 +9009,7 @@ def choose_next_branch(robots, reference_density: float):
 
     print(
         f"[DFS] local-cost selected={branch_identity_label(selected_uid)}, "
-        f"cost={selected_score['cost']:.3f}, "
-        f"entry_lambda={selected_branch_entry_lambda:.3f}"
+        f"cost={selected_score['cost']:.3f}"
     )
     return selected
 
@@ -11263,22 +11022,6 @@ def release_shepherd_line_at_junction(
         # exactly the same returned robot IDs. No WHO re-election occurs.
         junction_guard_groups[branch] = sorted(retained_ids)
 
-        retained_set = set(retained_ids)
-        viscoelastic_rest_lengths_copy = {
-            pair: value
-            for pair, value in viscoelastic_rest_lengths.items()
-            if not retained_set.intersection(pair)
-        }
-        viscoelastic_last_seen_copy = {
-            pair: value
-            for pair, value in viscoelastic_last_seen.items()
-            if not retained_set.intersection(pair)
-        }
-        viscoelastic_rest_lengths.clear()
-        viscoelastic_rest_lengths.update(viscoelastic_rest_lengths_copy)
-        viscoelastic_last_seen.clear()
-        viscoelastic_last_seen.update(viscoelastic_last_seen_copy)
-
         restore_jump = max(
             (
                 robot.position.distance_to(before[robot.robot_id])
@@ -11357,30 +11100,6 @@ def compute_densities(robots, grid):
         robot_i.density = max(density, EPSILON)
 
 
-def get_effective_stiffness_exponent() -> float:
-    """Adaptive lambda schedule for real branch switching and pressure push."""
-    if phase == SimulationPhase.PRESSURE_PUSH:
-        return STIFFNESS_EXPONENT_PRESSURE_PUSH
-    if phase == SimulationPhase.JUNCTION_SWITCH:
-        return STIFFNESS_EXPONENT_SOFT
-    if phase in {
-        SimulationPhase.EXPLORE_BRANCH,
-        SimulationPhase.FORM_SHEPHERD_BOUNDARY,
-        SimulationPhase.FILL_BEHIND_SHEPHERD,
-    }:
-        recovery = clamp(
-            branch_entry_timer / max(BRANCH_STIFFNESS_RECOVERY_TIME, EPSILON),
-            0.0,
-            1.0,
-        )
-        return (
-            selected_branch_entry_lambda
-            + (STIFFNESS_EXPONENT_RIGID - selected_branch_entry_lambda)
-            * recovery
-        )
-    return STIFFNESS_EXPONENT_RIGID
-
-
 def robot_is_in_shepherd_packing_zone(
     robot: "Robot",
     branch: str,
@@ -11399,7 +11118,7 @@ def robot_is_in_shepherd_packing_zone(
     return near_depth <= depth <= boundary_depth
 
 
-def base_front_equilibrium_weight(robot: "Robot") -> float:
+def transfer_front_follow_weight(robot: "Robot") -> float:
     """Continuous membership of the upper Base/Junction swarm frontier.
 
     The Junction part is the union of the incoming upper front and the
@@ -11416,7 +11135,7 @@ def base_front_equilibrium_weight(robot: "Robot") -> float:
         )
         return 1.0 - smoothstep01(
             depth_from_top
-            / max(BASE_FRONT_BAND_DEPTH, EPSILON)
+            / max(TRANSFER_FRONT_FOLLOW_BAND_DEPTH, EPSILON)
         )
     if region == "JUNCTION":
         incoming_front = smoothstep01(
@@ -11444,30 +11163,11 @@ def base_front_equilibrium_weight(robot: "Robot") -> float:
     return 0.0
 
 
-def branch_tail_equilibrium_weight(robot: "Robot") -> float:
-    """Continuous membership of the active Branch's rear/mouth cohort."""
-    if (
-        robot.role != "NORMAL"
-        or robot.base_reserve
-        or get_robot_region(robot.position) != active_branch
-    ):
-        return 0.0
-    depth = branch_depth_from_junction(
-        robot.position,
-        active_branch,
-    )
-    if depth > BASE_FRONT_BRANCH_TAIL_DEPTH:
-        return 0.0
-    return 1.0 - smoothstep01(
-        depth / max(BASE_FRONT_BRANCH_TAIL_DEPTH, EPSILON)
-    )
-
-
-def collective_equilibrium_activation() -> float:
+def transfer_follow_activation() -> float:
     """Keep a weak cross-section active before the gap controller reacts."""
     control = smoothstep01(transfer_gap_control)
     if phase == SimulationPhase.FILL_BEHIND_SHEPHERD:
-        floor = BASE_FRONT_FILL_ACTIVATION_FLOOR
+        floor = TRANSFER_FOLLOW_FILL_ACTIVATION_FLOOR
     elif (
         phase in {
             SimulationPhase.PRESSURE_PUSH,
@@ -11476,133 +11176,10 @@ def collective_equilibrium_activation() -> float:
         and transfer_branch is not None
         and not final_base_transfer_active
     ):
-        floor = BASE_FRONT_HANDOFF_ACTIVATION_FLOOR
+        floor = TRANSFER_FOLLOW_HANDOFF_ACTIVATION_FLOOR
     else:
         return 0.0
     return floor + (1.0 - floor) * control
-
-
-def adaptive_equilibrium_radius(robot: "Robot") -> float:
-    """Phase-local equilibrium spacing used by pair repulsion."""
-    if (
-        phase == SimulationPhase.RETURN_TO_BASE
-        and robot.role == "NORMAL"
-        and get_robot_region(robot.position) in {"JUNCTION", "BOTTOM"}
-    ):
-        return max(
-            ROBOT_RADIUS * 2.05,
-            SAFE_RADIUS * RETURN_PACKED_EQUILIBRIUM_SCALE,
-        )
-    if (
-        phase in {
-            SimulationPhase.MOVE_TO_JUNCTION,
-            SimulationPhase.EXPLORE_BRANCH,
-        }
-        and robot.role == "NORMAL"
-        and simulation_time
-        < BASE_COMPRESSION_DURATION
-        + BASE_EQUILIBRIUM_RELEASE_DURATION
-    ):
-        release_progress = smoothstep01(
-            (
-                simulation_time - BASE_COMPRESSION_DURATION
-            )
-            / max(BASE_EQUILIBRIUM_RELEASE_DURATION, EPSILON)
-        )
-        equilibrium_scale = (
-            BASE_PACKED_EQUILIBRIUM_SCALE
-            + (
-                NORMAL_EQUILIBRIUM_SCALE
-                - BASE_PACKED_EQUILIBRIUM_SCALE
-            )
-            * release_progress
-        )
-        return max(
-            ROBOT_RADIUS * 2.05,
-            SAFE_RADIUS * equilibrium_scale,
-        )
-    branch_feed_phase = phase in {
-        SimulationPhase.EXPLORE_BRANCH,
-        SimulationPhase.FORM_SHEPHERD_BOUNDARY,
-        SimulationPhase.FILL_BEHIND_SHEPHERD,
-    }
-    region = get_robot_region(robot.position)
-    if branch_feed_phase and robot.role == "NORMAL":
-        if (
-            phase == SimulationPhase.FILL_BEHIND_SHEPHERD
-            and robot_is_in_shepherd_packing_zone(
-                robot,
-                active_branch,
-            )
-        ):
-            return max(
-                ROBOT_RADIUS * 2.05,
-                SAFE_RADIUS * SHEPHERD_PACKED_EQUILIBRIUM_SCALE,
-            )
-        if region == active_branch:
-            return max(
-                ROBOT_RADIUS * 2.05,
-                branch_fill_equilibrium_spacing(active_branch),
-            )
-        if (
-            phase == SimulationPhase.FILL_BEHIND_SHEPHERD
-            and region in {"JUNCTION", "BOTTOM"}
-        ):
-            continuity_expansion = (
-                FILL_TAIL_EQUILIBRIUM_EXPANSION
-                * smoothstep01(transfer_gap_control)
-            )
-            return (
-                SAFE_RADIUS
-                * JUNCTION_TAIL_EQUILIBRIUM_SCALE
-                * (1.0 + continuity_expansion)
-            )
-    if (
-        phase in {
-            SimulationPhase.PRESSURE_PUSH,
-            SimulationPhase.FLOW_BACKTRACK,
-        }
-        and transfer_branch is not None
-        and not final_base_transfer_active
-    ):
-        front_weight = base_front_equilibrium_weight(robot)
-        if front_weight > 0.0:
-            expansion = (
-                BASE_FRONT_EQUILIBRIUM_EXPANSION
-                * front_weight
-                * collective_equilibrium_activation()
-            )
-            return (
-                SAFE_RADIUS
-                * NORMAL_EQUILIBRIUM_SCALE
-                * (1.0 + expansion)
-            )
-    return SAFE_RADIUS * NORMAL_EQUILIBRIUM_SCALE
-
-
-def get_initial_release_event_decay() -> float:
-    """Smoothly remove stored Base energy after RIGHT flow is established."""
-    if initial_release_event_time is None:
-        return 1.0
-    elapsed = simulation_time - initial_release_event_time
-    return 1.0 - smoothstep01(
-        elapsed / max(INITIAL_RELEASE_EVENT_DECAY_TIME, EPSILON)
-    )
-
-
-def get_initial_release_cruise_blend() -> float:
-    """Blend sustained branch EDF from the flow event, with a time fallback."""
-    if initial_release_event_time is not None:
-        elapsed = simulation_time - initial_release_event_time
-        return smoothstep01(
-            elapsed / max(INITIAL_RELEASE_EDF_BLEND_TIME, EPSILON)
-        )
-    if (
-        simulation_time
-        >= BASE_COMPRESSION_DURATION + BASE_EXPANSION_BOOST_DURATION
-    ):
-        return 1.0
-    return 0.0
 
 
 def update_initial_release_flow_event(
@@ -11684,50 +11261,7 @@ def update_initial_release_flow_event(
     return True
 
 
-def get_base_pressure_scale() -> float:
-    """Continuous pulse that yields to sustained RIGHT flow when established."""
-    if simulation_time < BASE_COMPRESSION_DURATION:
-        return BASE_COMPRESSION_PRESSURE_SCALE
-
-    elapsed = simulation_time - BASE_COMPRESSION_DURATION
-    if elapsed >= BASE_EXPANSION_BOOST_DURATION:
-        return SPH_MOTION_PRESSURE_BOOST
-
-    progress = clamp(
-        elapsed / max(BASE_EXPANSION_BOOST_DURATION, EPSILON),
-        0.0,
-        1.0,
-    )
-    rise = smoothstep01(
-        progress / max(BASE_EXPANSION_RAMP_FRACTION, EPSILON)
-    )
-    fall = smoothstep01(
-        (
-            progress
-            - (1.0 - BASE_EXPANSION_RAMP_FRACTION)
-        )
-        / max(BASE_EXPANSION_RAMP_FRACTION, EPSILON)
-    )
-    pressure_scale = (
-        BASE_COMPRESSION_PRESSURE_SCALE
-        + (
-            BASE_EXPANSION_PRESSURE_SCALE
-            - BASE_COMPRESSION_PRESSURE_SCALE
-        )
-        * rise
-    )
-    timed_scale = pressure_scale + (
-        SPH_MOTION_PRESSURE_BOOST - pressure_scale
-    ) * fall
-    event_decay = get_initial_release_event_decay()
-    return (
-        SPH_MOTION_PRESSURE_BOOST
-        + (timed_scale - SPH_MOTION_PRESSURE_BOOST)
-        * event_decay
-    )
-
-
-def initial_pressure_release_active() -> bool:
+def initial_safety_conditioning_active() -> bool:
     """Keep shock guards until timeout or the event-triggered decay finishes."""
     if phase not in {
         SimulationPhase.MOVE_TO_JUNCTION,
@@ -11743,7 +11277,7 @@ def initial_pressure_release_active() -> bool:
         )
     return (
         simulation_time
-        < BASE_COMPRESSION_DURATION + BASE_EXPANSION_BOOST_DURATION
+        < BASE_COMPRESSION_DURATION + INITIAL_SAFETY_WINDOW_DURATION
     )
 
 
@@ -11767,93 +11301,6 @@ def get_base_compression_envelope() -> float:
         )
     )
     return rise * fall
-
-
-def get_stored_compression_pressure_envelope() -> float:
-    """Stored compression energy retained as a decaying SPH pressure floor."""
-    elapsed = simulation_time - BASE_COMPRESSION_DURATION
-    if elapsed <= 0.0 or elapsed >= BASE_STORED_PRESSURE_DURATION:
-        return 0.0
-    rise = smoothstep01(
-        elapsed / max(BASE_STORED_PRESSURE_RISE_TIME, EPSILON)
-    )
-    decay = 1.0 - smoothstep01(
-        (
-            elapsed - BASE_STORED_PRESSURE_DECAY_START
-        )
-        / max(
-            BASE_STORED_PRESSURE_DURATION
-            - BASE_STORED_PRESSURE_DECAY_START,
-            EPSILON,
-        )
-    )
-    return rise * decay * get_initial_release_event_decay()
-
-
-def get_base_piston_reaction_envelope() -> float:
-    """Fast release followed by a bounded decay of the Base-wall reaction."""
-    elapsed = simulation_time - BASE_COMPRESSION_DURATION
-    if elapsed <= 0.0 or elapsed >= BASE_PISTON_REACTION_DURATION:
-        return 0.0
-    rise = smoothstep01(
-        elapsed / max(BASE_PISTON_REACTION_RISE_TIME, EPSILON)
-    )
-    decay = 1.0 - smoothstep01(
-        (
-            elapsed - BASE_PISTON_REACTION_RISE_TIME
-        )
-        / max(
-            BASE_PISTON_REACTION_DURATION
-            - BASE_PISTON_REACTION_RISE_TIME,
-            EPSILON,
-        )
-    )
-    return rise * decay * get_initial_release_event_decay()
-
-
-def compute_base_piston_reaction_force(
-    robot: "Robot",
-) -> pygame.Vector2:
-    """Convert compressed SPH pressure at the Base wall into upward thrust."""
-    if (
-        phase not in {
-            SimulationPhase.MOVE_TO_JUNCTION,
-            SimulationPhase.EXPLORE_BRANCH,
-        }
-        or robot.role != "NORMAL"
-        or get_robot_region(robot.position) != "BOTTOM"
-    ):
-        return pygame.Vector2()
-    envelope = get_base_piston_reaction_envelope()
-    if envelope <= 0.0:
-        return pygame.Vector2()
-    depth_fraction = clamp(
-        (robot.position.y - bottom_rect.top)
-        / max(bottom_rect.height, EPSILON),
-        0.0,
-        1.0,
-    )
-    wall_weight = smoothstep01(
-        (
-            depth_fraction - BASE_PISTON_REACTION_DEPTH_START
-        )
-        / max(
-            1.0 - BASE_PISTON_REACTION_DEPTH_START,
-            EPSILON,
-        )
-    )
-    normalized_pressure = (
-        robot.pressure
-        / max(PRESSURE_GAIN * robot.density, EPSILON)
-    )
-    magnitude = min(
-        BASE_PISTON_REACTION_FORCE_LIMIT,
-        BASE_PISTON_REACTION_GAIN
-        * normalized_pressure
-        * wall_weight
-        * envelope,
-    )
-    return pygame.Vector2(0.0, -magnitude)
 
 
 def compute_initial_junction_soft_wall_force(
@@ -11892,128 +11339,14 @@ def compute_initial_junction_soft_wall_force(
 
 
 def compute_pressures(robots, reference_density):
-    effective_lambda = get_effective_stiffness_exponent()
-    exploration_floor_ramp = (
-        smoothstep01(
-            branch_entry_timer
-            / max(EXPLORATION_PRESSURE_FLOOR_RAMP_TIME, EPSILON)
-        )
-        if phase == SimulationPhase.EXPLORE_BRANCH
-        else 0.0
-    )
     for robot in robots:
         ratio = robot.density / max(reference_density, EPSILON)
         robot.density_ratio = ratio
-        raw_pressure = (
+        robot.pressure = (
             PRESSURE_GAIN
             * robot.density
-            * (ratio**effective_lambda - 1.0)
+            * (ratio**STIFFNESS_EXPONENT - 1.0)
         )
-        # Negative pressure creates tensile clumping in particle methods.
-        # Cohesion is supplied by the explicit viscoelastic links, leaving
-        # this SPH channel compressive and numerically stable.
-        robot.pressure = max(0.0, raw_pressure)
-        if robot.role in {"NORMAL", "FRONTIER_SHEPHERD"}:
-            if phase == SimulationPhase.MOVE_TO_JUNCTION:
-                robot.pressure *= get_base_pressure_scale()
-            elif phase == SimulationPhase.EXPLORE_BRANCH:
-                robot.pressure *= (
-                    get_base_pressure_scale()
-                    if simulation_time
-                    < BASE_COMPRESSION_DURATION
-                    + BASE_EXPANSION_BOOST_DURATION
-                    else SPH_MOTION_PRESSURE_BOOST
-                )
-                if (
-                    not robot.base_reserve
-                    and get_robot_region(robot.position)
-                    in {"JUNCTION", active_branch}
-                ):
-                    exploration_pressure_floor = (
-                        PRESSURE_GAIN
-                        * robot.density
-                        * EXPLORATION_PRESSURE_FLOOR
-                        * exploration_floor_ramp
-                    )
-                    robot.pressure = max(
-                        robot.pressure,
-                        exploration_pressure_floor,
-                    )
-            elif phase == SimulationPhase.FILL_BEHIND_SHEPHERD:
-                if robot_is_in_shepherd_packing_zone(
-                    robot,
-                    active_branch,
-                ):
-                    robot.pressure *= (
-                        SHEPHERD_FILL_COMPRESSION_PRESSURE_SCALE
-                    )
-                else:
-                    robot.pressure *= SPH_MOTION_PRESSURE_BOOST
-            elif phase in {
-                SimulationPhase.PRESSURE_PUSH,
-                SimulationPhase.FLOW_BACKTRACK,
-            }:
-                robot.pressure *= SHEPHERD_PACKED_PRESSURE_BOOST
-            elif phase == SimulationPhase.RETURN_TO_BASE:
-                robot.pressure *= RETURN_PACKING_PRESSURE_SCALE
-            if phase in {
-                SimulationPhase.MOVE_TO_JUNCTION,
-                SimulationPhase.EXPLORE_BRANCH,
-            }:
-                stored_pressure_floor = (
-                    PRESSURE_GAIN
-                    * robot.density
-                    * BASE_STORED_PRESSURE_FLOOR
-                    * get_stored_compression_pressure_envelope()
-                )
-                robot.pressure = max(
-                    robot.pressure,
-                    stored_pressure_floor,
-                )
-            if (
-                phase in {
-                    SimulationPhase.PRESSURE_PUSH,
-                    SimulationPhase.FLOW_BACKTRACK,
-                }
-                and transfer_branch is not None
-                and robot.transfer_target == transfer_branch
-                and get_robot_region(robot.position)
-                in {"JUNCTION", transfer_branch}
-            ):
-                transfer_ramp = (
-                    1.0
-                    if phase == SimulationPhase.FLOW_BACKTRACK
-                    else smoothstep01(
-                        pressure_push_timer
-                        / max(PRESSURE_RAMP_TIME, EPSILON)
-                    )
-                )
-                transfer_pressure_floor = (
-                    PRESSURE_GAIN
-                    * robot.density
-                    * TRANSFER_PRESSURE_FLOOR
-                    * transfer_ramp
-                )
-                robot.pressure = max(
-                    robot.pressure,
-                    transfer_pressure_floor,
-                )
-        if (
-            phase in {
-                SimulationPhase.PRESSURE_PUSH,
-                SimulationPhase.FLOW_BACKTRACK,
-            }
-            and robot.role == "SHEPHERD"
-        ):
-            ramp = (
-                1.0
-                if phase == SimulationPhase.FLOW_BACKTRACK
-                else smoothstep01(
-                    pressure_push_timer
-                    / max(PRESSURE_RAMP_TIME, EPSILON)
-                )
-            )
-            robot.pressure += PRESSURE_GAIN * robot.density * SHEPHERD_PRESSURE_FACTOR * ramp
 
 
 def update_transfer_continuity_control(robots) -> None:
@@ -12235,13 +11568,13 @@ def compute_pebble_flow_guidance(
     robot: "Robot",
     decision_force: pygame.Vector2,
 ) -> pygame.Vector2:
-    """Condition only route/EDF propulsion using locally relayed VISITED facts.
+    """Condition only Physical-DFS route propulsion using locally relayed VISITED facts.
 
     Near a completed mouth, positive propulsion along the observed ingress
     tangent is smoothly attenuated and a weak return-bearing bias is added.
     Once the robot has physically crossed the observed mouth plane, recovery
-    ramps up. Physical SPH, Kelvin-Voigt, cohesion, collision, and connectivity
-    forces never enter this function.
+    ramps up. SPH pressure/viscosity, goal attraction, and collision repulsion
+    never enter this function.
     """
     robot.last_pebble_guidance_force = 0.0
     robot.last_pebble_guidance_weight = 0.0
@@ -12617,29 +11950,26 @@ def compute_route_force(robot):
             and robot.transfer_target == "BOTTOM"
             and region == active_branch
         ):
-            force = (
-                get_backtrack_direction(active_branch)
-                * PRESSURE_BACKTRACK_BODY_FORCE
-            )
+            # No direct backtrack body force.
+            # Reverse motion must emerge from the physical Shepherd piston
+            # and SPH pressure propagation.
+            force = pygame.Vector2()
+
         elif (
             final_base_transfer_active
             and robot.transfer_target == "BOTTOM"
             and region in {"JUNCTION", "BOTTOM"}
         ):
             force = direction_toward_base_path(robot.position) * ROUTE_FORCE
+
         elif (
-            robot.transfer_target == transfer_branch
+            transfer_branch is not None
+            and robot.transfer_target == transfer_branch
             and region == active_branch
         ):
-            force = (
-                get_backtrack_direction(active_branch)
-                * PRESSURE_BACKTRACK_BODY_FORCE
-                * (
-                    1.0
-                    + TRANSFER_CONTINUITY_SOURCE_FORCE_BOOST
-                    * transfer_gap_control
-                )
-            )
+            # Source-branch NORMAL robots are not pulled backward directly.
+            force = pygame.Vector2()
+
         elif (
             transfer_branch is not None
             and robot.transfer_target == transfer_branch
@@ -12650,16 +11980,17 @@ def compute_route_force(robot):
             )
             route_scale = clamp(
                 transfer_target_motion_scale
-                + BASE_FRONT_FOLLOW_FORCE_BOOST
+                + TRANSFER_FOLLOW_ROUTE_BOOST
                 * follow_weight,
                 TRANSFER_CONTINUITY_MIN_TARGET_SCALE,
-                BASE_FRONT_FOLLOW_MAX_ROUTE_SCALE,
+                TRANSFER_FOLLOW_MAX_ROUTE_SCALE,
             )
             force = (
                 transfer_direction
                 * ROUTE_FORCE
                 * route_scale
             )
+
         else:
             force = pygame.Vector2()
     elif phase == SimulationPhase.FLOW_BACKTRACK:
@@ -12691,10 +12022,10 @@ def compute_route_force(robot):
                 )
                 route_scale = clamp(
                     transfer_target_motion_scale
-                    + BASE_FRONT_FOLLOW_FORCE_BOOST
+                    + TRANSFER_FOLLOW_ROUTE_BOOST
                     * follow_weight,
                     TRANSFER_CONTINUITY_MIN_TARGET_SCALE,
-                    BASE_FRONT_FOLLOW_MAX_ROUTE_SCALE,
+                    TRANSFER_FOLLOW_MAX_ROUTE_SCALE,
                 )
                 force = (
                     transfer_direction
@@ -12785,185 +12116,13 @@ def compute_route_force(robot):
     return force
 
 
-def compute_long_range_gap_attraction_force(
-    robot: "Robot",
-    spatial_grid,
-) -> pygame.Vector2:
-    """Join the broad Base/Junction frontier to the Branch rear as one body.
-
-    No robot is elected or assigned a special role.  Every NORMAL robot in the
-    continuous upper Base/Junction band and every NORMAL robot at the Branch
-    rear receives an extended, reciprocal equilibrium interaction.  Candidate
-    peers are matched by their deployment-lane coordinate rather than their
-    current screen coordinate, so a 90-degree turn forms parallel links across
-    the corridor width instead of concentrating them at one corner.
-    """
-    filling_active = phase == SimulationPhase.FILL_BEHIND_SHEPHERD
-    handoff_active = (
-        phase in {
-            SimulationPhase.PRESSURE_PUSH,
-            SimulationPhase.FLOW_BACKTRACK,
-        }
-        and transfer_branch is not None
-        and not final_base_transfer_active
-    )
-    if (
-        not (filling_active or handoff_active)
-        or robot.role != "NORMAL"
-        or robot.base_reserve
-    ):
-        return pygame.Vector2()
-
-    front_weight = base_front_equilibrium_weight(robot)
-    tail_weight = branch_tail_equilibrium_weight(robot)
-    endpoint_weight = max(front_weight, tail_weight)
-    control_weight = collective_equilibrium_activation()
-    if endpoint_weight <= 0.0 or control_weight <= EPSILON:
-        return pygame.Vector2()
-
-    radius_sq = BASE_FRONT_EQUILIBRIUM_RADIUS**2
-    center_cell_x, center_cell_y = cell_key(robot.position)
-    cell_reach = max(
-        1,
-        math.ceil(
-            BASE_FRONT_EQUILIBRIUM_RADIUS / CELL_SIZE
-        ),
-    )
-    candidates = []
-    for other in (
-        other_robot
-        for cell_dx in range(-cell_reach, cell_reach + 1)
-        for cell_dy in range(-cell_reach, cell_reach + 1)
-        for other_robot in spatial_grid.get(
-            (
-                center_cell_x + cell_dx,
-                center_cell_y + cell_dy,
-            ),
-            (),
-        )
-    ):
-        if (
-            other is robot
-            or other.role != "NORMAL"
-            or other.base_reserve
-        ):
-            continue
-        other_front_weight = base_front_equilibrium_weight(other)
-        other_tail_weight = branch_tail_equilibrium_weight(other)
-        if front_weight > 0.0:
-            peer_weight = other_tail_weight
-        else:
-            peer_weight = other_front_weight
-        if peer_weight <= 0.0:
-            continue
-        distance_sq = robot.position.distance_squared_to(
-            other.position,
-        )
-        if (
-            distance_sq > radius_sq
-            or not has_line_of_sight(
-                robot.position,
-                other.position,
-            )
-        ):
-            continue
-        lane_offset = abs(
-            get_cohort_lane_offset(other)
-            - get_cohort_lane_offset(robot)
-        )
-        candidates.append(
-            (
-                lane_offset,
-                distance_sq,
-                other.robot_id,
-                peer_weight,
-                other,
-            )
-        )
-
-    candidates.sort(
-        key=lambda item: (
-            item[0],
-            item[1],
-            item[2],
-        )
-    )
-    linked_candidates = candidates[
-        :BASE_FRONT_LINKS_PER_ROBOT
-    ]
-    if not linked_candidates:
-        return pygame.Vector2()
-
-    force = pygame.Vector2()
-    total_peer_weight = 0.0
-    taper_start = (
-        BASE_FRONT_EQUILIBRIUM_RADIUS
-        * BASE_FRONT_EQUILIBRIUM_TAPER_START_RATIO
-    )
-    for _, _, _, peer_weight, other in linked_candidates:
-        delta = other.position - robot.position
-        distance = delta.length()
-        if distance <= EPSILON:
-            continue
-        taper = (
-            1.0
-            if distance <= taper_start
-            else 1.0 - smoothstep01(
-                (distance - taper_start)
-                / max(
-                    BASE_FRONT_EQUILIBRIUM_RADIUS
-                    - taper_start,
-                    EPSILON,
-                )
-            )
-        )
-        stretch = max(
-            0.0,
-            distance - BASE_FRONT_EQUILIBRIUM_DISTANCE,
-        )
-        direction = delta / distance
-        radial_peer_speed = (
-            other.velocity - robot.velocity
-        ).dot(direction)
-        link_strength = max(
-            0.0,
-            BASE_FRONT_EQUILIBRIUM_GAIN * stretch
-            + BASE_FRONT_EQUILIBRIUM_DAMPING_GAIN
-            * radial_peer_speed,
-        )
-        force += (
-            direction
-            * link_strength
-            * taper
-            * peer_weight
-        )
-        total_peer_weight += peer_weight
-    force /= max(total_peer_weight, EPSILON)
-    reaction_scale = (
-        BASE_FRONT_TAIL_REACTION_SCALE
-        if tail_weight > 0.0
-        else 1.0
-    )
-    force *= endpoint_weight * control_weight * reaction_scale
-    return limit_vector(
-        force,
-        BASE_FRONT_EQUILIBRIUM_FORCE_LIMIT,
-    )
-
-
 def compute_sph_forces(
     robots,
     grid,
     communication_grid,
     dt=1.0 / FPS,
 ):
-    global viscoelastic_step
-    viscoelastic_step += 1
     h_sq = SMOOTHING_LENGTH**2
-    viscoelastic_link_sq = VISCOELASTIC_LINK_RADIUS**2
-    virtual_sq = VIRTUAL_PRESSURE_RADIUS**2
-    backtrack_direction = get_backtrack_direction(active_branch)
-    active_shepherds = get_shepherds(robots)
     checked_pairs = set()
     for robot_i in robots:
         if robot_i.role in {
@@ -12974,10 +12133,7 @@ def compute_sph_forces(
         }:
             robot_i.acceleration.update(0.0, 0.0)
             robot_i.last_sph_pressure_force = 0.0
-            robot_i.last_compression_release_force = 0.0
-            robot_i.last_shepherd_force = 0.0
-            robot_i.last_base_piston_force = 0.0
-            robot_i.last_edf_force = 0.0
+            robot_i.last_goal_force = 0.0
             robot_i.last_pebble_guidance_force = 0.0
             robot_i.last_pebble_guidance_weight = 0.0
             robot_i.last_pebble_guidance_mode = "NONE"
@@ -12992,10 +12148,7 @@ def compute_sph_forces(
             robot_i.acceleration.update(0.0, 0.0)
             robot_i.filtered_acceleration.update(0.0, 0.0)
             robot_i.last_sph_pressure_force = 0.0
-            robot_i.last_compression_release_force = 0.0
-            robot_i.last_shepherd_force = 0.0
-            robot_i.last_base_piston_force = 0.0
-            robot_i.last_edf_force = 0.0
+            robot_i.last_goal_force = 0.0
             robot_i.last_pebble_guidance_force = 0.0
             robot_i.last_pebble_guidance_weight = 0.0
             robot_i.last_pebble_guidance_mode = "NONE"
@@ -13004,53 +12157,11 @@ def compute_sph_forces(
 
         pressure_force = pygame.Vector2()
         viscosity_force = pygame.Vector2()
-        viscoelastic_force = pygame.Vector2()
-        compression_release_force = pygame.Vector2()
         repulsion_force = pygame.Vector2()
         physical_guard_force = pygame.Vector2()
-        virtual_force = pygame.Vector2()
         contact_obstacle_force = pygame.Vector2()
-        cohesion_force = pygame.Vector2()
-        gap_attraction_force = pygame.Vector2()
         neighbor_count = 0
         neighbor_center = pygame.Vector2()
-
-        if (
-            phase in {
-                SimulationPhase.PRESSURE_PUSH,
-                SimulationPhase.FLOW_BACKTRACK,
-            }
-            and robot_i.role == "NORMAL"
-        ):
-            for shepherd in active_shepherds:
-                distance_sq = robot_i.position.distance_squared_to(
-                    shepherd.position
-                )
-                if (
-                    distance_sq > virtual_sq
-                    or branch_progress(robot_i, active_branch)
-                    > branch_progress(shepherd, active_branch) + 2.0
-                ):
-                    continue
-                distance = math.sqrt(max(distance_sq, EPSILON))
-                ratio = max(
-                    0.0,
-                    1.0 - distance / VIRTUAL_PRESSURE_RADIUS,
-                )
-                ramp = (
-                    1.0
-                    if phase == SimulationPhase.FLOW_BACKTRACK
-                    else smoothstep01(
-                        pressure_push_timer
-                        / max(PRESSURE_RAMP_TIME, EPSILON)
-                    )
-                )
-                virtual_force += (
-                    backtrack_direction
-                    * VIRTUAL_PRESSURE_FORCE
-                    * ratio**2
-                    * ramp
-                )
 
         for robot_j in iter_physics_neighbor_candidates(robot_i, grid):
             if robot_i is robot_j or robot_j.role == "PEBBLE":
@@ -13077,130 +12188,7 @@ def compute_sph_forces(
                 + robot_j.pressure / max(robot_j.density**2, EPSILON)
             )
             pressure_force += -coefficient * gradient
-            pair_equilibrium_radius = 0.5 * (
-                adaptive_equilibrium_radius(robot_i)
-                + adaptive_equilibrium_radius(robot_j)
-            )
             v_ij = robot_i.velocity - robot_j.velocity
-            kernel_weight = (
-                spiky_kernel(distance, SMOOTHING_LENGTH)
-                / max(
-                    spiky_kernel(0.0, SMOOTHING_LENGTH),
-                    EPSILON,
-                )
-            )
-            # Physical viscosity acts for shear and separation as well as
-            # compression; nearby robots continuously reach velocity
-            # consensus instead of only damping head-on approaches.
-            viscosity_force += (
-                robot_j.velocity - robot_i.velocity
-            ) * (
-                VISCOELASTIC_VELOCITY_CONSENSUS_GAIN
-                * kernel_weight
-            )
-
-            viscoelastic_pair = (
-                robot_i.role in {"NORMAL", "FRONTIER_SHEPHERD"}
-                and robot_j.role in {"NORMAL", "FRONTIER_SHEPHERD"}
-                and not robot_i.base_reserve
-                and not robot_j.base_reserve
-                and distance_sq <= viscoelastic_link_sq
-            )
-            if viscoelastic_pair:
-                if pair not in viscoelastic_rest_lengths:
-                    viscoelastic_rest_lengths[pair] = clamp(
-                        pair_equilibrium_radius,
-                        VISCOELASTIC_REST_MIN,
-                        VISCOELASTIC_REST_MAX,
-                    )
-                if (
-                    viscoelastic_last_seen.get(pair)
-                    != viscoelastic_step
-                ):
-                    rest_length = viscoelastic_rest_lengths[pair]
-                    equilibrium_target = clamp(
-                        pair_equilibrium_radius,
-                        VISCOELASTIC_REST_MIN,
-                        VISCOELASTIC_REST_MAX,
-                    )
-                    equilibrium_adaptation = clamp(
-                        VISCOELASTIC_EQUILIBRIUM_ADAPTATION * dt,
-                        0.0,
-                        1.0,
-                    )
-                    rest_length += (
-                        equilibrium_target - rest_length
-                    ) * equilibrium_adaptation
-                    relaxation = clamp(
-                        VISCOELASTIC_REST_RELAXATION * dt,
-                        0.0,
-                        1.0,
-                    )
-                    viscoelastic_rest_lengths[pair] = (
-                        rest_length
-                        + (distance - rest_length) * relaxation
-                    )
-                    viscoelastic_last_seen[pair] = viscoelastic_step
-
-                rest_length = viscoelastic_rest_lengths[pair]
-                extension = distance - rest_length
-                radial_relative_speed = v_ij.dot(direction_away)
-                viscoelastic_force += direction_away * (
-                    -VISCOELASTIC_ELASTIC_GAIN * extension
-                    -VISCOELASTIC_DASHPOT_GAIN
-                    * radial_relative_speed
-                )
-
-            if (
-                phase in {
-                    SimulationPhase.PRESSURE_PUSH,
-                    SimulationPhase.FLOW_BACKTRACK,
-                }
-                and robot_i.role == "NORMAL"
-                and robot_j.role == "NORMAL"
-                and distance < COMPRESSION_RELEASE_RADIUS
-            ):
-                average_density_ratio = 0.5 * (
-                    robot_i.density_ratio
-                    + robot_j.density_ratio
-                )
-                density_excess = max(
-                    0.0,
-                    average_density_ratio
-                    - COMPRESSION_RELEASE_DENSITY_RATIO,
-                )
-                spacing_compression = max(
-                    0.0,
-                    1.0
-                    - distance
-                    / max(pair_equilibrium_radius, EPSILON),
-                )
-                release_intensity = max(
-                    density_excess,
-                    spacing_compression * 2.0,
-                )
-                release_weight = (
-                    1.0
-                    - distance / COMPRESSION_RELEASE_RADIUS
-                ) ** 2
-                release_ramp = (
-                    1.0
-                    if phase == SimulationPhase.FLOW_BACKTRACK
-                    else smoothstep01(
-                        pressure_push_timer
-                        / max(
-                            COMPRESSION_RELEASE_RAMP_TIME,
-                            EPSILON,
-                        )
-                    )
-                )
-                compression_release_force += direction_away * (
-                    COMPRESSION_RELEASE_GAIN
-                    * release_intensity
-                    * release_weight
-                    * release_ramp
-                )
-
             approach = v_ij.dot(r_ij)
             if approach < 0.0:
                 mu_ij = SMOOTHING_LENGTH * approach / (distance_sq + 0.01 * SMOOTHING_LENGTH**2)
@@ -13210,15 +12198,17 @@ def compute_sph_forces(
                 mean_density = 0.5 * (robot_i.density + robot_j.density)
                 pi_ij = (-VISCOSITY_XI1 * c_ij * mu_ij + VISCOSITY_XI2 * mu_ij**2) / max(mean_density, EPSILON)
                 viscosity_force += -pi_ij * gradient
-            if distance < pair_equilibrium_radius:
-                penetration_ratio = (
-                    pair_equilibrium_radius - distance
-                ) / max(pair_equilibrium_radius, EPSILON)
-                repulsion_force += (
-                    REPULSION_GAIN
-                    * penetration_ratio
-                    * (r_ij / distance)
+            repulsion_force += (
+                REPULSION_GAIN
+                * (
+                    1.0
+                    / max(distance, SAFE_RADIUS) ** 2
                 )
+                * (
+                    r_ij
+                    / (distance + EPSILON)
+                )
+            )
 
             # A JUNCTION_GUARD communicates only its branch-facing orientation.
             # A nearby NORMAL uses that local message and relative position to
@@ -13254,116 +12244,53 @@ def compute_sph_forces(
                     * ratio**2
                 )
 
-        release_active = initial_pressure_release_active()
+        release_active = initial_safety_conditioning_active()
         pressure_force_limit = (
-            INITIAL_RELEASE_PRESSURE_FORCE_LIMIT
+            INITIAL_SAFETY_PRESSURE_FORCE_LIMIT
             if release_active
             else SPH_PRESSURE_FORCE_LIMIT
         )
         limit_vector(pressure_force, pressure_force_limit)
         if release_active:
-            viscosity_force *= INITIAL_RELEASE_VISCOSITY_MULTIPLIER
+            viscosity_force *= INITIAL_SAFETY_VISCOSITY_MULTIPLIER
         limit_vector(viscosity_force, SPH_VISCOSITY_FORCE_LIMIT)
-        limit_vector(viscoelastic_force, VISCOELASTIC_FORCE_LIMIT)
-        limit_vector(
-            compression_release_force,
-            COMPRESSION_RELEASE_FORCE_LIMIT,
-        )
-        limit_vector(
-            virtual_force,
-            SHEPHERD_VIRTUAL_FORCE_LIMIT,
-        )
         limit_vector(
             physical_guard_force,
             PHYSICAL_GUARD_FORCE_LIMIT,
         )
         route_force = compute_route_force(robot_i)
-        connectivity_force = compute_connectivity_force(
-            robot_i,
-            communication_grid,
-        )
         initial_junction_wall_force = (
             compute_initial_junction_soft_wall_force(robot_i)
         )
-        base_piston_force = compute_base_piston_reaction_force(robot_i)
-        edf_force = compute_pressure_coupled_edf_force(robot_i)
+        goal_force = compute_goal_force(robot_i)
         contact_obstacle_force = compute_contact_point_repulsion_force(robot_i)
         robot_i.last_sph_pressure_force = pressure_force.length()
-        robot_i.last_compression_release_force = (
-            compression_release_force.length()
-        )
-        robot_i.last_shepherd_force = virtual_force.length()
-        robot_i.last_base_piston_force = base_piston_force.length()
-        robot_i.last_edf_force = edf_force.length()
+        robot_i.last_goal_force = goal_force.length()
         pressure_phase_normal = (
             phase == SimulationPhase.PRESSURE_PUSH
             and robot_i.role == "NORMAL"
             and get_robot_region(robot_i.position) == active_branch
-        )
-        if 0 < neighbor_count < ISOLATION_NEIGHBOR_THRESHOLD and not pressure_phase_normal:
-            local_center = neighbor_center / neighbor_count
-            direction = local_center - robot_i.position
-            if direction.length_squared() > EPSILON:
-                neighbor_deficit = (
-                    ISOLATION_NEIGHBOR_THRESHOLD - neighbor_count
-                ) / ISOLATION_NEIGHBOR_THRESHOLD
-                density_deficit = clamp(
-                    (
-                        LOCAL_COHESION_DENSITY_TARGET_RATIO
-                        - robot_i.density_ratio
-                    )
-                    / max(
-                        LOCAL_COHESION_DENSITY_TARGET_RATIO,
-                        EPSILON,
-                    ),
-                    0.0,
-                    1.0,
-                )
-                attraction_gain = (
-                    LOCAL_COHESION_GAIN
-                    * neighbor_deficit
-                    * (
-                        1.0
-                        + LOCAL_COHESION_DENSITY_BOOST
-                        * density_deficit
-                    )
-                )
-                cohesion_force = limit_vector(
-                    direction.normalize() * attraction_gain,
-                    LOCAL_COHESION_FORCE_LIMIT,
-                )
-        gap_attraction_force = (
-            compute_long_range_gap_attraction_force(
-                robot_i,
-                communication_grid,
-            )
         )
         if neighbor_count < ISOLATION_NEIGHBOR_THRESHOLD and not pressure_phase_normal:
             boost = (ISOLATION_NEIGHBOR_THRESHOLD - neighbor_count) / ISOLATION_NEIGHBOR_THRESHOLD
             route_force *= 1.0 + ISOLATION_ROUTE_BOOST * boost
         decision_guidance_force = compute_pebble_flow_guidance(
             robot_i,
-            route_force + edf_force,
+            route_force,
         )
         total = (
             pressure_force
             + viscosity_force
-            + viscoelastic_force
-            + compression_release_force
+            + goal_force
             + repulsion_force
             + physical_guard_force
-            + virtual_force
             + contact_obstacle_force
-            + cohesion_force
-            + gap_attraction_force
             + decision_guidance_force
-            + connectivity_force
             + initial_junction_wall_force
-            + base_piston_force
             - (
                 DAMPING
                 + (
-                    INITIAL_RELEASE_EXTRA_DAMPING
+                    INITIAL_SAFETY_EXTRA_DAMPING
                     if release_active
                     else 0.0
                 )
@@ -13380,7 +12307,7 @@ def compute_sph_forces(
         )
         raw_acceleration = limit_vector(total, acceleration_limit)
         filter_alpha = (
-            INITIAL_RELEASE_ACCELERATION_FILTER_ALPHA
+            INITIAL_SAFETY_ACCELERATION_FILTER_ALPHA
             if release_active
             else ACCELERATION_FILTER_ALPHA
         )
@@ -13390,19 +12317,6 @@ def compute_sph_forces(
             + raw_acceleration * filter_alpha
         )
         robot_i.acceleration = robot_i.filtered_acceleration.copy()
-
-    if viscoelastic_step % 5 == 0:
-        stale_pairs = [
-            pair
-            for pair, last_seen in viscoelastic_last_seen.items()
-            if (
-                viscoelastic_step - last_seen
-                > VISCOELASTIC_LINK_STALE_STEPS
-            )
-        ]
-        for pair in stale_pairs:
-            viscoelastic_last_seen.pop(pair, None)
-            viscoelastic_rest_lengths.pop(pair, None)
 
 # =========================================================
 # 16. State machine
@@ -13950,7 +12864,6 @@ def update_simulation_state(robots, dt, reference_density, spatial_grid):
         flow_establish_timer = flow_establish_timer + dt if established else 0.0
         if (
             flow_establish_timer >= FLOW_ESTABLISH_DWELL_TIME
-            or pressure_push_timer >= FLOW_FALLBACK_TIME
             or normal_count == 0
         ):
             release_shepherds_into_flow(robots)
@@ -14450,8 +13363,6 @@ def reset_dfs_state():
     global initial_release_flow_dwell, initial_release_event_time
     global initial_release_flow_count, initial_release_flow_ratio
     global initial_release_average_speed
-    global viscoelastic_step, viscoelastic_rest_lengths
-    global viscoelastic_last_seen
     global last_message_signature, communication_redundant_links
     global backtrack_bridge_required_count
     global backtrack_bridge_candidate_count
@@ -14466,7 +13377,7 @@ def reset_dfs_state():
     global last_proxy_mass_stats, last_proxy_robot_assignment
     global last_proxy_candidates, last_decision_candidate_uids
     global last_flow_rollout_scores
-    global selected_branch_entry_lambda, branch_entry_timer
+    global branch_entry_timer
     global return_trunk_release_pending, return_trunk_retract_timer
     global return_trunk_last_released_id, return_trunk_force_timer
     global return_done_dwell, return_entry_stall_timer
@@ -14542,9 +13453,6 @@ def reset_dfs_state():
     initial_release_flow_count = 0
     initial_release_flow_ratio = 0.0
     initial_release_average_speed = 0.0
-    viscoelastic_step = 0
-    viscoelastic_rest_lengths = {}
-    viscoelastic_last_seen = {}
     communication_sequence = 0
     last_message_signature = None
     communication_redundant_links = []
@@ -14567,7 +13475,6 @@ def reset_dfs_state():
     last_proxy_candidates = ()
     last_decision_candidate_uids = ()
     last_flow_rollout_scores = {}
-    selected_branch_entry_lambda = STIFFNESS_EXPONENT_RIGID
     branch_entry_timer = 0.0
     cross_branch_carry_until = float("-inf")
     cross_branch_carry_peak_scale = 1.0
@@ -14624,12 +13531,17 @@ def initialize_simulation():
     grid = build_spatial_grid(robots)
     compute_densities(robots, build_physics_grid(robots))
     mean_density = sum(robot.density for robot in robots) / len(robots)
-    reference_density = mean_density * 0.62
+    reference_density = compute_reference_density_from_spacing(
+        REFERENCE_EQUILIBRIUM_SPACING,
+        SMOOTHING_LENGTH,
+    )
     color_reference_density = mean_density * 0.68
     update_communication_system(robots, grid)
     print(
         f"robots={len(robots)}, breadcrumb_guards=0, "
-        f"mean_density={mean_density:.6f}, rho0={reference_density:.6f}"
+        f"mean_density={mean_density:.6f}, "
+        f"rho0={reference_density:.6f}, "
+        f"equilibrium_spacing={REFERENCE_EQUILIBRIUM_SPACING:.3f}"
     )
     return robots, reference_density, color_reference_density
 
@@ -14896,10 +13808,6 @@ while running:
         )
         for region in ("BOTTOM", "JUNCTION", active_branch)
     }
-    shepherd_packing_count = sum(
-        robot_is_in_shepherd_packing_zone(robot, active_branch)
-        for robot in robots
-    )
     shepherd_line_error = max(
         (
             robot.position.distance_to(
@@ -14925,28 +13833,10 @@ while running:
         robot.last_sph_pressure_force
         for robot in force_samples
     ) / force_sample_count
-    average_compression_release_force = sum(
-        robot.last_compression_release_force
+    average_goal_force = sum(
+        robot.last_goal_force
         for robot in force_samples
     ) / force_sample_count
-    average_shepherd_force = sum(
-        robot.last_shepherd_force
-        for robot in force_samples
-    ) / force_sample_count
-    average_edf_force = sum(
-        robot.last_edf_force
-        for robot in force_samples
-    ) / force_sample_count
-    base_piston_samples = [
-        robot
-        for robot in robots
-        if robot.role == "NORMAL"
-        and get_robot_region(robot.position) == "BOTTOM"
-    ]
-    average_base_piston_force = sum(
-        robot.last_base_piston_force
-        for robot in base_piston_samples
-    ) / max(1, len(base_piston_samples))
     active_capture_rect = early_capture_regions[active_branch]
     shepherd_candidate_count = sum(
         robot.role == "NORMAL"
@@ -14981,17 +13871,7 @@ while running:
         for robot in robots
     )
     collective_front_count = sum(
-        base_front_equilibrium_weight(robot) > 0.05
-        for robot in robots
-    )
-    collective_tail_count = sum(
-        robot.role == "NORMAL"
-        and get_robot_region(robot.position) == active_branch
-        and branch_depth_from_junction(
-            robot.position,
-            active_branch,
-        )
-        <= BASE_FRONT_BRANCH_TAIL_DEPTH
+        transfer_front_follow_weight(robot) > 0.05
         for robot in robots
     )
     hud_lines = [
@@ -14999,24 +13879,17 @@ while running:
         f"FPS={clock.get_fps():.1f} | robots={len(robots)} | phase={phase.name}",
         f"Sketch sequence stage={get_sequence_stage()}/6",
         (
-            "Base impulse=COMPRESS"
+            "Initial state=BASE_COMPRESSION"
             if phase == SimulationPhase.MOVE_TO_JUNCTION
             and simulation_time < BASE_COMPRESSION_DURATION
-            else "Base impulse=SPH EXPANSION"
-            if initial_pressure_release_active()
-            else "Base impulse=FLOW COUPLED"
+            else "Initial state=SAFETY_CONDITIONING"
+            if initial_safety_conditioning_active()
+            else "Initial state=FLOW_ESTABLISHED"
             if initial_release_event_time is not None
-            else "Base impulse=RELEASED"
+            else "Initial state=NORMAL"
         ),
-        (
-            f"Initial safety={INITIAL_IMPULSE_POLICY_VERSION} | "
-            f"pressure scale={get_base_pressure_scale():.2f}"
-        ),
-        (
-            f"Base pulse: compress={get_base_compression_envelope():.2f} | "
-            f"stored-SPH={get_stored_compression_pressure_envelope():.2f} | "
-            f"density-piston={get_base_piston_reaction_envelope():.2f}"
-        ),
+        f"Initial safety={INITIAL_SAFETY_POLICY_VERSION}",
+        f"Base compression={get_base_compression_envelope():.2f}",
         (
             "Release event="
             + (
@@ -15027,8 +13900,7 @@ while running:
             + f" | right={initial_release_flow_count} "
             + f"moving={initial_release_flow_ratio:.2f} "
             + f"speed={initial_release_average_speed:.1f} "
-            + f"dwell={initial_release_flow_dwell:.2f} "
-            + f"cruise={get_initial_release_cruise_blend():.2f}"
+            + f"dwell={initial_release_flow_dwell:.2f}"
         ),
         (
             "Decision=NORMAL peer consensus | "
@@ -15097,8 +13969,8 @@ while running:
         ),
         (
             f"Cohort flow={COHORT_FLOW_POLICY_VERSION} | "
-            f"tail-expand="
-            f"{FILL_TAIL_EQUILIBRIUM_EXPANSION * smoothstep01(transfer_gap_control):.2f}"
+            f"tail-feed-scale="
+            f"{1.0 + FILL_TAIL_FEED_BOOST * smoothstep01(transfer_gap_control):.2f}"
         ),
         (
             f"Branch fill={BRANCH_FILL_QUOTA_POLICY_VERSION} | "
@@ -15107,16 +13979,12 @@ while running:
             f"feed={branch_fill_feed_state} "
             f"scale={branch_fill_feed_scale:.2f} | "
             f"deficit-control={branch_fill_deficit_control:.2f} "
-            f"spacing={branch_fill_equilibrium_spacing(active_branch):.1f}"
+            f"spacing={branch_fill_planning_spacing(active_branch):.1f}"
         ),
         (
-            f"Collective equilibrium={COLLECTIVE_EQUILIBRIUM_POLICY_VERSION} | "
+            f"Transfer follow={TRANSFER_FOLLOW_POLICY_VERSION} | "
             f"front={collective_front_count} | "
-            f"tail={collective_tail_count} | "
-            f"links<={BASE_FRONT_LINKS_PER_ROBOT} | "
-            f"expand="
-            f"{BASE_FRONT_EQUILIBRIUM_EXPANSION * collective_equilibrium_activation():.2f} | "
-            f"follow-active={collective_equilibrium_activation():.2f}"
+            f"active={transfer_follow_activation():.2f}"
         ),
         (
             f"Shepherd trigger={SATURATION_POLICY_VERSION} | "
@@ -15268,11 +14136,7 @@ while running:
             if last_flow_rollout_scores
             else "Proxy rollout candidates: -"
         ),
-        (
-            f"Adaptive lambda={get_effective_stiffness_exponent():.3f} "
-            f"entry={selected_branch_entry_lambda:.3f} "
-            f"recovery={branch_entry_timer:.2f}/{BRANCH_STIFFNESS_RECOVERY_TIME:.2f}"
-        ),
+        f"SPH lambda={STIFFNESS_EXPONENT:.3f} (fixed)",
         (
             f"Junction consensus: n={junction_consensus_tracker.candidate_count} "
             f"stable={junction_consensus_tracker.stable_ratio:.2f} "
@@ -15399,10 +14263,8 @@ while running:
             f"ready={branch_continuity_tracker.ready}"
         ),
         (
-            f"Spacing: Normal={NORMAL_EQUILIBRIUM_SCALE:.2f}x | "
-            f"Long-fill={LONG_BRANCH_FILL_EQUILIBRIUM_SCALE:.2f}x | "
-            f"Shepherd-back={SHEPHERD_PACKED_EQUILIBRIUM_SCALE:.2f}x "
-            f"(n={shepherd_packing_count}) | Junction-tail={JUNCTION_TAIL_EQUILIBRIUM_SCALE:.2f}x"
+            f"SPH reference spacing={REFERENCE_EQUILIBRIUM_SPACING:.1f} | "
+            f"fill planning={branch_fill_planning_spacing(active_branch):.1f}"
         ),
         f"Shepherd target={adaptive_shepherd_count()} | formed={shepherd_boundary_formed(robots)} | pressure t={pressure_push_timer:.2f}",
         (
@@ -15425,20 +14287,13 @@ while running:
         ),
         f"Shepherd pipeline={SHEPHERD_PIPELINE_POLICY_VERSION}",
         (
-            f"Propulsion={EDF_PROPULSION_POLICY_VERSION} | "
-            f"EDF avg={average_edf_force:.1f} | "
+            f"Goal={GOAL_POLICY_VERSION} | "
+            f"Goal avg={average_goal_force:.1f} | "
             f"bias={WEAK_BRANCH_BIAS_FORCE:.1f}"
         ),
         (
-            f"Viscoelastic={VISCOELASTIC_MODEL_VERSION} | "
-            f"active links={len(viscoelastic_rest_lengths)}"
-        ),
-        (
             f"Force avg: SPH={average_sph_pressure_force:.1f} | "
-            f"self-expand={average_compression_release_force:.1f} | "
-            f"EDF={average_edf_force:.1f} | "
-            f"Base-piston={average_base_piston_force:.1f} | "
-            f"Shepherd={average_shepherd_force:.1f}"
+            f"Goal={average_goal_force:.1f}"
         ),
         f"Pressure policy={PRESSURE_POLICY_VERSION}",
         (
