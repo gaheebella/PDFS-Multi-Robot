@@ -12,8 +12,6 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Sequence
 import copy
-
-from multi_junction_sph_dfs_adaptive_lidar_anchor_v2_child_session_ok import CHILD_PROBE_TRIGGER_DISTANCE
 import numpy as np
 import pygame
 
@@ -81,13 +79,6 @@ float (adaptive .FROZEN_PARAMETERS ["min_opening_width_deg"]),
 )
 
 LOCAL_SATURATION_PRESSURE_RATIO =1.02 
-
-
-
-
-
-
-
 PROVISIONAL_MOUTH_WIDTH_W_RATIO =0.75 
 PROVISIONAL_MOUTH_WIDTH_MIN_RATIO =0.80 
 PROVISIONAL_JUNCTION_DEPTH_MIN_WIDTH_RATIO =0.95 
@@ -129,8 +120,6 @@ CHILD_CANDIDATE_MIN_MOUTH_WIDTH_RATIO =0.35
 CHILD_PARENT_CLEARANCE_W_RATIO =0.50 
 CHILD_APPROACH_STOP_W_RATIO =0.10 
 CHILD_APPROACH_SLOWDOWN_W_RATIO =0.35 
-
-
 CHILD_STATIONARY_PERSISTENCE_RATIO =0.60 
 CHILD_STATIONARY_MIN_OUTGOING =2 
 LIDAR_ROBOT_ID =675 
@@ -390,16 +379,8 @@ class MultiJunctionManager :
         self .stack :list [MultiJunctionFrame ]=[]
         self .next_junction_index :int =0 
 
-
-
         self .child_candidate_active :bool =False 
         self .child_confirmed :bool =False 
-
-
-
-
-
-
 
         self .pending_child_frame :MultiJunctionFrame |None =None 
 
@@ -832,11 +813,6 @@ class MultiJunctionManager :
             )
 
 
-
-
-
-
-
         popped =self .stack .pop ()
 
         if popped is not child :
@@ -1070,13 +1046,6 @@ robots :Sequence [Any ],
         f"junction={parent .junction_uid } "
         f"marker={marker_id }"
         )
-
-
-
-
-
-
-
 
 
     marker .role ="NORMAL"
@@ -1322,17 +1291,6 @@ robots :Sequence [Any ],
     physical .integration_guard_formation_start_frame =None 
 
     physical .integration_child_guard_lifecycle_initialized =False 
-
-
-
-
-
-
-
-
-
-
-
 
 
     physical .active_branch =None 
@@ -2066,24 +2024,12 @@ robots :Sequence [Any ],
     )
 
 
-
-
-
-
-
     create_parent_return_marker (
     physical ,
     parent ,
     robots ,
     perception ,
     )
-
-
-
-
-
-
-
 
 
     release_parent_physical_roles (
@@ -2107,11 +2053,6 @@ robots :Sequence [Any ],
     "parent_release_pending=False "
     "dfs_push=False"
     )
-
-
-
-
-
 
 
     committed_child =(
@@ -2147,15 +2088,12 @@ robots :Sequence [Any ],
     session =multi_dfs .child_session 
 
 
-
     if child is None :
         return 
 
 
-
     if child .parent_junction_uid is None :
         return 
-
 
 
     if multi_dfs .parent_release_pending :
@@ -2303,13 +2241,6 @@ physical :types .ModuleType ,
     physical .integration_wall_status ={}
     physical .integration_wall_stats ={}
 
-
-
-
-
-
-
-
     physical .integration_child_guard_lifecycle_initialized =False 
 
     physical .integration_provisional_guard_groups ={}
@@ -2329,25 +2260,6 @@ physical :types .ModuleType ,
 
     physical .active_branch =None 
     physical .active_branch_uid =None 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     previous_phase =physical .phase 
@@ -2511,20 +2423,6 @@ robots :Sequence [Any ],
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     existing_complete =all (
     current_junction_branch_lifecycle (
     physical ,
@@ -2545,21 +2443,6 @@ robots :Sequence [Any ],
 
         physical .integration_child_guard_lifecycle_initialized =True 
         return 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     fixture_keys ={
@@ -2598,18 +2481,6 @@ robots :Sequence [Any ],
         "physical Guard lifecycle; refusing UID rematerialization: "
         f"junction={junction .junction_uid }"
         )
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     physical .integration_wall_lifecycle ={}
@@ -2737,19 +2608,6 @@ robots :Sequence [Any ],
 
         "centroid_lateral":
         centroid_lateral ,
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         "original_guard_centroid_axial":
@@ -2945,12 +2803,6 @@ branch_uid :str ,
 
 
 
-
-
-
-
-
-
     if branch_uid in lifecycle_map :
 
         lifecycle =lifecycle_map [
@@ -2970,10 +2822,6 @@ branch_uid :str ,
             )
 
         return branch_uid 
-
-
-
-
 
 
 
@@ -3139,18 +2987,6 @@ junction :MultiJunctionFrame ,
     if junction .active_branch_uid is not None :
         return None 
 
-
-
-
-
-
-
-
-
-
-
-
-
     for branch_uid in junction .branch_order :
 
         state =junction .branch_states .get (
@@ -3184,16 +3020,6 @@ junction :MultiJunctionFrame ,
 
     if not perception .provisional_guards :
         return False 
-
-
-
-
-
-
-
-
-
-
 
     geometry_by_uid :dict [
     str ,
@@ -3301,21 +3127,6 @@ robots :Sequence [Any ],
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     if not getattr (
     physical ,
     "integration_child_guard_lifecycle_initialized",
@@ -3326,19 +3137,6 @@ robots :Sequence [Any ],
         perception ,
         robots ,
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     for branch_uid in junction .branch_order :
@@ -3389,13 +3187,6 @@ robots :Sequence [Any ],
 
 
 
-
-
-
-
-
-
-
     active_frontier_uid =getattr (
     physical ,
     "integration_frontier_active_uid",
@@ -3404,10 +3195,6 @@ robots :Sequence [Any ],
 
     if active_frontier_uid is not None :
         return 
-
-
-
-
 
 
 
@@ -3522,15 +3309,6 @@ junction :MultiJunctionFrame ,
         f"branch={branch_uid } "
         f"lifecycle_state={lifecycle_state }"
         )
-
-
-
-
-
-
-
-
-
 
 
 
@@ -3880,24 +3658,7 @@ dt :float ,
         normal =normal .normalize ()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         session =multi_dfs .child_session 
-
-
-
 
 
         if (
@@ -3915,39 +3676,12 @@ dt :float ,
         lateral_velocity =lidar_robot .velocity .dot (left_axis )
 
 
-
-
-
-
-
         lateral_command =3.0 *(left_range -right_range )-2.2 *lateral_velocity 
 
         lateral_command =max (
         -55.0 ,
         min (55.0 ,lateral_command ),
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         candidate_control_active =(
         multi_dfs .child_candidate_active 
@@ -3972,13 +3706,6 @@ dt :float ,
             )
 
 
-
-
-
-
-
-
-
             existing_axial_acc =float (
             lidar_robot .acceleration .dot (
             axial_direction 
@@ -3989,40 +3716,6 @@ dt :float ,
             axial_direction 
             *existing_axial_acc 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
             probe_cruise_speed =10.0 
 
@@ -4136,34 +3829,11 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         if (
         multi_dfs .child_candidate_active 
         and session is not None 
         and session .candidate_depth_local is not None 
         ):
-
-
-
-
-
 
             candidate_forward_speed =max (
             0.0 ,
@@ -4176,11 +3846,6 @@ dt :float ,
             session .candidate_depth_local 
             -session .candidate_traveled_axial ,
             )
-
-
-
-
-
 
 
             if (
@@ -4202,25 +3867,9 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             stop_tolerance =float (
             ANCHOR_ENTRANCE_STOP_TOLERANCE 
             )
-
-
 
 
 
@@ -4233,22 +3882,6 @@ dt :float ,
             remaining_depth =(
             session .candidate_remaining_depth 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
             if anchor_entrance_stop_reached (
             remaining_depth 
@@ -4350,36 +3983,11 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             axial_velocity =float (
             lidar_robot .velocity .dot (
             session .ingress_t 
             )
             )
-
-
-
-
-
-
-
-
 
 
 
@@ -4392,20 +4000,6 @@ dt :float ,
             target_axial_speed 
             -axial_velocity 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -4468,15 +4062,6 @@ dt :float ,
                 f"forward_cmd="
                 f"{forward_command :.2f}"
                 )
-
-
-
-
-
-
-
-
-
 
 
         lidar_robot .acceleration +=(
@@ -4595,21 +4180,6 @@ dt :float ,
     frontier_centroid_depth =float (
     physical .integration_child_probe_frontier_odometry 
     )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     observed_width =float (
@@ -4761,15 +4331,6 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
     multi_dfs .child_session =ChildObservationSession (
     parent_junction_uid =frame .junction_uid ,
     parent_branch_uid =active_uid ,
@@ -4787,14 +4348,6 @@ dt :float ,
     f"lidar_id={lidar_robot .robot_id } "
     f"frame={physical .integration_frame }"
     )
-
-
-
-
-
-
-
-
 
 
 
@@ -6100,23 +5653,41 @@ class AdaptivePerception :
         axis =0 ,
         )
         candidates =(
-        adaptive .reconstruct_opening_candidates_from_boundaries (
-        [
-        float (cluster ["angle_deg"])
-        for cluster in persistent_boundaries 
-        ],
-        boundary_angles ,
-        stationary_profile ,
-        float (
-        adaptive .FROZEN_PARAMETERS [
-        "min_opening_width_deg"
-        ]
-        ),
+            adaptive .reconstruct_opening_candidates_from_boundaries (
+            [
+            float (cluster ["angle_deg"])
+            for cluster in persistent_boundaries 
+            ],
+            boundary_angles ,
+            stationary_profile ,
+            float (
+            adaptive .FROZEN_PARAMETERS [
+            "min_opening_width_deg"
+            ]
+            ),
+            )
         )
+
+        print(
+            "[StationaryReconstruct] "
+            f"frame={self.frame} "
+            f"samples={self.stationary_samples} "
+            f"persistent_boundaries="
+            f"{[round(float(c['angle_deg']), 2) for c in persistent_boundaries]} "
+            f"candidate_count={len(candidates)} "
+            f"candidates="
+            f"{[(round(float(c['start_angle']), 2), round(float(c['end_angle']), 2), round(float(c['width_deg']), 2)) for c in candidates]}"
         )
+
         ingress_index =adaptive .identify_ingress_candidate_index (
-        candidates ,
-        np .array ([-1.0 ,0.0 ],dtype =float ),
+            candidates ,
+            np .array ([-1.0 ,0.0 ],dtype =float ),
+            )
+
+        print(
+            "[StationaryIngress] "
+            f"frame={self.frame} "
+            f"ingress_index={ingress_index}"
         )
 
         verified_openings :list [
@@ -6157,16 +5728,32 @@ class AdaptivePerception :
             ADAPTIVE_W_MARGIN_RATIO ,
             )
             verification =adaptive .verify_candidate_opening (
-            candidate ,
-            stationary_profile ,
-            angular_steps ,
-            threshold ,
-            float (
-            adaptive .FROZEN_PARAMETERS [
-            "min_opening_width_deg"
-            ]
-            ),
+                candidate ,
+                stationary_profile ,
+                angular_steps ,
+                threshold ,
+                float (
+                adaptive .FROZEN_PARAMETERS [
+                "min_opening_width_deg"
+                ]
+                ),
             )
+
+            print(
+                "[StationaryCandidateAudit] "
+                f"frame={self.frame} "
+                f"candidate={candidate_index} "
+                f"start={float(candidate['start_angle']):.2f} "
+                f"end={float(candidate['end_angle']):.2f} "
+                f"width={float(candidate['width_deg']):.2f} "
+                f"d_max={float(geometry['d_max']):.2f} "
+                f"interval_valid={interval_valid} "
+                f"threshold={threshold} "
+                f"confirmed={verification['confirmed']} "
+                f"support_count={verification['support_count']} "
+                f"support_width={verification['support_width_deg']:.2f}"
+            )
+
             if not (
             interval_valid 
             and verification ["confirmed"]
@@ -6198,6 +5785,12 @@ class AdaptivePerception :
             "center_angle":float (bearing_deg ),
             "width_deg":float (candidate ["width_deg"]),
             "confidence":1.0 ,
+            "e_wall_ray_index":int (
+            candidate ["e_wall_ray_index"]
+            ),
+            "c_wall_ray_index":int (
+            candidate ["c_wall_ray_index"]
+            ),
             }
             verified_openings .append (
             dict (opening )
@@ -6443,7 +6036,33 @@ class AdaptivePerception :
         >rear_sector_deg 
         ]
 
-        evidence =bool (new_wall_candidates )
+        wall_structure_evidence =bool (
+        new_wall_candidates 
+        )
+
+        opening_structure_evidence =(
+        bool (valid )
+        and selected is not None 
+        and len (rear_openings )>=1 
+        and len (outgoing_evidence_openings )>=2 
+        )
+
+        evidence =(
+        wall_structure_evidence 
+        or opening_structure_evidence 
+        )
+
+        if self .frame %5 ==0 :
+            print (
+            "[ProvisionalEvidence] "
+            f"frame={self .frame } "
+            f"wall_new={len (new_wall_candidates )} "
+            f"rear_openings={len (rear_openings )} "
+            f"outgoing_openings={len (outgoing_evidence_openings )} "
+            f"wall_structure={wall_structure_evidence } "
+            f"opening_structure={opening_structure_evidence } "
+            f"stop={evidence }"
+            )
         result =LidarFrame (
         frame =self .frame ,
         angles =self .sensor .angles .copy (),
@@ -6516,7 +6135,15 @@ class AdaptivePerception :
             )
             print ("[Opening] stationary accumulation started")
         if self .anchor_fixed :
-            self .stationary_samples +=1 
+            stationary_sample_due =(
+            self .anchor_fix_frame is not None 
+            and (
+            self .frame 
+            -self .anchor_fix_frame 
+            )
+            %STATIONARY_SAMPLE_STRIDE 
+            ==0 
+            )
             if self .state ==PerceptionState .FIXED_ACCUMULATING :
                 normal_speed =self .mean_normal_forward_speed ()
                 self .pre_topology_normal_forward_speeds .append (normal_speed )
@@ -6526,112 +6153,115 @@ class AdaptivePerception :
                     f"{float (np .mean (self .pre_topology_normal_forward_speeds )):.6f} "
                     f"instant={normal_speed :.6f}"
                     )
-            boundary_angles =np .asarray (
-            edge_diag ["boundary_angles"],
-            dtype =float ,
-            )
-            stationary_edge_indices =sorted (
-            set (
-            edge_diag ["rising_edges"]
-            +edge_diag ["falling_edges"]
-            )
-            )
-            self .stationary_boundary_observations .append (
-            [
-            float (boundary_angles [index ])
-            for index in stationary_edge_indices 
-            ]
-            )
-            self .stationary_smoothed_scans .append (
-            smoothed .copy ()
-            )
+            if stationary_sample_due :
+                self .stationary_samples +=1 
 
-            if self .stationary_samples %10 ==0 :
-                boundary_clusters =(
-                adaptive .cluster_stationary_boundary_angles (
-                self .stationary_boundary_observations ,
-                ASSOCIATION_TOLERANCE_DEG ,
+                boundary_angles =np .asarray (
+                edge_diag ["boundary_angles"],
+                dtype =float ,
+                )
+                stationary_edge_indices =sorted (
+                set (
+                edge_diag ["rising_edges"]
+                +edge_diag ["falling_edges"]
                 )
                 )
-                count =sum (
-                int (cluster ["observations"])
-                >=MIN_PERSISTENT_OBSERVATIONS 
-                for cluster in boundary_clusters 
+                self .stationary_boundary_observations .append (
+                [
+                float (boundary_angles [index ])
+                for index in stationary_edge_indices 
+                ]
                 )
-                print (
-                f"[Boundary] persistent count={count } "
-                f"samples={self .stationary_samples }"
-                )
-            if (
-            self .state ==PerceptionState .FIXED_ACCUMULATING 
-            and self .stationary_samples >=STATIONARY_WINDOW 
-            ):
-                junction_ready =(
-                self ._reconstruct_stationary_openings (
-                boundary_angles ,
-                angular_steps ,
-                )
+                self .stationary_smoothed_scans .append (
+                smoothed .copy ()
                 )
 
-                if junction_ready :
-                    self .junction_confirmed =True 
-                    self .confirmation_frame =self .frame 
-                    self .confirmation_time =simulation_time 
-
-                    self .state =PerceptionState .BRANCHES_READY 
-                    self .topology_ready_frame =self .frame 
-                    self .integration_detected_branch_order =[
-                    track .persistent_id for track in self .outgoing 
-                    ]
-
+                if self .stationary_samples %5 ==0 :
+                    boundary_clusters =(
+                    adaptive .cluster_stationary_boundary_angles (
+                    self .stationary_boundary_observations ,
+                    ASSOCIATION_TOLERANCE_DEG ,
+                    )
+                    )
+                    count =sum (
+                    int (cluster ["observations"])
+                    >=MIN_PERSISTENT_OBSERVATIONS 
+                    for cluster in boundary_clusters 
+                    )
                     print (
-                    "[JunctionConfirmed] "
-                    f"frame={self .frame } "
-                    f"outgoing={len (self .outgoing )} "
-                    "action=KEEP_ANCHOR_FIXED"
+                    f"[Boundary] persistent count={count } "
+                    f"samples={self .stationary_samples }"
+                    )
+                if (
+                self .state ==PerceptionState .FIXED_ACCUMULATING 
+                and self .stationary_samples >=STATIONARY_WINDOW 
+                ):
+                    junction_ready =(
+                    self ._reconstruct_stationary_openings (
+                    boundary_angles ,
+                    angular_steps ,
+                    )
                     )
 
-                else :
-                    print (
-                    "[JunctionTopologyRejected] "
-                    f"frame={self .frame } "
-                    f"tracks={len (self .tracks )} "
-                    f"outgoing={len (self .outgoing )} "
-                    "action=RELEASE_ANCHOR"
-                    )
+                    if junction_ready :
+                        self .junction_confirmed =True 
+                        self .confirmation_frame =self .frame 
+                        self .confirmation_time =simulation_time 
 
-                    self .anchor_fixed =False 
-                    self .anchor_position =None 
+                        self .state =PerceptionState .BRANCHES_READY 
+                        self .topology_ready_frame =self .frame 
+                        self .integration_detected_branch_order =[
+                        track .persistent_id for track in self .outgoing 
+                        ]
 
-                    self .leader .is_fixed_anchor =False 
-                    self .leader .base_reserve =False 
+                        print (
+                        "[JunctionConfirmed] "
+                        f"frame={self .frame } "
+                        f"outgoing={len (self .outgoing )} "
+                        "action=KEEP_ANCHOR_FIXED"
+                        )
 
-                    self .physical .integration_anchor_position =None 
+                    else :
+                        print (
+                        "[JunctionTopologyRejected] "
+                        f"frame={self .frame } "
+                        f"tracks={len (self .tracks )} "
+                        f"outgoing={len (self .outgoing )} "
+                        "action=RELEASE_ANCHOR"
+                        )
 
-                    self .state =PerceptionState .MOVING 
+                        self .anchor_fixed =False 
+                        self .anchor_position =None 
 
-                    self .junction_candidate_detected =False 
-                    self .junction_candidate_frame =None 
-                    self .candidate_lidar_frame =None 
-                    self .anchor_fix_frame =None 
+                        self .leader .is_fixed_anchor =False 
+                        self .leader .base_reserve =False 
 
-                    self .stationary_samples =0 
-                    self .stationary_boundary_observations =[]
-                    self .stationary_smoothed_scans =[]
+                        self .physical .integration_anchor_position =None 
 
-                    self .tracks =[]
-                    self .parent =None 
-                    self .parent_source =None 
-                    self .outgoing =[]
+                        self .state =PerceptionState .MOVING 
 
-                    self .continuation_bearing_deg =None 
-                    self .continuation_reference =None 
+                        self .junction_candidate_detected =False 
+                        self .junction_candidate_frame =None 
+                        self .candidate_lidar_frame =None 
+                        self .anchor_fix_frame =None 
 
-                    if hasattr (
-                    self ,
-                    "stationary_verified_openings",
-                    ):
-                        self .stationary_verified_openings =[]
+                        self .stationary_samples =0 
+                        self .stationary_boundary_observations =[]
+                        self .stationary_smoothed_scans =[]
+
+                        self .tracks =[]
+                        self .parent =None 
+                        self .parent_source =None 
+                        self .outgoing =[]
+
+                        self .continuation_bearing_deg =None 
+                        self .continuation_reference =None 
+
+                        if hasattr (
+                        self ,
+                        "stationary_verified_openings",
+                        ):
+                            self .stationary_verified_openings =[]
         self .frame +=1 
         return result 
 
@@ -6645,6 +6275,65 @@ class AdaptivePerception :
             self .leader .velocity .update (0.0 ,0.0 )
             self .leader .acceleration .update (0.0 ,0.0 )
             self .leader .filtered_acceleration .update (0.0 ,0.0 )
+
+
+def hold_normal_swarm_during_stationary_verification (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+robots :Sequence [Any ],
+)->None :
+    """
+    During provisional stationary Junction verification,
+    stop the NORMAL swarm together with the fixed LiDAR Anchor.
+
+    No localization is used here.
+    """
+
+    if (
+    perception .state 
+    !=PerceptionState .FIXED_ACCUMULATING 
+    ):
+        return 
+
+    held =0 
+
+    for robot in robots :
+        if robot is perception .leader :
+            continue 
+
+        if robot .role !="NORMAL":
+            continue 
+
+        robot .velocity .update (0.0 ,0.0 )
+        robot .acceleration .update (0.0 ,0.0 )
+        robot .filtered_acceleration .update (0.0 ,0.0 )
+
+        if hasattr (
+        robot ,
+        "commanded_velocity",
+        ):
+            robot .commanded_velocity .update (
+            0.0 ,
+            0.0 ,
+            )
+
+        held +=1 
+
+    if (
+    getattr (
+    physical ,
+    "integration_frame",
+    -1 ,
+    )
+    %20 
+    ==0 
+    ):
+        print (
+        "[StationarySwarmHold] "
+        f"frame="
+        f"{getattr (physical ,'integration_frame',-1 )} "
+        f"held_normals={held }"
+        )
 
 
 def _body_local_unit (perception :AdaptivePerception ,angle_deg :float )->pygame .Vector2 :
@@ -8497,27 +8186,69 @@ junction_uid_override :str |None =None ,
 
 
 
-        (
-        start_point ,
-        start_wall_angle ,
-        start_wall_range ,
-        )=_nearest_wall_side_endpoint (
-        frame ,
-        perception ,
-        start ,
-        search_direction =-1 ,
-        )
+        if (
+        "e_wall_ray_index"in opening 
+        and "c_wall_ray_index"in opening 
+        ):
+            start_index =int (
+            opening ["e_wall_ray_index"]
+            )
+            end_index =int (
+            opening ["c_wall_ray_index"]
+            )
 
-        (
-        end_point ,
-        end_wall_angle ,
-        end_wall_range ,
-        )=_nearest_wall_side_endpoint (
-        frame ,
-        perception ,
-        end ,
-        search_direction =+1 ,
-        )
+            start_wall_angle =float (
+            frame .angles [start_index ]
+            )
+            end_wall_angle =float (
+            frame .angles [end_index ]
+            )
+
+            start_wall_range =float (
+            frame .smoothed [start_index ]
+            )
+            end_wall_range =float (
+            frame .smoothed [end_index ]
+            )
+
+            start_point =(
+            _body_local_unit (
+            perception ,
+            start_wall_angle ,
+            )
+            *start_wall_range 
+            )
+
+            end_point =(
+            _body_local_unit (
+            perception ,
+            end_wall_angle ,
+            )
+            *end_wall_range 
+            )
+
+        else :
+            (
+            start_point ,
+            start_wall_angle ,
+            start_wall_range ,
+            )=_nearest_wall_side_endpoint (
+            frame ,
+            perception ,
+            start ,
+            search_direction =-1 ,
+            )
+
+            (
+            end_point ,
+            end_wall_angle ,
+            end_wall_range ,
+            )=_nearest_wall_side_endpoint (
+            frame ,
+            perception ,
+            end ,
+            search_direction =+1 ,
+            )
 
         print (
         f"[GuardWallEndpoint] "
@@ -12331,14 +12062,6 @@ def install_thick_wall_readiness_audit (physical :types .ModuleType )->None :
         return ready 
 
     def ready_or_handoff_bypass (robots :Sequence [Any ])->bool :
-
-
-
-
-
-
-
-
         if getattr (physical ,"integration_ready_guard_handoff",False ):
             return True 
         return audited_ready (robots )
@@ -12385,20 +12108,6 @@ perception :AdaptivePerception ,
         current_junction =(
         multi_dfs .current 
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         current_guard_frontend_pending =(
         current_junction is not None 
@@ -12652,28 +12361,6 @@ robots :Sequence [Any ],
     candidates :list [
     tuple [float ,float ,int ,Any ]
     ]=[]
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     candidate_observations ={
     observation .robot .robot_id :observation 
@@ -13527,12 +13214,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     original_get_shepherd_line_depth =physical .get_shepherd_line_depth 
     original_compute_route_force =physical .compute_route_force 
     original_compute_sph_forces =physical .compute_sph_forces 
-
-
-
-
-
-
     original_start_shepherd_pressure_push =physical .start_shepherd_pressure_push 
     original_release_shepherd_line_at_junction =(
     physical .release_shepherd_line_at_junction 
@@ -13543,24 +13224,7 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     original_update_pre_shepherd_pipeline =physical .update_pre_shepherd_pipeline 
 
 
-
-
-
-
-
-
     original_robot_update =physical .Robot .update 
-
-
-
-
-
-
-
-
-
-
-
 
 
     return_speed_scale =(
@@ -13595,13 +13259,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     physical .integration_frontier_lineage_events =[]
     physical .integration_shepherd_anchor_offsets ={}
 
-
-
-
-
-
-
-
     physical .integration_backtrack_command_depth =None 
     physical .integration_backtrack_pack_rear_depth =None 
     physical .integration_backtrack_support_depth =None 
@@ -13609,23 +13266,10 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     physical .integration_backtrack_lateral_coverage =0.0 
     physical .integration_backtrack_pacer_last_log_frame =-1 
 
-
-
-
-
-
-
-
     physical .integration_shepherd_pack_ready_dwell =0.0 
     physical .integration_shepherd_pack_ready_required_dwell =max (
     0.18 ,physical .SATURATION_DWELL_TIME 
     )
-
-
-
-
-
-
 
 
     physical .integration_shepherd_fill_baseline_density =0.0 
@@ -13633,33 +13277,11 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     physical .integration_shepherd_fill_baseline_cross_fill =0.0 
     physical .integration_pending_shepherd_transition_event =None 
 
-
-
-
-
-
     physical .integration_herd_return_speed_scale =1.00 
-
-
-
 
     physical .integration_herd_formation_speed_scale =3.0 
 
-
-
-
-
-
     physical .integration_shepherd_contact_compression_ratio =0.20 
-
-
-
-
-
-
-
-
-
 
     physical .integration_shepherd_active_min_center_gap_ratio =1.50 
     physical .integration_shepherd_contact_shell_ratio =2.35 
@@ -13674,15 +13296,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
     )->None :
         """Start return with the Shepherd target locked to the actual herd rear."""
 
-
-
-
-
-
-
-
-
-
         descriptor =descriptor_for (branch )
         current_line =(
         shepherd_line_leading_depth (robots ,branch ,descriptor )
@@ -13696,24 +13309,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         physical .integration_backtrack_support_count =0 
         physical .integration_backtrack_lateral_coverage =0.0 
         physical .integration_return_curtain_active =False 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         disable_leading_anchor (physical )
         physical .phase =physical .SimulationPhase .PRESSURE_PUSH 
@@ -14213,22 +13808,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         next_depth =min (
         desired ,
         physical .frontier_line_depth 
@@ -14236,17 +13815,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         )
 
         if lifecycle is not None and axial_offsets :
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -14296,29 +13864,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             max_shape_error 
             >shape_error_tolerance 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
             leading_offset =max (
@@ -15339,49 +14884,12 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         )
 
 
-
-
-
-
-
-
-
-
-
         raw_axial_offsets =[float (value [0 ])for value in relative .values ()]
         minimum_axial_offset =(
         min (raw_axial_offsets )-max (raw_axial_offsets )
         if raw_axial_offsets 
         else 0.0 
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         anchor_step_limit :float |None =None 
         lidar_anchor =next (
@@ -15515,13 +15023,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
         proposed_command =max (
         return_floor ,
         previous_command -max_forward_step ,
@@ -15534,16 +15035,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         hard_contact_floor =None 
 
         if pack_present and rear_depth is not None :
-
-
-
-
-
-
-
-
-
-
             hard_contact_floor =max (
             return_floor ,
             float (rear_depth )
@@ -15593,23 +15084,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
         elif active_branch_normals >0 :
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             seek_speed_scale =1.00 
 
             seek_step =(
@@ -15637,19 +15111,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         return_floor ,
         float (command ),
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         if anchor_step_limit is not None :
@@ -15871,24 +15332,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         if getattr (physical ,"integration_final_guard_sweep_active",False ):
             return final_guard_sweep_route_force (robot )
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         if (
         getattr (
         physical ,
@@ -16022,34 +15465,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                     "ROUTE_FORCE",
                     adaptive .LOCAL_FORWARD_DRIVE_FORCE ,
                     ))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
                     follow_force =pygame .Vector2 ()
@@ -17267,29 +16682,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                 )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             visited_uids =(
             physical .observed_visited_branch_uids (
             robots 
@@ -17425,19 +16817,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                 return 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
             physical .pending_branch_start =None 
             physical .integration_pending_branch_uid =None 
             physical .integration_pending_frontier_committed =False 
@@ -17469,37 +16848,8 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
-
         if physical .phase ==physical .SimulationPhase .FLOW_BACKTRACK :
             branch =physical .active_branch 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
             lifecycle =getattr (
@@ -17507,9 +16857,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             ).get (branch )
 
             physical .shepherd_flow_timer +=dt 
-
-
-
 
 
             update_pack_coupled_backtrack_depth (robots ,branch ,dt )
@@ -18091,34 +17438,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             descriptor =descriptor_for (branch )
 
             if descriptor is None :
@@ -18298,17 +17617,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
-
-
-
-
             physical .update_relay_deployment (robots ,dt )
             physical .shepherd_form_timer +=dt 
             shepherds =[
@@ -18362,24 +17670,10 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
             if formed :
                 physical .phase =physical .SimulationPhase .FILL_BEHIND_SHEPHERD 
                 physical .saturation_tracker .reset (branch )
                 physical .branch_continuity_tracker .reset (branch )
-
-
-
-
-
-
-
 
                 current_shepherd_depth =(
                 shepherd_line_leading_depth (
@@ -20833,20 +20127,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         if is_root_frontier :
             common_velocity =(
             rigid_frontier_common_velocity (
@@ -20865,23 +20145,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             rigid_frontier =True ,
             )
             return 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         if is_root_shepherd :
@@ -22436,25 +21699,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             spatial_grid ,
             )
             return 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         original_update_state (
@@ -24562,15 +23806,6 @@ physical :types .ModuleType ,
 
 
 
-
-
-
-
-
-
-
-
-
             minimum_distance =(
             float (robot .radius )
             +other_radius 
@@ -25304,15 +24539,6 @@ physical :types .ModuleType ,
         )
 
 
-
-
-
-
-
-
-
-
-
         if (
         branch_uid is None 
         or runtime_uid !=branch_uid 
@@ -25431,21 +24657,6 @@ physical :types .ModuleType ,
             tangent *drive_force 
             +normal *lateral_force 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         if branch_phase in {
@@ -25733,21 +24944,6 @@ robots :Sequence [Any ],
     int (robot_id ):(float (offset [0 ]),float (offset [1 ]))
     for robot_id ,offset in lifecycle ["relative_offsets"].items ()
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     lifecycle ["guard_layer_by_id"]={
@@ -27098,16 +26294,6 @@ dt :float ,
     return_direction =(
     return_direction .normalize ()
     )
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -29254,6 +28440,11 @@ def main (argv :Sequence [str ]|None =None )->int :
             ):
                 perception .leader .acceleration *=0.35 
 
+            hold_normal_swarm_during_stationary_verification (
+            physical ,
+            perception ,
+            robots ,
+            )
 
 
 

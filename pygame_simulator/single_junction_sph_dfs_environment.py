@@ -12254,6 +12254,12 @@ def compute_sph_forces(
         if release_active:
             viscosity_force *= INITIAL_SAFETY_VISCOSITY_MULTIPLIER
         limit_vector(viscosity_force, SPH_VISCOSITY_FORCE_LIMIT)
+        
+        sph_force = (
+                pressure_force
+                + viscosity_force
+            )
+        
         limit_vector(
             physical_guard_force,
             PHYSICAL_GUARD_FORCE_LIMIT,
@@ -12279,8 +12285,7 @@ def compute_sph_forces(
             route_force,
         )
         total = (
-            pressure_force
-            + viscosity_force
+            sph_force
             + goal_force
             + repulsion_force
             + physical_guard_force
