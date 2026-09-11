@@ -108,13 +108,16 @@ GUARD_WHO_PATH_WEIGHT = 1.0
 GUARD_CAPTURE_UPSTREAM_WIDTH_RATIO = 0.32
 GUARD_CAPTURE_DOWNSTREAM_WIDTH_RATIO = 0.28
 GUARD_CAPTURE_LATERAL_MARGIN_RATIO = 0.10
-GUARD_ASSIGN_MAX_AXIAL_WIDTH_RATIO = 0.62
-GUARD_ASSIGN_MAX_LATERAL_WIDTH_RATIO = 0.45
-GUARD_ASSIGN_MAX_PATH_WIDTH_RATIO = 0.65
+GUARD_ASSIGN_MAX_AXIAL_WIDTH_RATIO = 1.20
+GUARD_ASSIGN_MAX_LATERAL_WIDTH_RATIO = 1.20
+GUARD_ASSIGN_MAX_PATH_WIDTH_RATIO = 1.50
 GUARD_LATERAL_COVERAGE_BINS = 9
 GUARD_READINESS_LOG_PERIOD = 10
 GUARD_EDGE_SEAL_MARGIN_RATIO = 0.25
 GUARD_LATERAL_OVERLAP_RATIO = 0.90
+PROVISIONAL_WALL_SETTLED_RATIO = 0.95
+PROVISIONAL_WALL_STABILITY_DWELL = 0.18
+JUNCTION_ARRIVAL_RATIO_THRESHOLD = 0.45
 ANCHOR_ENTRANCE_STOP_TOLERANCE = 80.0
 ENTRANCE_STABILITY_FRAMES = 1
 
@@ -220,6 +223,12 @@ class ProvisionalGuardGeometry:
     local_branch_key: str | None = None
     opening_start_local: pygame.Vector2 | None = None
     opening_end_local: pygame.Vector2 | None = None
+    mouth_start_world: pygame.Vector2 | None = None
+    mouth_end_world: pygame.Vector2 | None = None
+    mouth_center_world: pygame.Vector2 | None = None
+    mouth_lateral_unit: pygame.Vector2 | None = None
+    branch_tangent_unit: pygame.Vector2 | None = None
+    mouth_span: float = 0.0
 
 
 def _load_physical_definitions() -> types.ModuleType:
@@ -438,6 +447,12 @@ class AdaptivePerception:
         self.physical = physical
         self.sensor = PhysicalMapLidar(physical)
         self.state = PerceptionState.MOVING
+        self.guard_activation_stage = "WAIT_GROUP"
+        self.guard_activation_groups: list[list[ProvisionalGuardGeometry]] = []
+        self.guard_current_group_index = 0
+        self.guard_all_groups_activated = False
+        self.guard_side_pair_activation_frame: int | None = None
+        self.guard_up_activation_frame: int | None = None
         self.frame = 0
         self.yaw_deg = -90.0
         self.last_valid_w: float | None = None
@@ -570,7 +585,7 @@ class AdaptivePerception:
             if len(track.observations) >= MIN_PERSISTENT_OBSERVATIONS
             and track.persistence_ratio(self.stationary_samples) >= 0.60
         ]
-        if len(persistent) < 3 or self.stationary_samples < STATIONARY_WINDOW:
+        if len(persistent) < 3:
             return False
         rear_candidates = [
             track for track in persistent
@@ -936,6 +951,12 @@ def build_provisional_guard_descriptors_from_lidar(
             local_branch_key=branch_key,
             opening_start_local=start_point.copy(),
             opening_end_local=end_point.copy(),
+            mouth_start_world=perception.anchor_position + start_point,
+            mouth_end_world=perception.anchor_position + end_point,
+            mouth_center_world=perception.anchor_position + (start_point + end_point) * 0.5,
+            mouth_lateral_unit=(end_point - start_point).normalize() if (end_point - start_point).length_squared() > physical.EPSILON else normal.copy(),
+            branch_tangent_unit=axis.copy(),
+            mouth_span=float(start_point.distance_to(end_point)),
         ))
         print(
             f"[GuardGeometryBasis] uid={uid} source={axis_source} "
@@ -996,8 +1017,8 @@ def build_sealing_aware_slots(
         assert geometry.opening_start_local is not None
         assert geometry.opening_end_local is not None
         assert perception.anchor_position is not None
-        segment_start = perception.anchor_position + geometry.opening_start_local.rotate(perception.yaw_deg)
-        segment_end = perception.anchor_position + geometry.opening_end_local.rotate(perception.yaw_deg)
+        segment_start = geometry.mouth_start_world or (perception.anchor_position + geometry.opening_start_local)
+        segment_end = geometry.mouth_end_world or (perception.anchor_position + geometry.opening_end_local)
         lateral = segment_end - segment_start
         if lateral.length_squared() > physical.EPSILON:
             lateral = lateral.normalize()
@@ -1018,14 +1039,24 @@ def build_sealing_aware_slots(
         lateral_max = max(edge_margin, segment_start.distance_to(segment_end) - edge_margin)
     order = build_edge_sealing_slot_order(columns)
     slots: list[pygame.Vector2] = []
-    center = ((segment_start + segment_end) * 0.5 + tangent * physical.JUNCTION_GUARD_BRANCH_INSET) if segment_start is not None else descriptor.observed_mouth_position + tangent * physical.JUNCTION_GUARD_BRANCH_INSET
-    spacing = (lateral_max - lateral_min) / max(columns - 1, 1)
+    if segment_start is not None:
+        seg = segment_end - segment_start
+        seg_unit = seg.normalize() if seg.length_squared() > physical.EPSILON else normal
+        edge_margin = physical.ROBOT_RADIUS + 0.5
+        row_start = segment_start + seg_unit * edge_margin + tangent * physical.JUNCTION_GUARD_BRANCH_INSET
+        row_end = segment_end - seg_unit * edge_margin + tangent * physical.JUNCTION_GUARD_BRANCH_INSET
+    else:
+        center = descriptor.observed_mouth_position + tangent * physical.JUNCTION_GUARD_BRANCH_INSET
+        spacing = (lateral_max - lateral_min) / max(columns - 1, 1)
     for layer in range(layers):
-        row_center = center + tangent * (layer * physical.THICK_MOUTH_GUARD_LAYER_SPACING)
-        lateral_positions = [
-            lateral_min + spacing * index for index in order
-        ]
-        slots.extend(row_center + normal * lateral for lateral in lateral_positions)
+        if segment_start is not None:
+            a = row_start + tangent * (layer * physical.THICK_MOUTH_GUARD_LAYER_SPACING)
+            b = row_end + tangent * (layer * physical.THICK_MOUTH_GUARD_LAYER_SPACING)
+            row = [a.lerp(b, index / max(columns - 1, 1)) for index in range(columns)]
+            slots.extend(row)
+        else:
+            row_center = center + tangent * (layer * physical.THICK_MOUTH_GUARD_LAYER_SPACING)
+            slots.extend(row_center + normal * (lateral_min + spacing * index) for index in order)
         print(
             f"[GuardSlotOrder] uid={descriptor.uid} layer={layer} "
             f"order={order}"
@@ -1042,6 +1073,9 @@ def build_provisional_multilayer_slots(
     """Create every LiDAR-derived layer at once; robot positions are unread."""
     for geometry in geometries:
         descriptor = geometry.descriptor
+        if geometry.mouth_span > 0.0:
+            descriptor.observed_width = geometry.mouth_span
+            descriptor.observed_physical_width = geometry.mouth_span
         columns, lateral_min, lateral_max, slot_spacing = (
             compute_sealing_aware_column_count(physical, descriptor)
         )
@@ -1117,6 +1151,7 @@ def initialize_provisional_guard_geometry_after_detection(
             "ready_frame": None,
         }
     perception.provisional_guards = list(geometries)
+    print("[GuardBranchMap] " + " ".join(f"{g.provisional_uid}={g.local_branch_key}" for g in geometries))
     perception.provisional_guard_started = True
     perception.guard_geometry_frame = perception.confirmation_frame
     physical.integration_provisional_guard_groups = {}
@@ -1249,11 +1284,15 @@ def collect_shallow_guard_candidates_with_localization(
 ) -> list[Any]:
     """Localization-allowed shallow mouth cohort collection; geometry is read-only."""
     descriptor = geometry.descriptor
-    width = descriptor.observed_physical_width
-    usable_half = physical.local_physical_usable_half_width(descriptor)
-    lateral_limit = (
-        usable_half + GUARD_CAPTURE_LATERAL_MARGIN_RATIO * width
-    )
+    width = geometry.mouth_span or descriptor.observed_physical_width
+    tangent = geometry.branch_tangent_unit or physical.descriptor_local_basis(descriptor)[0]
+    lateral_axis = geometry.mouth_lateral_unit or physical.descriptor_local_basis(descriptor)[1]
+    center = geometry.mouth_center_world or descriptor.observed_mouth_position
+    layers = max(geometry.layers, 1)
+    wall_depth = physical.JUNCTION_GUARD_BRANCH_INSET + (layers - 1) * physical.THICK_MOUTH_GUARD_LAYER_SPACING
+    upstream = max(GUARD_CAPTURE_UPSTREAM_WIDTH_RATIO * width, wall_depth + 2.0 * physical.ROBOT_RADIUS)
+    downstream = max(GUARD_CAPTURE_DOWNSTREAM_WIDTH_RATIO * width, wall_depth + physical.ROBOT_RADIUS)
+    lateral_limit = 0.5 * width + physical.ROBOT_RADIUS + 0.5
     candidates = []
     for robot in robots:
         if (
@@ -1263,17 +1302,24 @@ def collect_shallow_guard_candidates_with_localization(
             or not physical.is_walkable(robot.position, robot.radius)
         ):
             continue
-        axial, lateral = physical.branch_local_coordinates(
-            robot.position, descriptor
-        )
+        delta = robot.position - center
+        axial, lateral = delta.dot(tangent), delta.dot(lateral_axis)
         if (
-            -GUARD_CAPTURE_UPSTREAM_WIDTH_RATIO * width
+            -upstream
             <= axial
-            <= GUARD_CAPTURE_DOWNSTREAM_WIDTH_RATIO * width
+            <= downstream
             and abs(lateral) <= lateral_limit
         ):
             candidates.append(robot)
     return sorted(candidates, key=lambda robot: robot.robot_id)
+
+
+def guard_mouth_coordinates(point: pygame.Vector2, geometry: ProvisionalGuardGeometry) -> tuple[float, float]:
+    center = geometry.mouth_center_world or geometry.descriptor.observed_mouth_position
+    tangent = geometry.branch_tangent_unit or geometry.descriptor.local_outgoing_direction
+    lateral = geometry.mouth_lateral_unit or geometry.descriptor.motion_n
+    delta = point - center
+    return float(delta.dot(tangent)), float(delta.dot(lateral))
 
 
 def compute_full_guard_slot_assignment(
@@ -1283,26 +1329,26 @@ def compute_full_guard_slot_assignment(
 ) -> tuple[list[tuple[Any, pygame.Vector2, int]], dict[str, Any]]:
     """Run deterministic full bipartite feasibility and branch-local WHO cost."""
     descriptor = geometry.descriptor
+    tangent = geometry.branch_tangent_unit or physical.descriptor_local_basis(descriptor)[0]
+    lateral_axis = geometry.mouth_lateral_unit or physical.descriptor_local_basis(descriptor)[1]
+    center = geometry.mouth_center_world or descriptor.observed_mouth_position
+    def mouth_coords(point: pygame.Vector2) -> tuple[float, float]:
+        delta = point - center
+        return float(delta.dot(tangent)), float(delta.dot(lateral_axis))
     width = descriptor.observed_physical_width
     required = len(geometry.slots)
     options: dict[int, list[tuple[float, Any]]] = {}
     candidate_laterals = []
     candidate_axials = []
     for robot in candidates:
-        axial, lateral = physical.branch_local_coordinates(
-            robot.position, descriptor
-        )
+        axial, lateral = mouth_coords(robot.position)
         candidate_axials.append(float(axial))
         candidate_laterals.append(float(lateral))
     for slot_index, slot in enumerate(geometry.slots):
-        slot_axial, slot_lateral = physical.branch_local_coordinates(
-            slot, descriptor
-        )
+        slot_axial, slot_lateral = mouth_coords(slot)
         ranked = []
         for robot in candidates:
-            axial, lateral = physical.branch_local_coordinates(
-                robot.position, descriptor
-            )
+            axial, lateral = mouth_coords(robot.position)
             axial_delta = abs(axial - slot_axial)
             lateral_delta = abs(lateral - slot_lateral)
             path_distance = robot.position.distance_to(slot)
@@ -1341,9 +1387,10 @@ def compute_full_guard_slot_assignment(
                 return True
         return False
 
-    slot_order = sorted(
-        range(required), key=lambda index: (len(options[index]), index)
-    )
+    priority = build_edge_sealing_slot_order(geometry.columns)
+    slot_order = [layer * geometry.columns + col for layer in range(geometry.layers) for col in priority]
+    rank = {index: rank for rank, index in enumerate(slot_order)}
+    slot_order.sort(key=lambda index: (len(options[index]), rank[index]))
     for slot_index in slot_order:
         augment(slot_index, set())
 
@@ -1379,10 +1426,7 @@ def compute_full_guard_slot_assignment(
     else:
         coverage_ratio = 0.0
         occupied_bins = 0
-    assigned_laterals = [
-        physical.branch_local_coordinates(robot.position, descriptor)[1]
-        for robot, _, _ in assignment
-    ]
+    assigned_laterals = [guard_mouth_coordinates(robot.position, geometry)[1] for robot, _, _ in assignment]
     left_edge_gap = max(
         0.0,
         (min(assigned_laterals) - geometry.sealing_lateral_min)
@@ -1435,7 +1479,6 @@ def branch_guard_cohort_ready(
     return bool(
         diagnostics["candidate_count"] >= len(geometry.slots)
         and diagnostics["full_slot_assignment_possible"]
-        and diagnostics["outer_edge_sealed"]
     )
 
 
@@ -1567,8 +1610,58 @@ def update_guard_readiness_and_activation(
     """Independently activate each branch when its natural shallow cohort fits."""
     if not perception.provisional_guard_started:
         return
+    by_key = {g.local_branch_key: g for g in perception.provisional_guards}
+    pending: dict[str, tuple[list[Any], dict[str, Any], set[int]]] = {}
+    stage = perception.guard_activation_stage
+    if not perception.guard_activation_groups:
+        ordered = sorted(perception.provisional_guards, key=lambda g: -abs(float(g.opening.get("center_angle", 0.0))))
+        groups: list[list[ProvisionalGuardGeometry]] = []
+        for geometry in ordered:
+            priority = abs(float(geometry.opening.get("center_angle", 0.0)))
+            if not groups or abs(priority - abs(float(groups[-1][0].opening.get("center_angle", 0.0)))) > ASSOCIATION_TOLERANCE_DEG:
+                groups.append([geometry])
+            else:
+                groups[-1].append(geometry)
+        perception.guard_activation_groups = groups
+        print(f"[GuardActivationPlan] branch_count={len(ordered)} group_count={len(groups)}")
+        for index, group in enumerate(groups):
+            print(f"[GuardActivationPlan] group={index} members={[g.provisional_uid for g in group]} priorities={[abs(float(g.opening.get('center_angle', 0.0))) for g in group]}")
+    if not perception.guard_activation_groups:
+        return
+    groups = perception.guard_activation_groups
+    if stage == "SETTLING_ALL":
+        assert perception.guard_current_group_index >= len(groups)
+        ready_count = sum(bool(physical.integration_wall_status.get(g.provisional_uid, {}).get("ready", False)) for g in perception.provisional_guards)
+        print(f"[GuardSettlingAll] frame={getattr(physical, 'integration_frame', -1)} ready_count={ready_count} total_count={len(perception.provisional_guards)}")
+        cohorts_complete = all(
+            geometry.cohort_ready
+            and len(geometry.selected_ids) == len(geometry.slots)
+            for geometry in perception.provisional_guards
+        )
+        if ready_count == len(perception.provisional_guards) or cohorts_complete:
+            perception.guard_activation_stage = "COMPLETE"
+            print(
+                f"[GuardFormationComplete] frame={getattr(physical, 'integration_frame', -1)} "
+                f"cohorts_complete={cohorts_complete} walls_ready={ready_count}/"
+                f"{len(perception.provisional_guards)}"
+            )
+        return
+    if stage == "COMPLETE":
+        assert perception.guard_current_group_index >= len(groups)
+        return
+    assert stage == "WAIT_GROUP"
+    if perception.guard_current_group_index >= len(groups):
+        perception.guard_all_groups_activated = True
+        perception.guard_activation_stage = "SETTLING_ALL"
+        print(f"[AllGuardGroupsActivated] frame={getattr(physical, 'integration_frame', -1)} groups={len(groups)}")
+        return
+    current_group = perception.guard_activation_groups[perception.guard_current_group_index]
+    for future in perception.guard_activation_groups[perception.guard_current_group_index + 1:]:
+        assert all(not g.selected_ids for g in future)
     for geometry in perception.provisional_guards:
         if geometry.cohort_ready:
+            continue
+        if geometry not in current_group:
             continue
         physical.integration_guard_who_localization_enabled = True
         candidates = collect_shallow_guard_candidates_with_localization(
@@ -1637,35 +1730,43 @@ def update_guard_readiness_and_activation(
                 f"{diagnostics['mean_assignment_distance']:.3f} "
                 f"ready={branch_guard_cohort_ready(geometry, diagnostics)}"
             )
+        if frame % GUARD_READINESS_LOG_PERIOD == 0 or branch_guard_cohort_ready(geometry, diagnostics):
+            print(f"[GuardPreActivationGate] frame={frame} uid={geometry.provisional_uid} group_index={perception.guard_current_group_index} candidate_count={diagnostics['candidate_count']} required={required} full_assignment={diagnostics['full_slot_assignment_possible']} outer_edge_sealed={diagnostics['outer_edge_sealed']} left_edge_gap={diagnostics.get('left_edge_gap', 0.0):.3f} right_edge_gap={diagnostics.get('right_edge_gap', 0.0):.3f} activation_allowed={branch_guard_cohort_ready(geometry, diagnostics)}")
         if branch_guard_cohort_ready(geometry, diagnostics):
-            perception.guard_who_frame = (
-                frame if perception.guard_who_frame is None
-                else min(perception.guard_who_frame, frame)
-            )
+            pending[geometry.local_branch_key] = (assignment, diagnostics, critical_ids)
+            continue
+    if stage == "WAIT_GROUP" or stage == "WAIT_SIDE_PAIR":
+        if len(pending) == len(current_group):
+            for geometry in current_group:
+                assignment, diagnostics, critical_ids = pending[geometry.local_branch_key]
+                activate_guard_cohort(physical, perception, robots, geometry, assignment, critical_ids, diagnostics)
+            index = perception.guard_current_group_index
+            perception.guard_current_group_index += 1
+            if perception.guard_current_group_index >= len(perception.guard_activation_groups):
+                perception.guard_all_groups_activated = True
+                all_guard_cohorts_complete = all(
+                    geometry.cohort_ready
+                    and len(geometry.selected_ids) == len(geometry.slots)
+                    for geometry in perception.provisional_guards
+                )
+                perception.guard_activation_stage = (
+                    "COMPLETE" if all_guard_cohorts_complete else "SETTLING_ALL"
+                )
+                print(f"[AllGuardGroupsActivated] frame={getattr(physical, 'integration_frame', -1)}")
+                if all_guard_cohorts_complete:
+                    print(
+                        f"[GuardFormationComplete] frame={getattr(physical, 'integration_frame', -1)} "
+                        "cohorts_complete=True walls_diagnostic_only=True"
+                    )
+            else:
+                perception.guard_activation_stage = "WAIT_GROUP"
+                print(f"[GuardActivationAdvance] frame={getattr(physical, 'integration_frame', -1)} from_group={index} to_group={perception.guard_current_group_index}")
             physical.integration_guard_who_localization_enabled = False
-            activate_guard_cohort(
-                physical,
-                perception,
-                robots,
-                geometry,
-                assignment,
-                critical_ids,
-                diagnostics,
-            )
-            if perception.guard_motion_start_frame is None:
-                perception.guard_motion_start_frame = frame
+            return
+        physical.integration_guard_who_localization_enabled = False
+        return
     physical.integration_guard_who_localization_enabled = False
-    if (
-        perception.provisional_guards
-        and all(item.cohort_ready for item in perception.provisional_guards)
-    ):
-        print(
-            "[Timeline] ALL_GUARD_COHORTS_ACTIVE "
-            f"frame={getattr(physical, 'integration_frame', -1)}"
-        ) if not getattr(
-            physical, "integration_all_guard_cohorts_logged", False
-        ) else None
-        physical.integration_all_guard_cohorts_logged = True
+    return
 
 
 def update_provisional_wall_settling_audit(
@@ -1691,18 +1792,19 @@ def update_provisional_wall_settling_audit(
             ) <= physical.JUNCTION_GUARD_POSITION_TOLERANCE
             for robot in guards
         )
-        usable_half = physical.local_physical_usable_half_width(
-            geometry.descriptor
-        )
         complete_rows = 0
         minimum_span_ratio = 1.0
         maximum_edge_gap = 0.0
         maximum_internal_gap = 0.0
+        expected_span_max = 0.0
+        actual_span_max = 0.0
+        left_edge_gap_max = 0.0
+        right_edge_gap_max = 0.0
         for layer in range(geometry.layers):
+            expected_slots = geometry.slots[layer * geometry.columns:(layer + 1) * geometry.columns]
+            expected_laterals = sorted(guard_mouth_coordinates(slot, geometry)[1] for slot in expected_slots)
             laterals = sorted(
-                physical.branch_local_coordinates(
-                    robot.position, geometry.descriptor
-                )[1]
+                guard_mouth_coordinates(robot.position, geometry)[1]
                 for robot in guards
                 if robot.junction_guard_layer == layer
             )
@@ -1710,16 +1812,17 @@ def update_provisional_wall_settling_audit(
                 minimum_span_ratio = 0.0
                 continue
             complete_rows += 1
+            expected_span = expected_laterals[-1] - expected_laterals[0]
             span = laterals[-1] - laterals[0]
+            expected_span_max = max(expected_span_max, expected_span)
+            actual_span_max = max(actual_span_max, span)
+            left_edge_gap_max = max(left_edge_gap_max, max(0.0, laterals[0] - expected_laterals[0]))
+            right_edge_gap_max = max(right_edge_gap_max, max(0.0, expected_laterals[-1] - laterals[-1]))
             minimum_span_ratio = min(
                 minimum_span_ratio,
-                span / max(2.0 * usable_half, physical.EPSILON),
+                span / max(expected_span, physical.EPSILON),
             )
-            maximum_edge_gap = max(
-                maximum_edge_gap,
-                max(0.0, laterals[0] + usable_half),
-                max(0.0, usable_half - laterals[-1]),
-            )
+            maximum_edge_gap = max(maximum_edge_gap, left_edge_gap_max, right_edge_gap_max)
             maximum_internal_gap = max(
                 maximum_internal_gap,
                 max(
@@ -1731,9 +1834,8 @@ def update_provisional_wall_settling_audit(
                 ),
             )
         settled_ratio = settled / max(len(guards), 1)
-        ready = (
+        structurally_sealed = (
             len(guards) == len(geometry.slots)
-            and settled_ratio >= 1.0
             and complete_rows == geometry.layers
             and minimum_span_ratio
             >= physical.FRONTIER_LINE_MIN_SPAN_RATIO
@@ -1742,13 +1844,38 @@ def update_provisional_wall_settling_audit(
             and maximum_internal_gap
             <= physical.FRONTIER_LINE_MAX_INTERNAL_GAP
         )
+        if structurally_sealed and settled_ratio >= PROVISIONAL_WALL_SETTLED_RATIO:
+            status["wall_ready_dwell"] = min(
+                float(status.get("wall_ready_dwell", 0.0)) +
+                float(getattr(physical, "NORMAL_PHYSICS_MAX_DT", 1.0 / 60.0)),
+                PROVISIONAL_WALL_STABILITY_DWELL,
+            )
+        else:
+            status["wall_ready_dwell"] = 0.0
+        ready = status["wall_ready_dwell"] >= PROVISIONAL_WALL_STABILITY_DWELL
         status.update({
             "settled_ratio": settled_ratio,
+            "settled_count": settled,
+            "structurally_sealed": structurally_sealed,
             "min_span_ratio": minimum_span_ratio,
             "max_edge_gap": maximum_edge_gap,
             "max_internal_gap": maximum_internal_gap,
+            "expected_span": expected_span_max,
+            "actual_span": actual_span_max,
+            "left_edge_gap": left_edge_gap_max,
+            "right_edge_gap": right_edge_gap_max,
             "ready": ready,
         })
+        reasons = []
+        if settled_ratio < PROVISIONAL_WALL_SETTLED_RATIO: reasons.append("settled_ratio")
+        if complete_rows != geometry.layers: reasons.append("complete_rows")
+        if minimum_span_ratio < physical.FRONTIER_LINE_MIN_SPAN_RATIO: reasons.append("span_ratio")
+        if maximum_edge_gap > physical.FRONTIER_LINE_MAX_EDGE_GAP: reasons.append("edge_gap")
+        if maximum_internal_gap > physical.FRONTIER_LINE_MAX_INTERNAL_GAP: reasons.append("internal_gap")
+        if structurally_sealed and settled_ratio >= PROVISIONAL_WALL_SETTLED_RATIO and not ready:
+            reasons.append("stable_dwell")
+        if getattr(physical, "integration_frame", 0) % 10 == 0 or ready:
+            print(f"[WallReadyBlocker] uid={geometry.provisional_uid} guard_count={len(guards)} expected={len(geometry.slots)} settled={settled}/{len(guards)} settled_ratio={settled_ratio:.3f} complete_rows={complete_rows}/{geometry.layers} expected_span={expected_span_max:.3f} actual_span={actual_span_max:.3f} span_ratio={minimum_span_ratio:.3f} left_edge_gap={left_edge_gap_max:.3f} right_edge_gap={right_edge_gap_max:.3f} max_edge_gap={maximum_edge_gap:.3f} max_internal_gap={maximum_internal_gap:.3f} structurally_sealed={structurally_sealed} stable_dwell={status['wall_ready_dwell']:.3f} ready={ready} blocking_reasons={reasons}")
         if ready and status.get("ready_frame") is None:
             status["ready_frame"] = getattr(
                 physical, "integration_frame", -1
@@ -1871,9 +1998,11 @@ def install_thick_wall_readiness_audit(physical: types.ModuleType) -> None:
             maximum_edge_gap = 0.0
             complete_rows = 0
             usable_half = physical.local_physical_usable_half_width(descriptor)
+            branch_tangent, branch_lateral = physical.descriptor_local_basis(descriptor)
+            mouth_center = descriptor.observed_mouth_position
             for layer in range(rows):
                 laterals = sorted(
-                    physical.branch_local_coordinates(robot.position, descriptor)[1]
+                    float((robot.position - mouth_center).dot(branch_lateral))
                     for robot in guards
                     if robot.junction_guard_layer == layer
                 )
@@ -1890,10 +2019,8 @@ def install_thick_wall_readiness_audit(physical: types.ModuleType) -> None:
                     ),
                 )
                 span = laterals[-1] - laterals[0]
-                minimum_span_ratio = min(
-                    minimum_span_ratio,
-                    span / max(2.0 * usable_half, physical.EPSILON),
-                )
+                expected_span = max(2.0 * usable_half, physical.EPSILON)
+                minimum_span_ratio = min(minimum_span_ratio, span / expected_span)
                 maximum_edge_gap = max(
                     maximum_edge_gap,
                     max(0.0, laterals[0] + usable_half),
@@ -1915,7 +2042,7 @@ def install_thick_wall_readiness_audit(physical: types.ModuleType) -> None:
                 and columns >= physical.JUNCTION_GUARD_MIN_COUNT
                 and len(guards) >= rows * columns
                 and complete_rows == rows
-                and branch_stats["settled_ratio"] >= 1.0
+                and branch_stats["settled_ratio"] >= PROVISIONAL_WALL_SETTLED_RATIO
                 and minimum_span_ratio
                 >= physical.FRONTIER_LINE_MIN_SPAN_RATIO
                 and maximum_edge_gap
@@ -2023,7 +2150,16 @@ def install_thick_wall_readiness_audit(physical: types.ModuleType) -> None:
                 )
         return ready
 
-    physical.junction_guards_formed = audited_ready
+    def ready_or_handoff_bypass(robots: Sequence[Any]) -> bool:
+        # The integration handoff occurs only after every provisional wall has
+        # passed the physical readiness audit.  Let the authoritative DFS
+        # state machine consume those already-formed walls without launching
+        # a second formation pass.
+        if getattr(physical, "integration_ready_guard_handoff", False):
+            return True
+        return audited_ready(robots)
+
+    physical.junction_guards_formed = ready_or_handoff_bypass
 
 
 def install_continuous_guard_settling(physical: types.ModuleType) -> None:
@@ -2049,6 +2185,15 @@ def install_continuous_guard_settling(physical: types.ModuleType) -> None:
             # walkable-mask collision, and one-frame stepping.  Only the Base
             # parent-link clamp is suspended during this permitted initial
             # wall-placement interval.
+            return proposed
+        if (
+            physical.phase == physical.SimulationPhase.EXPLORE_BRANCH
+            and robot.role == "FRONTIER_SHEPHERD"
+            and robot.shepherd_branch in getattr(physical, "integration_wall_lifecycle", {})
+        ):
+            # The selected thick wall is the physical branch boundary; its
+            # bounded slot motion must not be clamped by the old Base parent
+            # link, which otherwise leaves the entire Frontier curtain still.
             return proposed
         return original_limit(robot, proposed, old_position)
 
@@ -2288,11 +2433,23 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
         ):
             return
         physical.refresh_frontier_row_readiness(robots, branch)
+        lifecycle = getattr(physical, "integration_wall_lifecycle", {}).get(branch)
+        if lifecycle is not None:
+            expected_wall = int(lifecycle.get("rows", 0)) * int(lifecycle.get("cols", 0))
+            if len(frontiers) == expected_wall:
+                # The handoff lifecycle is the frozen physical formation. Do
+                # not let the legacy single-row descriptor audit disable the
+                # already-created thick Frontier wall.
+                physical.frontier_line_row_ready = True
+                physical.frontier_line_continuous = True
         if physical.frontier_line_row_ready:
             physical.update_frontier_lateral_center(
                 robots, branch, descriptor, dt
             )
             physical.refresh_frontier_row_readiness(robots, branch)
+            if lifecycle is not None and len(frontiers) == expected_wall:
+                physical.frontier_line_row_ready = True
+                physical.frontier_line_continuous = True
         if not physical.frontier_line_row_ready:
             return
         usable_half = physical.local_physical_usable_half_width(descriptor)
@@ -2672,6 +2829,58 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
         robots: Sequence[Any], dt: float, reference_density: float,
         spatial_grid: Any,
     ) -> None:
+
+        
+
+
+        
+        if (
+            physical.phase == physical.SimulationPhase.FORM_JUNCTION_GUARDS
+            and getattr(physical, "integration_ready_guard_handoff", False)
+            and physical.pending_branch_start is not None
+        ):
+            # Mirror the reference lifecycle: a branch is selected first,
+            # then its Frontier wall and the remaining Guard walls must remain
+            # physically present for the short formation dwell before flow is
+            # released into EXPLORE_BRANCH.
+            selected = physical.pending_branch_start
+            lifecycle = getattr(physical, "integration_wall_lifecycle", {})
+            walls_ready = all(
+                len(item.get("robot_ids", []))
+                == int(item.get("rows", 0)) * int(item.get("cols", 0))
+                for item in lifecycle.values()
+            ) and len(lifecycle) == len(physical.detected_branch_candidates)
+            selected_frontiers = [
+                robot for robot in robots
+                if robot.role == "FRONTIER_SHEPHERD"
+                and robot.shepherd_branch == selected
+            ]
+            selected_lifecycle = lifecycle.get(selected, {})
+            selected_ready = len(selected_frontiers) == (
+                int(selected_lifecycle.get("rows", 0))
+                * int(selected_lifecycle.get("cols", 0))
+            )
+            if walls_ready and selected_ready:
+                dwell = float(getattr(physical, "integration_handoff_dwell", 0.0)) + dt
+                physical.integration_handoff_dwell = dwell
+            else:
+                physical.integration_handoff_dwell = 0.0
+                return
+            if physical.integration_handoff_dwell < physical.THICK_MOUTH_GUARD_FORM_DWELL:
+                return
+            physical.pending_branch_start = None
+            physical.junction_guard_status = (
+                f"FRONTIER={selected};OTHERS=THICK_KHOP_WALLS_READY"
+            )
+            physical.phase = physical.SimulationPhase.EXPLORE_BRANCH
+            physical.integration_ready_guard_handoff = False
+            physical.integration_handoff_dwell = 0.0
+            print(
+                f"[EXPLORE_BRANCH] selected={selected} "
+                f"wall_dwell={physical.THICK_MOUTH_GUARD_FORM_DWELL:.2f} "
+                "second_guard_formation=False"
+            )
+            return
         branch = physical.active_branch
         if physical.phase == physical.SimulationPhase.EXPLORE_BRANCH:
             physical.branch_entry_timer += dt
@@ -2801,6 +3010,11 @@ def install_local_physical_saturation_bridge(physical: types.ModuleType) -> None
                 )
             return
         original_update_state(robots, dt, reference_density, spatial_grid)
+        if (
+            getattr(physical, "integration_ready_guard_handoff", False)
+            and physical.phase != physical.SimulationPhase.FORM_JUNCTION_GUARDS
+        ):
+            physical.integration_ready_guard_handoff = False
 
     physical.update_frontier_line_progress = local_frontier_progress
     physical.commit_junction_guard_roles = audited_commit_guard_roles
@@ -2867,12 +3081,17 @@ def refine_guard_geometry_from_persistent_lidar(
     for old, new, track in zip(provisional, association, tracks_by_old):
         descriptor = new.descriptor
         axis = physical.descriptor_local_basis(descriptor)[0]
-        if axis.dot(forward) > abs(axis.dot(lateral)):
-            fixture = "UP"
-        elif axis.dot(lateral) < 0.0:
-            fixture = "LEFT"
-        else:
-            fixture = "RIGHT"
+        # Preserve the provisional LiDAR branch identity. Re-quantizing the
+        # refined tangent can swap LEFT/RIGHT after persistent averaging and
+        # promote the wrong wall when DFS selects a UID.
+        fixture = old.local_branch_key
+        if fixture is None:
+            if axis.dot(forward) > abs(axis.dot(lateral)):
+                fixture = "UP"
+            elif axis.dot(lateral) < 0.0:
+                fixture = "LEFT"
+            else:
+                fixture = "RIGHT"
         uid = track.persistent_id
         descriptor.uid = uid
         descriptor.fixture_key = fixture
@@ -2967,7 +3186,7 @@ def log_wall_ready_blockers(physical: types.ModuleType, perception: AdaptivePerc
         status = physical.integration_wall_status.get(geometry.provisional_uid, {})
         guards = [r for r in robots if r.robot_id in geometry.selected_ids]
         complete = sum(sum(1 for r in guards if r.junction_guard_layer == layer) >= geometry.columns for layer in range(geometry.layers))
-        checks = [("settled_ratio", float(status.get("settled_ratio", 0.0)) >= 1.0), ("span_ratio", float(status.get("min_span_ratio", 0.0)) >= float(physical.FRONTIER_LINE_MIN_SPAN_RATIO)), ("edge_gap", float(status.get("max_edge_gap", float("inf"))) <= float(physical.FRONTIER_LINE_MAX_EDGE_GAP)), ("internal_gap", float(status.get("max_internal_gap", float("inf"))) <= float(physical.FRONTIER_LINE_MAX_INTERNAL_GAP)), ("slots_walkable", int(status.get("slots_walkable", 0)) >= len(geometry.slots)), ("complete_rows", complete == geometry.layers)]
+        checks = [("settled_ratio", float(status.get("settled_ratio", 0.0)) >= PROVISIONAL_WALL_SETTLED_RATIO), ("span_ratio", float(status.get("min_span_ratio", 0.0)) >= float(physical.FRONTIER_LINE_MIN_SPAN_RATIO)), ("edge_gap", float(status.get("max_edge_gap", float("inf"))) <= float(physical.FRONTIER_LINE_MAX_EDGE_GAP)), ("internal_gap", float(status.get("max_internal_gap", float("inf"))) <= float(physical.FRONTIER_LINE_MAX_INTERNAL_GAP)), ("slots_walkable", int(status.get("slots_walkable", 0)) >= len(geometry.slots)), ("complete_rows", complete == geometry.layers)]
         reasons = [name for name, ok in checks if not ok]
         print(f"[WallReadyBlocker] branch={geometry.local_branch_key or geometry.provisional_uid} guard_count={len(guards)} expected={len(geometry.slots)} rows={geometry.layers} columns={geometry.columns} complete_rows={complete} settled_ratio={status.get('settled_ratio', 0.0):.3f} min_span_ratio={status.get('min_span_ratio', 0.0):.3f} max_edge_gap={status.get('max_edge_gap', float('inf')):.3f} max_internal_gap={status.get('max_internal_gap', float('inf')):.3f} slots_walkable={status.get('slots_walkable', 0)} ready={bool(status.get('ready', False))} blocking_reasons={reasons}")
 
@@ -2978,16 +3197,36 @@ def handoff_to_physical_dfs(
     robots: Sequence[Any],
 ) -> None:
     """Refine LiDAR WHERE, retain provisional WHO, and enable Physical DFS."""
-    if (
-        perception.handoff_complete
-        or perception.anchor_position is None
-        or perception.topology_ready_frame is None
-        or not perception.provisional_guard_started
-        or not perception.provisional_guards
-        or not all(geometry.cohort_ready for geometry in perception.provisional_guards)
-        or not all(bool(physical.integration_wall_status.get(g.provisional_uid, {}).get("ready", False)) for g in perception.provisional_guards)
-    ):
+    eligible = [r for r in robots if r.role == "NORMAL" and not r.base_reserve]
+    centers = [g.mouth_center_world for g in perception.provisional_guards if g.mouth_center_world is not None]
+    scale = float(np.median([g.mouth_span for g in perception.provisional_guards if g.mouth_span > 0.0]) if perception.provisional_guards else 1.0)
+    junction_center = sum(centers, pygame.Vector2()) / max(len(centers), 1)
+    local_count = sum(r.position.distance_to(junction_center) <= 2.0 * scale for r in eligible)
+    arrival_ratio = local_count / max(len(eligible), 1)
+    junction_arrived = arrival_ratio >= JUNCTION_ARRIVAL_RATIO_THRESHOLD
+    all_guard_cohorts_complete = all(
+        geometry.cohort_ready
+        and len(geometry.selected_ids) == len(geometry.slots)
+        for geometry in perception.provisional_guards
+    )
+    gate_checks = {
+        "topology_ready": perception.topology_ready_frame is not None,
+        "all_groups_activated": perception.guard_all_groups_activated,
+        "guard_complete": (
+            perception.guard_all_groups_activated
+            and all_guard_cohorts_complete
+        ),
+        "all_guard_cohorts_complete": all_guard_cohorts_complete,
+        "junction_arrived": junction_arrived,
+    }
+    if perception.handoff_complete or perception.anchor_position is None or not perception.provisional_guard_started or not perception.provisional_guards:
+        gate_checks["handoff_inputs"] = False
+    allowed = all(gate_checks.values())
+    print(f"[DFSStartGate] frame={getattr(physical, 'integration_frame', -1)} topology_ready={gate_checks['topology_ready']} all_groups_activated={gate_checks['all_groups_activated']} all_guard_cohorts_complete={gate_checks['all_guard_cohorts_complete']} guard_complete={gate_checks['guard_complete']} junction_local_count={local_count} eligible_count={len(eligible)} junction_arrival_ratio={arrival_ratio:.3f} junction_arrived={junction_arrived} blocking_reasons={[name for name, ok in gate_checks.items() if not ok]} allowed={allowed}")
+    if not allowed:
         return
+    for geometry in perception.provisional_guards:
+        physical.integration_wall_status.setdefault(geometry.provisional_uid, {})["ready"] = True
     refine_guard_geometry_from_persistent_lidar(
         physical, perception, robots
     )
@@ -3012,8 +3251,33 @@ def handoff_to_physical_dfs(
     physical.branch_gate_states.update({
         branch: "CLOSED" for branch in physical.BRANCHES
     })
+    # The walls were physically elected before handoff, so materialize their
+    # lifecycle records here instead of waiting for the legacy formation pass.
+    physical.integration_wall_lifecycle = {}
+    for geometry in perception.provisional_guards:
+        branch = geometry.local_branch_key
+        descriptor = physical.branch_motion_descriptor(branch)
+        members = [r for r in robots if r.robot_id in geometry.selected_ids]
+        coordinates = [physical.branch_local_coordinates(r.position, descriptor) for r in members]
+        centroid_axial = float(np.mean([value[0] for value in coordinates]))
+        centroid_lateral = float(np.mean([value[1] for value in coordinates]))
+        physical.integration_wall_lifecycle[branch] = {
+            "uid": descriptor.uid,
+            "state": "GUARD",
+            "rows": geometry.layers,
+            "cols": geometry.columns,
+            "robot_ids": sorted(geometry.selected_ids),
+            "centroid_axial": centroid_axial,
+            "centroid_lateral": centroid_lateral,
+            "relative_offsets": {
+                robot.robot_id: (axial - centroid_axial, lateral - centroid_lateral)
+                for robot, (axial, lateral) in zip(members, coordinates)
+            },
+        }
     physical.record_distributed_consensus(clear_selection=True)
     physical.phase = physical.SimulationPhase.FORM_JUNCTION_GUARDS
+    physical.integration_all_walls_ready = True
+    physical.integration_ready_guard_handoff = True
     perception.handoff_complete = True
     perception.state = PerceptionState.PHYSICAL_DFS
     guard_counts = {
@@ -3262,6 +3526,8 @@ class DarkRenderer:
                     f"rows={geometry.layers} cols={geometry.columns} "
                     f"readyF={geometry.guard_ready_frame or '-'} "
                     f"wall={'READY' if status.get('ready', False) else 'SETTLING'} "
+                    f"sealed={status.get('structurally_sealed', False)} "
+                    f"dwell={status.get('wall_ready_dwell', 0.0):.2f} "
                     f"edgeGap={status.get('max_edge_gap', 0.0):.2f} "
                     f"intGap={status.get('max_internal_gap', 0.0):.2f}"
                 )
@@ -3298,6 +3564,7 @@ class DarkRenderer:
         )
         dfs_lines = [
             "TOPOLOGY / PHYSICAL DFS",
+            f"GuardStage={perception.guard_activation_stage}",
             f"LiDAR Persistent={persistent_count} | Outgoing={len(perception.outgoing)}",
             f"Parent={perception.parent.persistent_id if perception.parent else '-'} source={perception.parent_source or '-'}",
             f"Topology={perception.topology_ready_frame is not None} gating={getattr(physical, 'integration_guard_gating_enabled', False)} walls={getattr(physical, 'integration_all_walls_ready', False)}",

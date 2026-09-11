@@ -36,7 +36,7 @@ SUBSTEPS = 1
 
 screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
 pygame.display.set_caption(
-    "Pressure-Driven SPH | Distributed Decisions + Breadcrumb Relays"
+    "Physical DFS based on SPH"
 )
 clock = pygame.time.Clock()
 font = pygame.font.SysFont(None, 24)
@@ -69,7 +69,6 @@ PROXY_POINT_COLORS = {
 RELAY_SLOT_COLOR = (196, 129, 65)
 JUNCTION_COLOR = (153, 164, 181)
 END_REGION_COLOR = (224, 171, 115)
-# Muted sage-mint stays lighter than the navy swarm without visual harshness.
 COMM_LINK_SAFE_COLOR = (96, 158, 138)
 COMM_LINK_WARNING_COLOR = (226, 177, 96)
 COMM_LINK_DANGER_COLOR = (214, 103, 103)
@@ -80,14 +79,11 @@ ARTIFICIAL_WALL_WIDTH = 3
 CONTACT_POINT_COLOR = (220, 45, 150)
 INFERRED_JUNCTION_COLOR = (30, 170, 210)
 
-# Branch colour identity is shared by the physical branch, its proxy subregion,
-# projected proxy particles, branch labels, and branch boundaries.  The same
-# RGB hue is drawn with different alpha values rather than using unrelated
-# colours for the map and the analytical proxy partition.
+
 BRANCH_COLORS = {
-    "UP": (35, 112, 238),       # vivid blue
-    "LEFT": (171, 63, 204),    # vivid purple
-    "RIGHT": (242, 126, 32),   # vivid orange
+    "UP": (35, 112, 238),       
+    "LEFT": (171, 63, 204),    
+    "RIGHT": (242, 126, 32),  
 }
 BRANCH_PROXY_ALPHA = 112
 BRANCH_FLOOR_ALPHA = 48
@@ -192,8 +188,7 @@ dead_end_regions = {
     ),
 }
 
-# Keep the original Shepherd election timing: Shepherds are selected only after
-# enough leading NORMAL robots enter this dead-end capture region.
+
 EARLY_CAPTURE_DEPTH = round(34 * MAP_SCALE)
 UP_EARLY_CAPTURE_DEPTH = round(64 * MAP_SCALE)
 SHEPHERD_ELECTION_POLICY_VERSION = "BRANCH_SCALED_CAPTURE_V1"
@@ -245,19 +240,14 @@ BRANCH_DIRECTIONS = {
     "LEFT": pygame.Vector2(-1.0, 0.0),
     "RIGHT": pygame.Vector2(1.0, 0.0),
 }
-# Research boundary: dynamic Branch UIDs reduce decision/memory dependence on
-# map labels, but this prototype is not fully localization-free. Functions
-# such as get_robot_region(), get_branch_entrance(), branch_depth_from_junction()
-# and the existing guard/EDF/Shepherd/relay geometry still use these fixtures.
+
 BRANCH_LENGTHS = {
     "UP": float(normal_length),
     "LEFT": float(normal_length),
     "RIGHT": float(right_length),
 }
 
-# Current cross map has one terminal target per branch. The function that
-# computes C_loss still removes the branch edge and counts unreachable targets,
-# so the same code can be reused when the graph is expanded.
+
 TOPOLOGY_ADJACENCY = {
     "BASE": {"JUNCTION"},
     "JUNCTION": {"BASE", "UP_TARGET", "LEFT_TARGET", "RIGHT_TARGET"},
@@ -270,6 +260,7 @@ BRANCH_TARGET_NODE = {
     "LEFT": "LEFT_TARGET",
     "RIGHT": "RIGHT_TARGET",
 }
+
 
 
 @dataclass
@@ -305,6 +296,7 @@ class BranchDescriptor:
     observed_mouth_samples: dict[int, pygame.Vector2] = field(
         default_factory=dict
     )
+    # 이동 segment 기록
     cohort_downstream_travel: dict[int, float] = field(
         default_factory=dict
     )
@@ -317,6 +309,8 @@ class BranchDescriptor:
     cohort_segment_update_counts: dict[int, int] = field(
         default_factory=dict
     )
+
+    # Branch 방향 안정성 추적
     direction_last_estimate: Optional[pygame.Vector2] = None
     direction_stability_reference: Optional[pygame.Vector2] = None
     direction_stable_dwell: float = 0.0
@@ -1353,16 +1347,16 @@ def has_line_of_sight(a: pygame.Vector2, b: pygame.Vector2) -> bool:
 # 6. General utilities
 # =========================================================
 
-
+# 너무 크거나 작은 값 방지
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
-
+# 급격한 제어 변화 방지
 def smoothstep01(value: float) -> float:
     value = clamp(value, 0.0, 1.0)
     return value * value * (3.0 - 2.0 * value)
 
-
+# 로봇을 서서히 움직이게 함
 def ramped_travel(
     elapsed: float,
     target_speed: float,
@@ -1376,48 +1370,48 @@ def ramped_travel(
         return 0.5 * acceleration * elapsed**2
     return target_speed * (elapsed - 0.5 * ramp_time)
 
-
+#속도·힘 등이 너무 커지는 것 방지
 def limit_vector(vector: pygame.Vector2, maximum_length: float) -> pygame.Vector2:
     if vector.length_squared() > maximum_length * maximum_length:
         vector.scale_to_length(maximum_length)
     return vector
 
-
+# Spiky_kernel : w(r,h) -> 가까운 로봇은 밀도에 많이 기여하고, 먼 로봇은 적게 기여한다
 def spiky_kernel(distance: float, h: float) -> float:
     if distance < 0.0 or distance > h:
         return 0.0
     q = 1.0 - distance / h
     return 10.0 / (math.pi * h * h) * q**3
 
-
+# Spiky_kernel_gradient : Gradient(w(r,h)) -> 커널이 어느 방향으로 얼마나 변하는지 계산 /r_ij : 두 로봇 사이의 위치 차이 벡터 / (r_ij / distance) : 단위벡터
 def spiky_gradient(r_ij: pygame.Vector2, h: float) -> pygame.Vector2:
     distance = r_ij.length()
     if distance <= EPSILON or distance > h:
         return pygame.Vector2()
     q = 1.0 - distance / h
     magnitude = -30.0 / (math.pi * h**3) * q**2
-    return magnitude * (r_ij / distance)
+    return magnitude * (r_ij / distance) # "gradient의 크기 × 방향" 하여 벡터로 변환 
 
-
+# 이상적인 로봇 간격에서 기준 밀도 rho_0 계산 -> rho_0 : 로봇들이 원하는 간격으로 가지런히 배치되어 있을 때 밀도가 얼마여야 정상인가?
 def compute_reference_density_from_spacing(
     spacing: float,
     h: float,
 ) -> float:
     """Reference density of an ideal 2-D lattice at the desired spacing."""
 
-    spacing = max(spacing, EPSILON)
-    max_offset = math.ceil(h / spacing)
+    spacing = max(spacing, EPSILON) # 로봇 간격이 0이 되는걸 방지
+    max_offset = math.ceil(h / spacing) # 중심 로봇에서 몇 칸 떨어진 로봇까지 h 범위 안에 들어오는지 계산
 
-    rho0 = 0.0
-
+    rho0 = 0.0 # 기준 밀도를 0에서 시작
+# 로봇들을 격자로 배치
     for ix in range(-max_offset, max_offset + 1):
         for iy in range(-max_offset, max_offset + 1):
-            distance = math.hypot(
+            distance = math.hypot( # 가상의 각 로봇과 중심 로봇 사이 거리를 계산
                 ix * spacing,
                 iy * spacing,
             )
 
-            if distance <= h:
+            if distance <= h: # smoothing length 안에 들어온 로봇만 사용
                 rho0 += spiky_kernel(
                     distance,
                     h,
@@ -1458,9 +1452,9 @@ def density_to_color(density: float, reference_density: float):
         min((ratio - 1.55) / 0.70, 1.0),
     )
 
-
+# 현재 위치에서 목표 위치로 향하는 방향만 반환
 def normalized_direction_toward(source, target):
-    delta = target - source
+    delta = target - source  #현재 위치에서 목표 위치까지의 벡터
     return delta.normalize() if delta.length_squared() > EPSILON else pygame.Vector2()
 
 
@@ -1470,7 +1464,7 @@ def get_bottom_hold_point():
         center_y + half_width + base_length - 18 * MAP_SCALE,
     )
 
-
+# "이 Branch를 탐색한다면 대략 어디까지 가야 Branch 끝인가?"를 나타내는 목표점
 def get_branch_tip_target(branch: str):
     if branch == "UP":
         return pygame.Vector2(center_x, center_y - half_width - normal_length + 18)
@@ -1478,11 +1472,11 @@ def get_branch_tip_target(branch: str):
         return pygame.Vector2(center_x - half_width - normal_length + 18, center_y)
     return pygame.Vector2(center_x + half_width + right_length - 18, center_y)
 
-
+# 탐색 방향의 정반대 방향을 반환 -> Branch 끝에서 Junction으로 돌아오는 방향
 def get_backtrack_direction(branch: str):
     return -BRANCH_DIRECTIONS[branch]
 
-
+# 로봇이 해당 Branch 방향으로 얼마나 앞에 있는지 비교하기 위한 값 -> 어느 로봇이 Branch 진행 방향 기준으로 더 앞에 있는지 비교하기 위한 숫자
 def branch_progress_position(position: pygame.Vector2, branch: str) -> float:
     if branch == "UP":
         return -position.y
@@ -1496,7 +1490,7 @@ def branch_progress_position(position: pygame.Vector2, branch: str) -> float:
 def branch_progress(robot: "Robot", branch: str) -> float:
     return branch_progress_position(robot.position, branch)
 
-
+# Branch 입구에서부터 로봇이 몇 픽셀 들어왔는가?
 def branch_depth_from_junction(position: pygame.Vector2, branch: str) -> float:
     """Distance travelled inside a branch, measured from its junction mouth."""
     if branch == "UP":
@@ -1507,7 +1501,7 @@ def branch_depth_from_junction(position: pygame.Vector2, branch: str) -> float:
         return clamp(position.x - (center_x + half_width), 0.0, BRANCH_LENGTHS[branch])
     return 0.0
 
-
+# Shepherd를 특정 깊이에 배치할 때 사용
 def branch_point_at_depth(branch: str, depth: float) -> pygame.Vector2:
     depth = clamp(depth, 0.0, BRANCH_LENGTHS[branch])
     if branch == "UP":
@@ -1516,25 +1510,25 @@ def branch_point_at_depth(branch: str, depth: float) -> pygame.Vector2:
         return pygame.Vector2(center_x - half_width - depth, center_y)
     return pygame.Vector2(center_x + half_width + depth, center_y)
 
-
+# Shepherd가 Branch 끝에서 형성될 기준 깊이
 def get_shepherd_boundary_depth(branch: str) -> float:
     observed_depth = observed_dead_end_depths.get(branch)
     if observed_depth is not None:
         return max(0.0, observed_depth)
     return max(0.0, BRANCH_LENGTHS[branch] - SHEPHERD_BOUNDARY_WALL_CLEARANCE)
 
-
+# Shepherd의 현재 목표 위치를 상태에 따라 바꿈
 def get_shepherd_line_depth(branch: str) -> float:
     """Current target depth of the real Shepherd robot line."""
-    depth = get_shepherd_boundary_depth(branch)
+    depth = get_shepherd_boundary_depth(branch) # 기본적으로 Shepherd는 Branch 끝의 boundary에 위치
 
-    if (
+    if ( # 아직 탐색 중이면 Shepherd가 아니라 원래 Frontier 대형이므로 현재 Frontier line의 위치를 사용
         phase == SimulationPhase.EXPLORE_BRANCH
         and frontier_line_branch == branch
     ):
         depth = frontier_line_depth
 
-    elif phase == SimulationPhase.PRESSURE_PUSH:
+    elif phase == SimulationPhase.PRESSURE_PUSH: # Pressure Push 단계에서는 Shepherd가 Junction 방향으로 밀고 옴
         travel = min(
             SHEPHERD_PISTON_MAX_TRAVEL,
             ramped_travel(
@@ -1545,7 +1539,7 @@ def get_shepherd_line_depth(branch: str) -> float:
         )
         depth -= travel
 
-    elif phase == SimulationPhase.FLOW_BACKTRACK:
+    elif phase == SimulationPhase.FLOW_BACKTRACK: #현재 상태에서 Shepherd line이 Branch 입구로부터 몇 픽셀 떨어져 있어야 하는가?
         depth = (
             shepherd_flow_start_depth
             - ramped_travel(
@@ -12190,7 +12184,7 @@ def compute_sph_forces(
             pressure_force += -coefficient * gradient
             v_ij = robot_i.velocity - robot_j.velocity
             approach = v_ij.dot(r_ij)
-            if approach < 0.0:
+            if approach < 0.0: # 두 로봇이 서로 접근하고 있을 때
                 mu_ij = SMOOTHING_LENGTH * approach / (distance_sq + 0.01 * SMOOTHING_LENGTH**2)
                 c_i_sq = (robot_i.pressure + PRESSURE_GAIN * robot_i.density) / max(robot_i.density, EPSILON)
                 c_j_sq = (robot_j.pressure + PRESSURE_GAIN * robot_j.density) / max(robot_j.density, EPSILON)
@@ -12254,7 +12248,7 @@ def compute_sph_forces(
         if release_active:
             viscosity_force *= INITIAL_SAFETY_VISCOSITY_MULTIPLIER
         limit_vector(viscosity_force, SPH_VISCOSITY_FORCE_LIMIT)
-        
+
         sph_force = (
                 pressure_force
                 + viscosity_force
