@@ -9248,6 +9248,8 @@ junction_uid_override :str |None =None ,
         )
         )
 
+
+
         print(
             f"[CorridorWallFrame] "
             f"uid={uid} "
@@ -9259,6 +9261,7 @@ junction_uid_override :str |None =None ,
             f"mouth=({mouth.x:.3f},{mouth.y:.3f}) "
             f"geometry=PHYSICAL_LIDAR_MOUTH_CORNERS"
         )
+
 
     trusted_widths =[
     float (geometry .mouth_span )
