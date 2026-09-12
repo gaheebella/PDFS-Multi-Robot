@@ -7387,10 +7387,16 @@ physical :types .ModuleType ,
 perception :AdaptivePerception ,
 robots :Sequence [Any ],
 )->None :
-    """Feed NORMAL robots slowly through the stopped Anchor into the Junction."""
-    if not perception .anchor_fixed :
-        return 
-    if perception .handoff_complete :
+    """Slow NORMAL flow through the Junction without blocking Anchor overtaking."""
+    crawl_active =(
+    perception .state in {
+    PerceptionState .JUNCTION_APPROACH ,
+    PerceptionState .FIXED_ACCUMULATING ,
+    PerceptionState .BRANCHES_READY ,
+    }
+    and not perception .handoff_complete 
+    )
+    if not crawl_active :
         return 
     session =multi_dfs .child_session 
     if (
@@ -10896,6 +10902,17 @@ all_geometries :Sequence [ProvisionalGuardGeometry ],
 
         forward_speed =float (robot .velocity .dot (ingress_forward ))
         if forward_speed <=0.0 :
+            continue 
+
+        anchor_reference =(
+        perception .anchor_position 
+        if perception .anchor_position is not None 
+        else perception .leader .position 
+        )
+        entered_junction_axial =float (
+        (robot .position -anchor_reference ).dot (ingress_forward )
+        )
+        if entered_junction_axial <=0.0 :
             continue 
 
         def mouth_distance_key (candidate_geometry :ProvisionalGuardGeometry )->tuple [float ,str ]:
@@ -29063,13 +29080,6 @@ def main (argv :Sequence [str ]|None =None )->int :
             dt ,
             )
 
-            enforce_junction_entry_anchor_lead (
-            physical ,
-            perception ,
-            robots ,
-            dt ,
-            )
-
             apply_post_anchor_normal_crawl (
             physical ,
             perception ,
@@ -29265,14 +29275,6 @@ def main (argv :Sequence [str ]|None =None )->int :
                 proposed_position ,
                 dt ,
                 )
-                )
-
-                limited_position =constrain_normal_behind_anchor (
-                physical ,
-                perception ,
-                robot ,
-                before_update ,
-                limited_position ,
                 )
 
                 if (
