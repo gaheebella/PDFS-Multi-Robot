@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 import copy
 
-from multi_junction_sph_dfs_adaptive_lidar_anchor_v2_child_session_ok import CHILD_PROBE_TRIGGER_DISTANCE
+
 import numpy as np
 import pygame
 
@@ -49,6 +49,7 @@ COLORS = {
     "smooth": (72, 156, 255),
     "open": (190, 92, 246),
     "open_fill": (190, 92, 246),
+    "candidate": (144, 238, 144),
     "safe_band": (72, 156, 255),
     "group_edge": (255, 146, 52),
     "group_center": (225, 92, 246),
@@ -112,10 +113,13 @@ GUARD_LATERAL_COVERAGE_BINS =9
 GUARD_READINESS_LOG_PERIOD =10 
 GUARD_EDGE_SEAL_MARGIN_RATIO =0.25 
 GUARD_LATERAL_OVERLAP_RATIO =0.90 
-PROVISIONAL_WALL_SETTLED_RATIO =1.00 
+PROVISIONAL_WALL_SETTLED_RATIO =0.95 
 PROVISIONAL_WALL_STABILITY_DWELL =0.18 
 JUNCTION_ARRIVAL_RATIO_THRESHOLD =0.45 
-ANCHOR_ENTRANCE_STOP_TOLERANCE =80.0 
+JUNCTION_APPROACH_CRAWL_SPEED =10.0
+POST_ANCHOR_NORMAL_CRAWL_SPEED =6.0 
+LATERAL_BASELINE_SAMPLES =10 
+LATERAL_RANGE_JUMP_THRESHOLD =2.0 *TAU 
 ENTRANCE_STABILITY_FRAMES =1 
 
 
@@ -179,7 +183,7 @@ class MovingOpeningCandidateTrack :
     candidate :dict [str ,Any ],
     frame :int ,
     )->None :
-        self .reference =adaptive .build_candidate_track_reference (
+        self .reference =build_moving_candidate_track_reference (
         candidate 
         )
         self .latest_candidate =dict (candidate )
@@ -3642,15 +3646,6 @@ zero_command_state :bool ,
     robot .position .copy ()
     for robot in guards 
     }
-
-
-
-
-
-
-
-
-
     for robot in guards :
 
         _ ,lateral_offset =(
@@ -4174,18 +4169,10 @@ dt :float ,
 
 
 
-            stop_tolerance =float (
-            ANCHOR_ENTRANCE_STOP_TOLERANCE 
-            )
-
-
-
-
-
-            slowdown_distance =(
-            stop_tolerance 
-            +CHILD_APPROACH_SLOWDOWN_W_RATIO 
-            *candidate_width 
+            slowdown_distance =max (
+            CHILD_APPROACH_SLOWDOWN_W_RATIO 
+            *candidate_width ,
+            physical .EPSILON ,
             )
 
             remaining_depth =(
@@ -4208,9 +4195,18 @@ dt :float ,
 
 
 
-            if anchor_entrance_stop_reached (
-            remaining_depth 
-            ):
+            (
+            entrance_line_reached ,
+            entrance_frame ,
+            left_90_range ,
+            right_90_range ,
+            delta_left ,
+            delta_right ,
+            )=anchor_junction_entrance_line_reached (
+            perception 
+            )
+
+            if entrance_line_reached :
                 session .anchor_stopped =True 
                 session .anchor_stop_frame =(
                 physical .integration_frame 
@@ -4259,22 +4255,19 @@ dt :float ,
                 physical .integration_guard_hold_active =False 
 
                 print (
-                "[ChildAnchorStop] "
+                "[ChildAnchorEntranceLineStop] "
                 f"parent={session .parent_junction_uid } "
                 f"branch={session .parent_branch_uid } "
                 f"lidar_id={session .lidar_id } "
+                f"range_jump_frame={entrance_frame } "
                 f"frame={session .anchor_stop_frame } "
-                f"candidate_depth="
-                f"{session .candidate_depth_local :.2f} "
-                f"traveled="
-                f"{session .candidate_traveled_axial :.2f} "
-                f"remaining={remaining_depth :.2f} "
-                f"stop_tol={stop_tolerance :.2f} "
+                f"left90={left_90_range :.2f} "
+                f"right90={right_90_range :.2f} "
+                f"delta_left={delta_left :.2f} "
+                f"delta_right={delta_right :.2f} "
+                f"jump_threshold={LATERAL_RANGE_JUMP_THRESHOLD :.2f} "
+                "source=BILATERAL_90_TEMPORAL_RANGE_JUMP "
                 "position_snap=False "
-                "confirmed=False "
-                "parent_release=False "
-                "marker=False "
-                "dfs_push=False"
                 )
 
                 return 
@@ -4287,19 +4280,10 @@ dt :float ,
 
 
 
-            slowdown_span =max (
-            slowdown_distance 
-            -stop_tolerance ,
-            physical .EPSILON ,
-            )
-
             drive_ratio =float (
             np .clip (
-            (
             remaining_depth 
-            -stop_tolerance 
-            )
-            /slowdown_span ,
+            /slowdown_distance ,
             0.0 ,
             1.0 ,
             )
@@ -4715,6 +4699,9 @@ dt :float ,
     tangent .x ,
     )
     )
+
+    perception .lateral_range_history .clear ()
+    perception .lateral_last_checked_index =0 
 
 
 
@@ -5401,6 +5388,10 @@ dt :float ,
     physical .integration_frame 
     )
 
+    perception .lateral_last_checked_index =len (
+    perception .lateral_range_history 
+    )
+
     session .candidate_depth_local =(
     candidate_depth 
     )
@@ -5770,6 +5761,166 @@ def circular_error (a :float ,b :float )->float :
     return abs ((a -b +180.0 )%360.0 -180.0 )
 
 
+def detect_structural_opening_candidates (
+angles :np .ndarray ,
+smoothed :np .ndarray ,
+)->list [dict [str ,float ]]:
+    """Build moving structural candidates without an OPEN/WALL threshold."""
+    boundary_angles ,gradient =(
+    adaptive .circular_range_gradient (
+    angles ,
+    smoothed ,
+    )
+    )
+
+    gradient_threshold =(
+    adaptive ._automatic_gradient_threshold (
+    gradient ,
+    float (
+    adaptive .FROZEN_PARAMETERS [
+    "gradient_mad_scale"
+    ]
+    ),
+    float (
+    adaptive .FROZEN_PARAMETERS [
+    "min_gradient_threshold"
+    ]
+    ),
+    )
+    )
+
+    positive_mask =gradient >=gradient_threshold 
+    negative_mask =gradient <=-gradient_threshold 
+
+    positive_runs =adaptive ._circular_runs (
+    positive_mask ,
+    value =True ,
+    )
+    negative_runs =adaptive ._circular_runs (
+    negative_mask ,
+    value =True ,
+    )
+
+    start_indices =[
+    int (run [np .argmax (gradient [run ])])
+    for run in positive_runs 
+    if len (run )>0 
+    ]
+    end_indices =[
+    int (run [np .argmin (gradient [run ])])
+    for run in negative_runs 
+    if len (run )>0 
+    ]
+
+    min_width =float (
+    adaptive .FROZEN_PARAMETERS [
+    "min_opening_width_deg"
+    ]
+    )
+    candidates :list [dict [str ,float ]]=[]
+    used_end_indices :set [int ]=set ()
+
+    for start_idx in start_indices :
+        start_angle =float (boundary_angles [start_idx ])
+        possible_ends =[]
+
+        for end_idx in end_indices :
+            if end_idx in used_end_indices :
+                continue 
+
+            end_angle =float (boundary_angles [end_idx ])
+            width =float ((end_angle -start_angle )%360.0 )
+
+            if width <=0.0 :
+                continue 
+
+            possible_ends .append ((width ,end_idx ,end_angle ))
+
+        possible_ends .sort (key =lambda item :item [0 ])
+
+        for width ,end_idx ,end_angle in possible_ends :
+            if width <min_width :
+                continue 
+
+            if width >=359.0 :
+                continue 
+
+            center_angle =float (
+            (start_angle +0.5 *width +180.0 )%360.0 -180.0 
+            )
+            edge_strength =min (
+            abs (float (gradient [start_idx ])),
+            abs (float (gradient [end_idx ])),
+            )
+            confidence =float (
+            np .clip (
+            edge_strength /max (gradient_threshold ,1.0e-9 ),
+            0.0 ,
+            1.0 ,
+            )
+            )
+
+            candidates .append ({
+            "start_angle":start_angle ,
+            "end_angle":end_angle ,
+            "center_angle":center_angle ,
+            "width_deg":width ,
+            "confidence":confidence ,
+            })
+            used_end_indices .add (end_idx )
+            break 
+
+    candidates .sort (key =lambda item :item ["center_angle"])
+    return candidates 
+
+
+def build_moving_candidate_track_reference (
+candidate :dict [str ,Any ],
+)->dict [str ,float ]:
+    """Store the angular geometry of one moving Opening candidate."""
+    return {
+    "center_angle":float (candidate ["center_angle"]),
+    "start_angle":float (candidate ["start_angle"]),
+    "end_angle":float (candidate ["end_angle"]),
+    "width_deg":float (candidate ["width_deg"]),
+    }
+
+
+def associate_moving_candidate_to_reference (
+candidates :Sequence [dict [str ,Any ]],
+reference :dict [str ,float ],
+center_tolerance_deg :float ,
+boundary_tolerance_deg :float ,
+)->int |None :
+    """Associate a moving Opening with its prior center/start/end geometry."""
+    best_index :int |None =None 
+    best_score =float ("inf")
+    for candidate_index ,candidate in enumerate (candidates ):
+        center_error =circular_error (
+        float (candidate ["center_angle"]),
+        float (reference ["center_angle"]),
+        )
+        start_error =circular_error (
+        float (candidate ["start_angle"]),
+        float (reference ["start_angle"]),
+        )
+        end_error =circular_error (
+        float (candidate ["end_angle"]),
+        float (reference ["end_angle"]),
+        )
+        if center_error >center_tolerance_deg :
+            continue 
+        if start_error >boundary_tolerance_deg :
+            continue 
+        if end_error >boundary_tolerance_deg :
+            continue 
+        score =center_error +start_error +end_error 
+        if score <best_score :
+            best_score =score 
+            best_index =candidate_index 
+    return best_index 
+
+
 class PhysicalMapLidar :
     """Analytic ray caster over the Physical DFS cross polygon walls."""
 
@@ -5820,8 +5971,16 @@ class AdaptivePerception :
         self .guard_side_pair_activation_frame :int |None =None 
         self .guard_up_activation_frame :int |None =None 
         self .frame =0 
+        self .lateral_range_history :list [tuple [int ,float ,float ]]=[]
+        self .lateral_last_checked_index =0 
+        self .lateral_baseline_left :float |None =None 
+        self .lateral_baseline_right :float |None =None 
         self .yaw_deg =-90.0 
         self .last_valid_w :float |None =None 
+        self .stationary_threshold_w :float |None =None 
+        self .stationary_threshold_lower :float |None =None 
+        self .stationary_threshold_upper :float |None =None 
+        self .stationary_threshold :float |None =None 
         self .last_frame :LidarFrame |None =None 
         self .junction_confirmed =False 
         self .junction_candidate_detected =False 
@@ -5943,7 +6102,7 @@ class AdaptivePerception :
             for index in available_indices 
             ]
             local_index =(
-            adaptive .associate_candidate_to_reference (
+            associate_moving_candidate_to_reference (
             available_candidates ,
             track .reference ,
             ASSOCIATION_TOLERANCE_DEG ,
@@ -5970,7 +6129,7 @@ class AdaptivePerception :
             f"{self .next_moving_track_index :02d}"
             ),
             reference =(
-            adaptive .build_candidate_track_reference (
+            build_moving_candidate_track_reference (
             candidate 
             )
             ),
@@ -6230,28 +6389,13 @@ class AdaptivePerception :
             # d_max is retained only as stationary geometry
             # diagnostics and is not a threshold input.
             # -------------------------------------------------
-            threshold_w =float (
-            self .last_valid_w
-            if self .last_valid_w is not None
-            else 0.62 *MAX_RANGE
-            )
-
-            candidate_t_min ,candidate_t_max ,interval_valid =(
-            adaptive .compute_adaptive_safe_threshold_interval (
-            threshold_w ,
-            MAX_RANGE ,
-            TAU ,
-            margin_ratio =ADAPTIVE_W_MARGIN_RATIO ,
-            )
-            )
-
-            candidate_threshold =(
-            adaptive .select_threshold_in_safe_interval (
-            candidate_t_min ,
-            candidate_t_max ,
-            interval_valid ,
-            ALPHA ,
-            )
+            candidate_threshold =self .stationary_threshold 
+            candidate_t_min =self .stationary_threshold_lower 
+            candidate_t_max =self .stationary_threshold_upper 
+            interval_valid =(
+            candidate_threshold is not None 
+            and candidate_t_min is not None 
+            and candidate_t_max is not None 
             )
 
             if not interval_valid :
@@ -6367,44 +6511,54 @@ class AdaptivePerception :
         if estimate is not None :
             self .last_valid_w =estimate 
         adaptive_w =float (self .last_valid_w if self .last_valid_w is not None else 0.62 *MAX_RANGE )
-        lower ,upper ,valid =adaptive .compute_adaptive_safe_threshold_interval (
-        adaptive_w ,
-        MAX_RANGE ,
-        TAU ,
-        margin_ratio =ADAPTIVE_W_MARGIN_RATIO ,
-        )
-        selected =adaptive .select_threshold_in_safe_interval (lower ,upper ,valid ,ALPHA )
-        openings ,diagnostics =adaptive ._detect_openings_w_tau_with_diagnostics (
+        structural_candidates =(
+        detect_structural_opening_candidates (
         self .sensor .angles ,
-        raw ,
-        selected_threshold =selected ,
-        threshold_interval_valid =valid ,
-        smoothing_window_size =SMOOTHING_WINDOW ,
+        smoothed ,
         )
-
+        )
         rear_sector_deg =45.0 
         rear_openings =[
-        opening 
-        for opening in openings 
+        candidate 
+        for candidate in structural_candidates 
         if circular_error (
-        float (opening ["center_angle"]),
+        float (candidate ["center_angle"]),
         180.0 ,
         )
         <=rear_sector_deg 
         ]
         outgoing_evidence_openings =[
-        opening 
-        for opening in openings 
+        candidate 
+        for candidate in structural_candidates 
         if circular_error (
-        float (opening ["center_angle"]),
+        float (candidate ["center_angle"]),
         180.0 ,
         )
         >rear_sector_deg 
         ]
-        evidence =bool (
-        valid 
-        and len (outgoing_evidence_openings )>=2 
+        moving_persistent_tracks =(
+        self ._update_moving_opening_persistence (
+        outgoing_evidence_openings 
         )
+        )
+        self .moving_persistent_tracks =list (moving_persistent_tracks )
+        self .moving_persistent_candidates =[
+        dict (track .latest_candidate )
+        for track in moving_persistent_tracks 
+        ]
+        evidence =bool (
+        len (moving_persistent_tracks )>=2 
+        )
+
+        lower =math .nan 
+        upper =math .nan 
+        selected =None 
+        valid =False 
+        openings =structural_candidates 
+        diagnostics ={
+        "smoothed_ranges":smoothed ,
+        "open_support_mask":np .zeros (len (raw ),dtype =bool ),
+        }
 
         result =LidarFrame (
         frame =self .frame ,
@@ -6422,6 +6576,7 @@ class AdaptivePerception :
         interval_valid =valid ,
         current_evidence =evidence ,
         )
+        append_lateral_range_sample (self ,result )
         self .last_frame =result 
 
         if np .any (result .support )and self .first_open_support_frame is None :
@@ -6442,6 +6597,25 @@ class AdaptivePerception :
             self .first_junction_evidence_frame =self .frame 
             self .junction_candidate_detected =True 
             self .junction_candidate_frame =self .frame 
+            baseline_window =self .lateral_range_history [
+            -(LATERAL_BASELINE_SAMPLES +1 ):-1 
+            ]
+            if len (baseline_window )==LATERAL_BASELINE_SAMPLES :
+                self .lateral_baseline_left =float (
+                np .median ([sample [1 ]for sample in baseline_window ])
+                )
+                self .lateral_baseline_right =float (
+                np .median ([sample [2 ]for sample in baseline_window ])
+                )
+                print (
+                "[LateralBaselineFrozen] "
+                f"frame={self .frame } "
+                f"left={self .lateral_baseline_left :.2f} "
+                f"right={self .lateral_baseline_right :.2f}"
+                )
+            self .lateral_last_checked_index =len (
+            self .lateral_range_history 
+            )
             self .candidate_lidar_frame =result 
             self .state =PerceptionState .JUNCTION_APPROACH 
 
@@ -6463,39 +6637,31 @@ class AdaptivePerception :
         self .state ==PerceptionState .JUNCTION_APPROACH 
         and not self .anchor_fixed 
         ):
-            entrance =estimate_junction_entrance (self ,result )
-
-            if entrance is not None :
-                self .entrance_detected =entrance .valid 
-                self .entrance_detection_frame =self .frame 
-                self .entrance_left_endpoint_local =entrance .left_endpoint 
-                self .entrance_right_endpoint_local =entrance .right_endpoint 
-                self .entrance_center_local =entrance .center 
-                self .entrance_depth =entrance .depth 
-                self .entrance_confidence =min (
-                1.0 ,
-                entrance .width /max (result .adaptive_w ,1.0 ),
-                )
-                self .entrance_history .append (
-                (entrance .depth ,entrance .width )
-                )
-                self .entrance_history =self .entrance_history [-8 :]
-
-            stable =(
-            self .entrance_detected 
-            and len (self .entrance_history )
-            >=ENTRANCE_STABILITY_FRAMES 
+            (
+            entrance_line_reached ,
+            entrance_frame ,
+            left_90_range ,
+            right_90_range ,
+            left_jump ,
+            right_jump ,
+            )=anchor_junction_entrance_line_reached (
+            self 
             )
 
             if (
-            stable 
-            and self .entrance_depth is not None 
-            and anchor_entrance_stop_reached (self .entrance_depth )
+            entrance_line_reached 
             and self .frame >int (self .junction_candidate_frame or -1 )
             ):
                 self .anchor_fixed =True 
                 self .anchor_fix_frame =self .frame 
                 self .anchor_position =self .leader .position .copy ()
+                self .leader .velocity .update (0.0 ,0.0 )
+                self .leader .acceleration .update (0.0 ,0.0 )
+                self .leader .filtered_acceleration .update (0.0 ,0.0 )
+                if hasattr (self .leader ,"commanded_velocity"):
+                    self .leader .commanded_velocity .update (0.0 ,0.0 )
+                if hasattr (self .leader ,"observed_velocity"):
+                    self .leader .observed_velocity .update (0.0 ,0.0 )
                 self .physical .integration_anchor_position =(
                 self .anchor_position .copy ()
                 )
@@ -6506,6 +6672,71 @@ class AdaptivePerception :
                 )
                 self .leader .is_fixed_anchor =True 
                 self .leader .base_reserve =True 
+
+                if (
+                self .lateral_baseline_left is None 
+                or self .lateral_baseline_right is None 
+                ):
+                    raise RuntimeError (
+                    "Missing lateral corridor baseline "
+                    "before stationary threshold freeze"
+                    )
+
+                threshold_w =(
+                adaptive .compute_adaptive_worst_wall_range (
+                self .lateral_baseline_left ,
+                self .lateral_baseline_right ,
+                )
+                )
+
+                if threshold_w is None :
+                    raise RuntimeError (
+                    "Cannot compute stationary W "
+                    "from frozen corridor baseline"
+                    )
+
+                (
+                stationary_lower ,
+                stationary_upper ,
+                stationary_valid ,
+                )=adaptive .compute_adaptive_safe_threshold_interval (
+                float (threshold_w ),
+                MAX_RANGE ,
+                TAU ,
+                margin_ratio =ADAPTIVE_W_MARGIN_RATIO ,
+                )
+
+                stationary_threshold =(
+                adaptive .select_threshold_in_safe_interval (
+                stationary_lower ,
+                stationary_upper ,
+                stationary_valid ,
+                ALPHA ,
+                )
+                )
+
+                if (
+                not stationary_valid 
+                or stationary_threshold is None 
+                ):
+                    raise RuntimeError (
+                    "Invalid stationary adaptive threshold "
+                    "at Anchor stop"
+                    )
+
+                self .stationary_threshold_w =float (threshold_w )
+                self .stationary_threshold_lower =float (stationary_lower )
+                self .stationary_threshold_upper =float (stationary_upper )
+                self .stationary_threshold =float (stationary_threshold )
+
+                print (
+                "[StationaryThresholdFrozen] "
+                f"frame={self .frame } "
+                f"W={self .stationary_threshold_w :.2f} "
+                f"Tmin={self .stationary_threshold_lower :.2f} "
+                f"Tmax={self .stationary_threshold_upper :.2f} "
+                f"T={self .stationary_threshold :.2f}"
+                )
                 self .physical .integration_guard_hold_active =False 
                 self .anchor_fixed_mean_normal_forward_speed =(
                 self .mean_normal_forward_speed ()
@@ -6513,22 +6744,76 @@ class AdaptivePerception :
                 self .state =PerceptionState .FIXED_ACCUMULATING 
 
                 print (
-                "[AnchorFix] "
+                "[AnchorEntranceLineStop] "
                 f"candidate_frame={self .junction_candidate_frame } "
-                f"fix_frame={self .anchor_fix_frame }"
+                f"range_jump_frame={entrance_frame } "
+                f"stop_frame={self .anchor_fix_frame } "
+                f"left90={left_90_range :.2f} "
+                f"right90={right_90_range :.2f} "
+                f"delta_left={left_jump :.2f} "
+                f"delta_right={right_jump :.2f} "
+                f"jump_threshold={LATERAL_RANGE_JUMP_THRESHOLD :.2f} "
+                "source=BILATERAL_90_TEMPORAL_RANGE_JUMP "
+                "hard_latched=True "
+                "velocity_zero=True "
+                "position_snap=False"
                 )
                 print ("[Opening] stationary accumulation started")
 
         if self .anchor_fixed :
             self .stationary_samples +=1 
 
+            if self .stationary_threshold is None :
+                raise RuntimeError (
+                "Stationary threshold was not frozen"
+                )
+
+            (
+            stationary_openings ,
+            stationary_diagnostics ,
+            )=adaptive ._detect_openings_w_tau_with_diagnostics (
+            self .sensor .angles ,
+            raw ,
+            selected_threshold =self .stationary_threshold ,
+            threshold_interval_valid =True ,
+            smoothing_window_size =SMOOTHING_WINDOW ,
+            )
+
+            result =replace (
+            result ,
+            smoothed =np .asarray (
+            stationary_diagnostics ["smoothed_ranges"]
+            ),
+            support =np .asarray (
+            stationary_diagnostics ["open_support_mask"],
+            dtype =bool ,
+            ),
+            openings =tuple (
+            dict (opening )
+            for opening in stationary_openings 
+            ),
+            adaptive_w =float (self .stationary_threshold_w ),
+            lower =float (self .stationary_threshold_lower ),
+            upper =float (self .stationary_threshold_upper ),
+            selected =float (self .stationary_threshold ),
+            interval_valid =True ,
+            )
+
+            self .last_frame =result 
+
             if self .state ==PerceptionState .FIXED_ACCUMULATING :
                 normal_speed =self .mean_normal_forward_speed ()
                 self .pre_topology_normal_forward_speeds .append (normal_speed )
 
-            self ._associate (openings )
+            self ._associate (stationary_openings )
 
             if self .stationary_samples %10 ==0 :
+                print (
+                "[StationaryOpeningCheck] "
+                f"frame={self .frame } "
+                f"T={self .stationary_threshold :.2f} "
+                f"openings={len (stationary_openings )}"
+                )
                 count =sum (
                 len (track .observations )
                 >=MIN_PERSISTENT_OBSERVATIONS 
@@ -6574,15 +6859,23 @@ class AdaptivePerception :
 
 
     def enforce_anchor (self )->None :
-        if self .anchor_fixed and self .anchor_position is not None :
-            self .post_fix_drift =max (
-            self .post_fix_drift ,
-            self .leader .position .distance_to (self .anchor_position ),
-            )
-
-            self .leader .velocity .update (0.0 ,0.0 )
-            self .leader .acceleration .update (0.0 ,0.0 )
-            self .leader .filtered_acceleration .update (0.0 ,0.0 )
+        if not self .anchor_fixed or self .anchor_position is None :
+            return 
+        self .post_fix_drift =max (
+        self .post_fix_drift ,
+        self .leader .position .distance_to (self .anchor_position ),
+        )
+        self .leader .position .update (
+        self .anchor_position .x ,
+        self .anchor_position .y ,
+        )
+        self .leader .velocity .update (0.0 ,0.0 )
+        self .leader .acceleration .update (0.0 ,0.0 )
+        self .leader .filtered_acceleration .update (0.0 ,0.0 )
+        self .leader .commanded_velocity .update (0.0 ,0.0 )
+        self .leader .observed_velocity .update (0.0 ,0.0 )
+        self .leader .is_fixed_anchor =True 
+        self .leader .base_reserve =True 
 
 
 def hold_normal_swarm_during_stationary_verification (
@@ -7055,6 +7348,250 @@ dt :float ,
         )
 
 
+def apply_junction_approach_crawl (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+)->None :
+    """Immediately clamp Anchor forward speed to the entrance crawl speed."""
+    if perception .state !=PerceptionState .JUNCTION_APPROACH :
+        return 
+    if perception .anchor_fixed :
+        return 
+    anchor =perception .leader 
+    forward =_body_local_unit (perception ,0.0 ).normalize ()
+    axial_velocity =float (anchor .velocity .dot (forward ))
+    lateral_velocity =anchor .velocity -forward *axial_velocity 
+    anchor .velocity =(
+    lateral_velocity +forward *JUNCTION_APPROACH_CRAWL_SPEED 
+    )
+    axial_acceleration =float (anchor .acceleration .dot (forward ))
+    anchor .acceleration -=forward *axial_acceleration 
+    if physical .integration_frame %5 ==0 :
+        print(
+            "[JunctionApproachCrawl] "
+            f"frame={physical.integration_frame} "
+            f"pos=({anchor.position.x:.3f},"
+            f"{anchor.position.y:.3f}) "
+            f"before_axial_v={axial_velocity:.3f} "
+            f"after_axial_v="
+            f"{anchor.velocity.dot(forward):.3f} "
+            f"target_v="
+            f"{JUNCTION_APPROACH_CRAWL_SPEED:.3f} "
+            f"removed_axial_acc="
+            f"{axial_acceleration:.3f}"
+        )
+
+
+def apply_post_anchor_normal_crawl (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+robots :Sequence [Any ],
+)->None :
+    """Feed NORMAL robots slowly through the stopped Anchor into the Junction."""
+    if not perception .anchor_fixed :
+        return 
+    if perception .handoff_complete :
+        return 
+    session =multi_dfs .child_session 
+    if (
+    session is not None 
+    and session .ingress_t .length_squared ()>physical .EPSILON 
+    ):
+        forward =session .ingress_t .normalize ()
+    else :
+        forward =_body_local_unit (perception ,0.0 ).normalize ()
+    target_speed =POST_ANCHOR_NORMAL_CRAWL_SPEED 
+    max_feed_accel =0.12 *physical .MAX_ACCELERATION 
+    kp =5.0 
+    released =0 
+    ahead =0 
+    anchor =perception .leader 
+    for robot in robots :
+        if robot is anchor :
+            continue 
+        if robot .role !="NORMAL":
+            continue 
+        if robot .base_reserve :
+            continue 
+        forward_speed =float (robot .velocity .dot (forward ))
+        speed_error =target_speed -forward_speed 
+        feed_accel =float (
+        np .clip (kp *speed_error ,-max_feed_accel ,+max_feed_accel )
+        )
+        robot .acceleration +=forward *feed_accel 
+        if forward_speed >target_speed :
+            robot .velocity -=forward *(
+            forward_speed -target_speed 
+            )
+        relative_axial =float ((robot .position -anchor .position ).dot (forward ))
+        if relative_axial >0.0 :
+            ahead +=1 
+        released +=1 
+    if physical .integration_frame %10 ==0 :
+        print (
+        "[PostAnchorSwarmRelease] "
+        f"frame={physical .integration_frame } "
+        f"released_normals={released } "
+        f"normal_ahead_of_anchor={ahead } "
+        f"target_speed={target_speed :.3f}"
+        )
+
+
+def constrain_normal_behind_anchor (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+robot :Any ,
+before_update :pygame .Vector2 ,
+proposed_position :pygame .Vector2 ,
+)->pygame .Vector2 :
+    """Cancel only this frame's pre-stop NORMAL Anchor crossing."""
+    if perception .anchor_fixed :
+        return proposed_position 
+    anchor =perception .leader 
+    if robot is anchor :
+        return proposed_position 
+    if robot .role !="NORMAL":
+        return proposed_position 
+    if robot .base_reserve :
+        return proposed_position 
+    forward =_body_local_unit (perception ,0.0 ).normalize ()
+    proposed_axial =float ((proposed_position -anchor .position ).dot (forward ))
+    if proposed_axial <=0.0 :
+        return proposed_position 
+    previous_axial =float ((before_update -anchor .position ).dot (forward ))
+    lateral_delta =proposed_position -before_update 
+    lateral_delta -=forward *lateral_delta .dot (forward )
+    safe_axial =min (previous_axial ,-0.10 *physical .ROBOT_RADIUS )
+    limited_position =(
+    anchor .position 
+    +forward *safe_axial 
+    +(before_update -anchor .position -forward *previous_axial )
+    +lateral_delta 
+    )
+    forward_speed =float (robot .velocity .dot (forward ))
+    if forward_speed >0.0 :
+        robot .velocity -=forward *forward_speed 
+    return limited_position 
+
+
+def enforce_junction_entry_anchor_lead (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+robots :Sequence [Any ],
+dt :float ,
+)->None :
+    """Keep NORMAL robots behind the mobile Anchor before Guard handoff."""
+    if perception .anchor_fixed :
+        return 
+    anchor =perception .leader 
+    root_entry_active =(
+    physical .phase ==physical .SimulationPhase .MOVE_TO_JUNCTION 
+    and not perception .handoff_complete 
+    )
+    session =multi_dfs .child_session 
+    child_entry_active =(
+    multi_dfs .child_probe_active 
+    and session is not None 
+    and not session .stationary_confirmed 
+    )
+    guard_frontend_active =(
+    perception .anchor_fixed 
+    and not perception .handoff_complete 
+    )
+    if not (
+    root_entry_active 
+    or child_entry_active 
+    or guard_frontend_active 
+    ):
+        return 
+    if (
+    child_entry_active 
+    and session is not None 
+    and session .ingress_t .length_squared ()>physical .EPSILON 
+    ):
+        forward =session .ingress_t .normalize ()
+    else :
+        forward =_body_local_unit (perception ,0.0 ).normalize ()
+    lateral =pygame .Vector2 (-forward .y ,forward .x ).normalize ()
+    minimum_gap =max (
+    2.4 *float (physical .ROBOT_RADIUS ),
+    0.85 *float (
+    getattr (
+    physical ,
+    "integration_anchor_target_gap",
+    3.0 *physical .ROBOT_RADIUS ,
+    )
+    ),
+    )
+    braking_gap =2.5 *minimum_gap 
+    anchor_speed =float (anchor .velocity .dot (forward ))
+    affected =0 
+    ahead_count =0 
+    for robot in robots :
+        if robot is anchor :
+            continue 
+        if robot .role !="NORMAL":
+            continue 
+        if robot .base_reserve :
+            continue 
+        observations =observe_local_neighbors (
+        robot ,
+        [anchor ],
+        forward ,
+        lateral_axis =lateral ,
+        max_range =physical .COMM_RANGE ,
+        )
+        if not observations :
+            continue 
+        observation =observations [0 ]
+        gap =float (observation .relative_axial )
+        robot_speed =float (robot .velocity .dot (forward ))
+        if gap >braking_gap :
+            continue 
+        affected +=1 
+        if gap <=0.0 :
+            ahead_count +=1 
+            if robot_speed >0.0 :
+                robot .velocity -=forward *robot_speed 
+            forward_accel =float (robot .acceleration .dot (forward ))
+            if forward_accel >0.0 :
+                robot .acceleration -=forward *forward_accel 
+            recovery_accel =min (
+            0.20 *physical .MAX_ACCELERATION ,
+            6.0 *(minimum_gap -gap ),
+            )
+            robot .acceleration -=forward *recovery_accel 
+            continue 
+        if gap <minimum_gap :
+            desired_speed =min (
+            anchor_speed ,
+            0.0 if perception .anchor_fixed else anchor_speed ,
+            )
+        else :
+            approach_allowance =(
+            gap -minimum_gap 
+            )/max (dt ,physical .EPSILON )
+            desired_speed =anchor_speed +approach_allowance 
+        if robot_speed >desired_speed :
+            robot .velocity -=forward *(robot_speed -desired_speed )
+        predicted_robot_speed =float ((robot .velocity +robot .acceleration *dt ).dot (forward ))
+        predicted_anchor_speed =float ((anchor .velocity +anchor .acceleration *dt ).dot (forward ))
+        maximum_closing_speed =max (0.0 ,gap -minimum_gap )/max (dt ,physical .EPSILON )
+        max_predicted_speed =predicted_anchor_speed +maximum_closing_speed 
+        if predicted_robot_speed >max_predicted_speed :
+            robot .acceleration -=forward *(
+            predicted_robot_speed -max_predicted_speed 
+            )/max (dt ,physical .EPSILON )
+    if physical .integration_frame %20 ==0 :
+        print (
+        "[JunctionEntryAnchorLead] "
+        f"frame={physical .integration_frame } "
+        f"anchor_fixed={perception .anchor_fixed } "
+        f"affected_normals={affected } "
+        f"normal_ahead={ahead_count }"
+        )
+
+
 def enforce_anchor_fan_no_overtake (
 physical :types .ModuleType ,
 perception :AdaptivePerception ,
@@ -7062,6 +7599,17 @@ robots :Sequence [Any ],
 dt :float ,
 )->None :
     if getattr (physical ,"integration_anchor_breakout_active",False ):
+        return 
+    if (
+    perception .anchor_fixed 
+    and not perception .handoff_complete 
+    and physical .phase in {
+    physical .SimulationPhase .MOVE_TO_JUNCTION ,
+    physical .SimulationPhase .FORM_JUNCTION_GUARDS ,
+    }
+    and getattr (physical ,"integration_anchor_prep_request_uid",None )is None 
+    and getattr (physical ,"integration_leading_anchor_uid",None )is None 
+    ):
         return 
     """Limit local forward closing so NORMAL robots cannot pass Anchor."""
     if physical .phase not in {
@@ -7187,6 +7735,29 @@ def _range_at_local_angle (frame :LidarFrame ,angle_deg :float )->float :
     key =lambda item :circular_error (float (frame .angles [item ]),angle_deg ),
     )
     return float (frame .smoothed [index ])
+
+
+def _raw_range_at_local_angle (frame :LidarFrame ,angle_deg :float )->float :
+    index =min (
+    range (len (frame .angles )),
+    key =lambda i :circular_error (
+    float (frame .angles [i ]),
+    float (angle_deg ),
+    ),
+    )
+    return float (frame .raw [index ])
+
+
+def append_lateral_range_sample (
+perception :AdaptivePerception ,
+frame :LidarFrame ,
+)->None :
+    """Append the current body-relative lateral raw ranges to the time history."""
+    left_90 =_raw_range_at_local_angle (frame ,+90.0 )
+    right_90 =_raw_range_at_local_angle (frame ,-90.0 )
+    perception .lateral_range_history .append (
+    (int (frame .frame ),float (left_90 ),float (right_90 ))
+    )
 
 
 def _lidar_forward_opening_center (
@@ -7364,15 +7935,47 @@ forward_axis :pygame .Vector2 |None =None ,
     )
 
 
-def anchor_entrance_stop_reached (
-remaining_entrance_depth :float ,
-)->bool :
-    """Common J0/J1/J2 Anchor entrance-stop rule."""
-
-    return (
-    remaining_entrance_depth 
-    <=ANCHOR_ENTRANCE_STOP_TOLERANCE 
-    )
+def anchor_junction_entrance_line_reached (
+perception :AdaptivePerception ,
+)->tuple [bool ,int |None ,float ,float ,float ,float ]:
+    """Detect the first bilateral jump from the frozen Junction-candidate baseline."""
+    history =perception .lateral_range_history 
+    baseline_left =perception .lateral_baseline_left 
+    baseline_right =perception .lateral_baseline_right 
+    if baseline_left is None or baseline_right is None :
+        return False ,None ,0.0 ,0.0 ,0.0 ,0.0 
+    start_t =perception .lateral_last_checked_index 
+    for t in range (start_t ,len (history )):
+        current_frame ,current_left ,current_right =history [t ]
+        delta_left =current_left -baseline_left 
+        delta_right =current_right -baseline_right 
+        left_jump =delta_left >LATERAL_RANGE_JUMP_THRESHOLD 
+        right_jump =delta_right >LATERAL_RANGE_JUMP_THRESHOLD 
+        if current_frame %5 ==0 :
+            print (
+            "[LateralRangeJumpCheck] "
+            f"frame={current_frame } "
+            f"baseline_left={baseline_left :.2f} "
+            f"baseline_right={baseline_right :.2f} "
+            f"left={current_left :.2f} "
+            f"right={current_right :.2f} "
+            f"delta_left={delta_left :.2f} "
+            f"delta_right={delta_right :.2f} "
+            f"threshold={LATERAL_RANGE_JUMP_THRESHOLD :.2f} "
+            f"left_jump={left_jump } "
+            f"right_jump={right_jump }"
+            )
+        perception .lateral_last_checked_index =t +1 
+        if left_jump and right_jump :
+            return (
+            True ,
+            current_frame ,
+            current_left ,
+            current_right ,
+            delta_left ,
+            delta_right ,
+            )
+    return False ,None ,0.0 ,0.0 ,0.0 ,0.0 
 
 def _nearest_wall_side_endpoint (
 frame :LidarFrame ,
@@ -7417,6 +8020,115 @@ max_search_deg :float =8.0 ,
     raise RuntimeError (
     f"no finite wall-side LiDAR hit near opening boundary {boundary_angle :+.1f}deg"
     )
+
+
+def _guard_mouth_corner_from_lidar (
+frame :LidarFrame ,
+perception :AdaptivePerception ,
+boundary_angle :float ,
+*,
+search_direction :int ,
+max_search_deg :float =35.0 ,
+)->tuple [pygame .Vector2 ,float ,float ]:
+    """Estimate a physical Branch-mouth corner from adjacent LiDAR wall rays."""
+    if search_direction not in {-1 ,+1 }:
+        raise ValueError ("search_direction must be -1 or +1")
+
+    n =len (frame .angles )
+    if n <=2 :
+        raise RuntimeError ("LiDAR frame has insufficient rays")
+
+    boundary_index =min (
+    range (n ),
+    key =lambda index :circular_error (
+    float (frame .angles [index ]),
+    float (boundary_angle ),
+    ),
+    )
+    angular_step =360.0 /float (n )
+    max_steps =max (3 ,int (math .ceil (max_search_deg /angular_step )))
+    samples :list [tuple [int ,int ,float ,float ,pygame .Vector2 ]]=[]
+    wall_started =False 
+    invalid_after_wall =0 
+
+    for offset in range (0 ,max_steps +1 ):
+        index =(boundary_index +search_direction *offset )%n 
+        raw_range =float (frame .raw [index ])
+        finite_wall_hit =(
+        math .isfinite (raw_range )
+        and raw_range >0.0 
+        and raw_range <MAX_RANGE -1.0e-6 
+        )
+
+        if not finite_wall_hit :
+            if wall_started :
+                invalid_after_wall +=1 
+                if invalid_after_wall >=2 :
+                    break 
+            continue 
+
+        wall_started =True 
+        invalid_after_wall =0 
+        angle =float (frame .angles [index ])
+        point =_body_local_unit (perception ,angle )*raw_range 
+        samples .append ((offset ,index ,angle ,raw_range ,point ))
+
+    if len (samples )<2 :
+        raise RuntimeError (
+        "Guard mouth corner search found "
+        "insufficient finite LiDAR wall points: "
+        f"boundary={boundary_angle :+.2f}"
+        )
+
+    raw_ranges =np .asarray ([sample [3 ]for sample in samples ],dtype =float )
+    filtered_ranges =raw_ranges .copy ()
+
+    if len (raw_ranges )>=3 :
+        for index in range (1 ,len (raw_ranges )-1 ):
+            filtered_ranges [index ]=float (
+            np .median (raw_ranges [index -1 :index +2 ])
+            )
+
+    selected_index :int |None =None 
+    if (
+    len (filtered_ranges )>=2 
+    and filtered_ranges [0 ]<=filtered_ranges [1 ]
+    ):
+        selected_index =0 
+
+    if selected_index is None :
+        for index in range (1 ,len (filtered_ranges )-1 ):
+            if (
+            filtered_ranges [index ]<=filtered_ranges [index -1 ]
+            and filtered_ranges [index ]<=filtered_ranges [index +1 ]
+            ):
+                selected_index =index 
+                break 
+
+    if selected_index is None :
+        selected_index =int (np .argmin (filtered_ranges ))
+
+    (
+    _ ,
+    ray_index ,
+    corner_angle ,
+    corner_range ,
+    corner_point ,
+    )=samples [selected_index ]
+
+    print (
+    "[GuardMouthCorner] "
+    f"boundary={boundary_angle :+.2f} "
+    f"search_dir={search_direction :+d} "
+    f"ray={ray_index } "
+    f"angle={corner_angle :+.2f} "
+    f"range={corner_range :.3f} "
+    f"samples={len (samples )} "
+    f"relative=({corner_point .x :.3f},"
+    f"{corner_point .y :.3f})"
+    )
+
+    return corner_point .copy (),corner_angle ,corner_range 
 
 @dataclass (frozen =True )
 class GeneralVerifiedMouth :
@@ -7659,225 +8371,24 @@ dict [str ,float ]
 branch_uids_override :Sequence [str ]|None =None ,
 junction_uid_override :str |None =None ,
 )->list [ProvisionalGuardGeometry ]:
-    """Build general corridor-perpendicular Guard geometry from LiDAR.
+    """Build Guard geometry directly from LiDAR-detected physical mouth corners.
 
     Geometry policy:
-      1. Detect each opening.
-      2. Sample LiDAR points slightly INSIDE both opening boundaries.
-      3. Fit the two corridor side-wall directions.
-      4. Estimate one common corridor axis from those wall directions.
-      5. Build Guard/Frontier/Shepherd rows exactly perpendicular to that axis.
+      1. Detect each Branch opening.
+      2. Estimate two physical mouth corners from adjacent LiDAR wall rays.
+      3. Convert both corners to world coordinates using Anchor localization.
+      4. Define the mouth center and lateral unit vector from those points.
+      5. Define the Branch tangent as the perpendicular direction into the opening.
+      6. Build 3xN Guard slots in world coordinates.
 
-    LEFT / RIGHT / UP identities are not used to calculate geometry.
+    Guard selection and placement are the localization-allowed stage.
+    No LEFT / RIGHT / UP geometry hardcoding is used.
     """
 
     if perception .anchor_position is None :
         raise RuntimeError (
         "provisional Guard geometry requires a fixed Anchor"
         )
-
-
-    def signed_angle_delta_deg (
-    from_angle :float ,
-    to_angle :float ,
-    )->float :
-        return (
-        (to_angle -from_angle +180.0 )
-        %360.0 
-        -180.0 
-        )
-
-
-    def collect_corridor_side_points (
-    boundary_angle :float ,
-    center_angle :float ,
-    *,
-    min_fraction :float =0.12 ,
-    max_fraction :float =0.45 ,
-    sample_count :int =12 ,
-    )->list [pygame .Vector2 ]:
-
-        delta =signed_angle_delta_deg (
-        boundary_angle ,
-        center_angle ,
-        )
-
-        if abs (delta )<=1.0e-6 :
-            return []
-
-        points :list [pygame .Vector2 ]=[]
-        used_indices :set [int ]=set ()
-
-        fractions =np .linspace (
-        min_fraction ,
-        max_fraction ,
-        sample_count ,
-        )
-
-        for fraction in fractions :
-
-            target_angle =(
-            boundary_angle 
-            +delta *float (fraction )
-            )
-
-
-
-            target_angle =(
-            (target_angle +180.0 )
-            %360.0 
-            -180.0 
-            )
-
-            index =min (
-            range (len (frame .angles )),
-            key =lambda i :circular_error (
-            float (frame .angles [i ]),
-            target_angle ,
-            ),
-            )
-
-
-
-            if index in used_indices :
-                continue 
-
-            used_indices .add (index )
-
-            distance =float (
-            frame .smoothed [index ]
-            )
-
-
-
-            if (
-            not math .isfinite (distance )
-            or distance <=0.0 
-            or distance >=MAX_RANGE -1.0e-6 
-            ):
-                continue 
-
-            angle =float (
-            frame .angles [index ]
-            )
-
-            point_world =(
-            perception .anchor_position 
-            +_body_local_unit (
-            perception ,
-            angle ,
-            )
-            *distance 
-            )
-
-            points .append (
-            point_world 
-            )
-
-        return points 
-
-
-
-
-
-
-
-
-
-    def fit_corridor_wall_direction (
-    points :list [pygame .Vector2 ],
-    )->tuple [
-    pygame .Vector2 |None ,
-    float ,
-    ]:
-
-        if len (points )<3 :
-            return None ,0.0 
-
-        xy =np .asarray (
-        [
-        [point .x ,point .y ]
-        for point in points 
-        ],
-        dtype =float ,
-        )
-
-        centroid =np .mean (
-        xy ,
-        axis =0 ,
-        )
-
-        centered =(
-        xy 
-        -centroid 
-        )
-
-        covariance =(
-        centered .T 
-        @centered 
-        /max (
-        len (points )-1 ,
-        1 ,
-        )
-        )
-
-        eigenvalues ,eigenvectors =(
-        np .linalg .eigh (
-        covariance 
-        )
-        )
-
-        order =np .argsort (
-        eigenvalues 
-        )
-
-        minor_value =float (
-        eigenvalues [order [0 ]]
-        )
-
-        major_value =float (
-        eigenvalues [order [-1 ]]
-        )
-
-        if major_value <=1.0e-9 :
-            return None ,0.0 
-
-        linearity =(
-        major_value 
-        /max (
-        minor_value ,
-        1.0e-9 ,
-        )
-        )
-
-
-
-        if linearity <3.0 :
-            return None ,linearity 
-
-        principal =(
-        eigenvectors [
-        :,
-        order [-1 ],
-        ]
-        )
-
-        direction =pygame .Vector2 (
-        float (principal [0 ]),
-        float (principal [1 ]),
-        )
-
-        if (
-        direction .length_squared ()
-        <=physical .EPSILON 
-        ):
-            return None ,linearity 
-
-        return (
-        direction .normalize (),
-        linearity ,
-        )
-
 
     if outgoing_override is None :
 
@@ -8076,116 +8587,12 @@ junction_uid_override :str |None =None ,
         "fixture_labels_used=False"
         )
 
-        child_two_mouth_centers :list [
-        pygame .Vector2 
-        ]=[]
-
-        child_two_mouth_center :(
-        pygame .Vector2 |None 
-        )=None 
-
-        if (
-        branch_uids_override is not None 
-        and len (openings )==2 
-        ):
-
-            for child_opening in openings :
-
-                child_start =float (
-                child_opening [
-                "start_angle"
-                ]
-                )
-
-                child_end =float (
-                child_opening [
-                "end_angle"
-                ]
-                )
-
-                (
-                child_start_point ,
-                _ ,
-                _ ,
-                )=_nearest_wall_side_endpoint (
-                frame ,
-                perception ,
-                child_start ,
-                search_direction =-1 ,
-                )
-
-                (
-                child_end_point ,
-                _ ,
-                _ ,
-                )=_nearest_wall_side_endpoint (
-                frame ,
-                perception ,
-                child_end ,
-                search_direction =+1 ,
-                )
-
-                child_mouth_world =(
-                perception .anchor_position 
-                +0.5 
-                *(
-                child_start_point 
-                +child_end_point 
-                )
-                )
-
-                child_two_mouth_centers .append (
-                child_mouth_world 
-                )
-
-            if (
-            len (child_two_mouth_centers )
-            ==2 
-            ):
-
-                child_two_mouth_center =(
-                0.5 
-                *(
-                child_two_mouth_centers [0 ]
-                +child_two_mouth_centers [1 ]
-                )
-                )
-
-                child_pair_vector =(
-                child_two_mouth_centers [1 ]
-                -child_two_mouth_centers [0 ]
-                )
-
-                print (
-                "[ChildTwoMouthFrame] "
-                f"junction={junction_uid } "
-                f"mouth0="
-                f"({child_two_mouth_centers [0 ].x :.3f},"
-                f"{child_two_mouth_centers [0 ].y :.3f}) "
-                f"mouth1="
-                f"({child_two_mouth_centers [1 ].x :.3f},"
-                f"{child_two_mouth_centers [1 ].y :.3f}) "
-                f"center="
-                f"({child_two_mouth_center .x :.3f},"
-                f"{child_two_mouth_center .y :.3f}) "
-                f"pair_vector="
-                f"({child_pair_vector .x :.3f},"
-                f"{child_pair_vector .y :.3f})"
-                )
-
-
-
     body_forward =_body_local_unit (
     perception ,
     0.0 ,
     ).normalize ()
 
     if branch_uids_override is None :
-
-
-
-
-
 
 
         forward =(
@@ -8374,11 +8781,6 @@ junction_uid_override :str |None =None ,
             )
 
 
-
-
-
-
-
             if (
             ingress_alignment 
             <=CHILD_CANDIDATE_NON_AXIAL_MAX_DOT 
@@ -8494,7 +8896,7 @@ junction_uid_override :str |None =None ,
         start_point ,
         start_wall_angle ,
         start_wall_range ,
-        )=_nearest_wall_side_endpoint (
+        )=_guard_mouth_corner_from_lidar (
         frame ,
         perception ,
         start ,
@@ -8505,7 +8907,7 @@ junction_uid_override :str |None =None ,
         end_point ,
         end_wall_angle ,
         end_wall_range ,
-        )=_nearest_wall_side_endpoint (
+        )=_guard_mouth_corner_from_lidar (
         frame ,
         perception ,
         end ,
@@ -8513,28 +8915,12 @@ junction_uid_override :str |None =None ,
         )
 
         print (
-        f"[GuardWallEndpoint] "
+        f"[GuardPhysicalMouth] "
         f"center={center :+.1f} "
-        f"start_open={start :+.1f} "
-        f"start_wall={start_wall_angle :+.1f} "
-        f"r={start_wall_range :.2f} "
-        f"end_open={end :+.1f} "
-        f"end_wall={end_wall_angle :+.1f} "
-        f"r={end_wall_range :.2f}"
-        )
-
-        raw_chord =(
-        end_point 
-        -start_point 
-        )
-
-        wall_mid_world =(
-        perception .anchor_position 
-        +0.5 
-        *(
-        start_point 
-        +end_point 
-        )
+        f"start_corner={start_wall_angle :+.1f} "
+        f"start_r={start_wall_range :.2f} "
+        f"end_corner={end_wall_angle :+.1f} "
+        f"end_r={end_wall_range :.2f}"
         )
 
         opening_radial =(
@@ -8544,22 +8930,6 @@ junction_uid_override :str |None =None ,
         ).normalize ()
         )
 
-        outward =(
-        wall_mid_world 
-        -junction_center 
-        )
-
-        if (
-        outward .length_squared ()
-        <=physical .EPSILON 
-        ):
-            outward =(
-            opening_radial .copy ()
-            )
-        else :
-            outward =(
-            outward .normalize ()
-            )
 
 
 
@@ -8568,91 +8938,7 @@ junction_uid_override :str |None =None ,
 
 
 
-
-        start_side_points =(
-        collect_corridor_side_points (
-        start ,
-        center ,
-        )
-        )
-
-        end_side_points =(
-        collect_corridor_side_points (
-        end ,
-        center ,
-        )
-        )
-
-        (
-        start_wall_direction ,
-        start_quality ,
-        )=fit_corridor_wall_direction (
-        start_side_points 
-        )
-
-        (
-        end_wall_direction ,
-        end_quality ,
-        )=fit_corridor_wall_direction (
-        end_side_points 
-        )
-
-        valid_directions :list [
-        tuple [
-        pygame .Vector2 ,
-        float ,
-        ]
-        ]=[]
-
-        for direction ,quality in (
-        (
-        start_wall_direction ,
-        start_quality ,
-        ),
-        (
-        end_wall_direction ,
-        end_quality ,
-        ),
-        ):
-
-            if direction is None :
-                continue 
-
-            direction =(
-            direction .normalize ()
-            )
-
-
-            alignment =abs (
-            float (
-            direction .dot (
-            opening_radial 
-            )
-            )
-            )
-
-            if alignment <0.55 :
-                continue 
-
-
-
-            if (
-            direction .dot (
-            opening_radial 
-            )
-            <0.0 
-            ):
-                direction =-direction 
-
-            valid_directions .append (
-            (
-            direction ,
-            quality ,
-            )
-            )
-
-
-        if len (valid_directions )>=2 :
+        if False :
 
             (
             direction_a ,
@@ -8728,7 +9014,7 @@ junction_uid_override :str |None =None ,
                     "LIDAR_SINGLE_EFFECTIVE_CORRIDOR_WALL"
                     )
 
-        elif len (valid_directions )==1 :
+        elif False :
 
             axis =(
             valid_directions [
@@ -8773,193 +9059,52 @@ junction_uid_override :str |None =None ,
         axis .normalize ()
         )
 
-
-        if (
-        branch_uids_override is not None 
-        and child_two_mouth_center 
-        is not None 
-        and len (
-        child_two_mouth_centers 
+        mouth_start_world =(
+        perception .anchor_position 
+        +start_point 
         )
-        ==len (openings )
-        ):
+        mouth_end_world =(
+        perception .anchor_position 
+        +end_point 
+        )
+        mouth_vector =mouth_end_world -mouth_start_world 
+        mouth_span =float (mouth_vector .length ())
 
-            wall_fit_axis =(
-            axis .copy ()
+        if mouth_span <=physical .EPSILON :
+            raise RuntimeError (
+            "Physical mouth endpoints are degenerate: "
+            f"uid={branch_uids [index ]}"
             )
 
-            child_axis =(
-            child_two_mouth_centers [index ]
-            -child_two_mouth_center 
-            )
-
-            if (
-            child_axis .length_squared ()
-            <=physical .EPSILON 
-            ):
-                raise RuntimeError (
-                "Child two-mouth axis is degenerate: "
-                f"uid={branch_uids [index ]}"
-                )
-
-            child_axis =(
-            child_axis .normalize ()
-            )
-
-
-
-
-
-            if (
-            child_axis .dot (
-            opening_radial 
-            )
-            <0.0 
-            ):
-                child_axis =(
-                -child_axis 
-                )
-
-            dot_value =float (
-            np .clip (
-            wall_fit_axis .dot (
-            child_axis 
-            ),
-            -1.0 ,
-            1.0 ,
-            )
-            )
-
-            correction_deg =math .degrees (
-            math .acos (
-            dot_value 
-            )
-            )
-
-            previous_source =(
-            axis_source 
-            )
-
-            axis =(
-            child_axis .copy ()
-            )
-
-            axis_source =(
-            "CHILD_TWO_MOUTH_CENTER_AXIS"
-            )
-
-            print (
-            "[ChildCorridorAxisCorrection] "
-            f"uid={branch_uids [index ]} "
-            f"wall_fit="
-            f"({wall_fit_axis .x :.3f},"
-            f"{wall_fit_axis .y :.3f}) "
-            f"two_mouth_axis="
-            f"({axis .x :.3f},"
-            f"{axis .y :.3f}) "
-            f"correction_deg="
-            f"{correction_deg :.2f} "
-            f"previous_source="
-            f"{previous_source }"
-            )
-
-
-        mouth_normal =pygame .Vector2 (
-        -axis .y ,
-        axis .x ,
+        mouth_normal =mouth_vector .normalize ()
+        mouth =0.5 *(mouth_start_world +mouth_end_world )
+        axis =pygame .Vector2 (
+        -mouth_normal .y ,
+        mouth_normal .x ,
         ).normalize ()
 
+        if axis .dot (opening_radial )<0.0 :
+            axis =-axis 
 
+        straight_start =mouth_start_world .copy ()
+        straight_end =mouth_end_world .copy ()
+        width_source ="PHYSICAL_LIDAR_MOUTH_CORNERS"
+        axis_source ="PHYSICAL_MOUTH_PERPENDICULAR"
 
-
-
-        if (
-        raw_chord .length_squared ()
-        >physical .EPSILON 
-        and mouth_normal .dot (
-        raw_chord 
-        )
-        <0.0 
-        ):
-            mouth_normal =(
-            -mouth_normal 
-            )
-
-
-
-
-        projected_span =(
-        abs (
-        float (
-        raw_chord .dot (
-        mouth_normal 
-        )
-        )
-        )
-        if (
-        raw_chord .length_squared ()
-        >physical .EPSILON 
-        )
-        else 0.0 
-        )
-
-        estimated_width =(
-        _lidar_estimated_mouth_width (
-        frame ,
-        opening ,
-        axis ,
-        perception ,
-        )
-        )
-
-        minimum_reliable_span =max (
-        4.0 *physical .ROBOT_RADIUS ,
-        0.55 *frame .adaptive_w ,
-        )
-
-        if (
-        projected_span 
-        >=minimum_reliable_span 
-        ):
-
-            mouth_span =(
-            projected_span 
-            )
-
-            width_source =(
-            "LIDAR_WALL_ENDPOINT_CROSS_SECTION"
-            )
-
-        else :
-
-            mouth_span =max (
-            estimated_width ,
-            4.0 *physical .ROBOT_RADIUS ,
-            )
-
-            width_source =(
-            "ADAPTIVE_W_FALLBACK"
-            )
-
-
-        mouth =wall_mid_world .copy ()
-
-        straight_start =(
-        mouth 
-        -mouth_normal 
-        *(
-        0.5 
-        *mouth_span 
-        )
-        )
-
-        straight_end =(
-        mouth 
-        +mouth_normal 
-        *(
-        0.5 
-        *mouth_span 
-        )
+        print (
+        "[GuardWorldMouth] "
+        f"uid={branch_uids [index ]} "
+        f"pL=({mouth_start_world .x :.3f},"
+        f"{mouth_start_world .y :.3f}) "
+        f"pR=({mouth_end_world .x :.3f},"
+        f"{mouth_end_world .y :.3f}) "
+        f"center=({mouth .x :.3f},"
+        f"{mouth .y :.3f}) "
+        f"span={mouth_span :.3f} "
+        f"t=({axis .x :.3f},"
+        f"{axis .y :.3f}) "
+        f"n=({mouth_normal .x :.3f},"
+        f"{mouth_normal .y :.3f})"
         )
 
         uid =branch_uids [
@@ -9103,22 +9248,17 @@ junction_uid_override :str |None =None ,
         )
         )
 
-        print (
-        f"[CorridorWallFrame] "
-        f"uid={uid } "
-        f"branch={branch_key } "
-        f"source={axis_source } "
-        f"axis=({axis .x :.3f},{axis .y :.3f}) "
-        f"normal=({mouth_normal .x :.3f},{mouth_normal .y :.3f}) "
-        f"start_pts={len (start_side_points )} "
-        f"end_pts={len (end_side_points )} "
-        f"start_q={start_quality :.2f} "
-        f"end_q={end_quality :.2f} "
-        f"span={mouth_span :.3f} "
-        f"mouth=({mouth .x :.3f},{mouth .y :.3f}) "
-        f"geometry=FINITE_ENDPOINT_MIDPOINT"
+        print(
+            f"[CorridorWallFrame] "
+            f"uid={uid} "
+            f"branch={branch_key} "
+            f"source={axis_source} "
+            f"axis=({axis.x:.3f},{axis.y:.3f}) "
+            f"normal=({mouth_normal.x:.3f},{mouth_normal.y:.3f}) "
+            f"span={mouth_span:.3f} "
+            f"mouth=({mouth.x:.3f},{mouth.y:.3f}) "
+            f"geometry=PHYSICAL_LIDAR_MOUTH_CORNERS"
         )
-
 
     trusted_widths =[
     float (geometry .mouth_span )
@@ -9225,39 +9365,44 @@ layers :int ,
 geometry :ProvisionalGuardGeometry |None =None ,
 perception :AdaptivePerception |None =None ,
 )->list [pygame .Vector2 ]:
-    """Build every Guard row perpendicular to the detected branch axis.
+    """Build 3xN Guard slots from localized LiDAR mouth endpoints."""
+    if geometry is None :
+        raise RuntimeError (
+        "Guard slot generation requires "
+        "ProvisionalGuardGeometry"
+        )
 
-    The old implementation re-derived ``t`` from the LiDAR mouth chord.  Side
-    openings see that chord in perspective, so LEFT/RIGHT Guards were diagonal
-    and later had to rotate before moving.  Here ``t`` is the already-frozen
-    Anchor-local outgoing direction and ``n`` is exactly perpendicular to it.
-    Wall-side endpoints only contribute width diagnostics; they never rotate the
-    Guard/Frontier/Shepherd transport frame.
-    """
-    tangent ,normal =physical .descriptor_local_basis (descriptor )
-    tangent =tangent .normalize ()
-    normal =pygame .Vector2 (-tangent .y ,tangent .x ).normalize ()
+    if (
+    geometry .mouth_start_world is None 
+    or geometry .mouth_end_world is None 
+    ):
+        raise RuntimeError (
+        "Guard slot generation requires "
+        "localized LiDAR mouth endpoints"
+        )
 
+    mouth_start =geometry .mouth_start_world .copy ()
+    mouth_end =geometry .mouth_end_world .copy ()
+    mouth_vector =mouth_end -mouth_start 
+    mouth_span =float (mouth_vector .length ())
 
+    if mouth_span <=physical .EPSILON :
+        raise RuntimeError (
+        "Guard mouth endpoints are degenerate: "
+        f"uid={descriptor .uid }"
+        )
 
+    normal =mouth_vector .normalize ()
+    mouth_center =0.5 *(mouth_start +mouth_end )
+    tangent =pygame .Vector2 (-normal .y ,normal .x ).normalize ()
 
-
-    if geometry is not None and geometry .mouth_lateral_unit is not None :
-        prior_n =geometry .mouth_lateral_unit 
-        if prior_n .length_squared ()>physical .EPSILON and normal .dot (prior_n )<0.0 :
-            normal =-normal 
-
-    mouth_center =descriptor .observed_mouth_position .copy ()
-    mouth_span =float (descriptor .observed_physical_width or descriptor .observed_width )
-    if geometry is not None :
-        if geometry .mouth_center_world is not None :
-            mouth_center =geometry .mouth_center_world .copy ()
-        if geometry .mouth_span >physical .EPSILON :
-            mouth_span =float (geometry .mouth_span )
-
-
-
-
+    prior_tangent =geometry .branch_tangent_unit 
+    if (
+    prior_tangent is not None 
+    and prior_tangent .length_squared ()>physical .EPSILON 
+    and tangent .dot (prior_tangent )<0.0 
+    ):
+        tangent =-tangent 
 
     descriptor .observed_mouth_position =mouth_center .copy ()
     descriptor .local_outgoing_direction =tangent .copy ()
@@ -9267,74 +9412,24 @@ perception :AdaptivePerception |None =None ,
     descriptor .motion_t =tangent .copy ()
     descriptor .motion_n =normal .copy ()
     descriptor .motion_frame_locked =True 
-    descriptor .motion_frame_source ="LIDAR_PERPENDICULAR_GUARD_FRAME"
+    descriptor .motion_frame_source ="LOCALIZED_LIDAR_MOUTH_ENDPOINTS"
     descriptor .observed_width =mouth_span 
+    descriptor .motion_observed_width =mouth_span 
+    descriptor .observed_flow_width =mouth_span 
     descriptor .observed_physical_width =mouth_span 
+    descriptor .physical_left_boundary_lateral =-0.5 *mouth_span 
+    descriptor .physical_right_boundary_lateral =0.5 *mouth_span 
 
-    if geometry is not None :
-        geometry .mouth_center_world =mouth_center .copy ()
-        geometry .mouth_lateral_unit =normal .copy ()
-        geometry .branch_tangent_unit =tangent .copy ()
-        geometry .mouth_span =mouth_span 
-        geometry .mouth_start_world =mouth_center -normal *(0.5 *mouth_span )
-        geometry .mouth_end_world =mouth_center +normal *(0.5 *mouth_span )
+    geometry .mouth_center_world =mouth_center .copy ()
+    geometry .mouth_lateral_unit =normal .copy ()
+    geometry .branch_tangent_unit =tangent .copy ()
+    geometry .mouth_span =mouth_span 
 
     lateral_min ,lateral_max =compute_guard_lateral_interval (physical ,descriptor )
     if lateral_max <lateral_min :
         lateral_min =lateral_max =0.0 
     spacing =(lateral_max -lateral_min )/max (columns -1 ,1 )
     order =build_edge_sealing_slot_order (columns )
-
-
-
-
-
-
-
-
-
-    search_step =max (0.25 ,0.25 *physical .ROBOT_RADIUS )
-    search_limit =0.20 *mouth_span 
-    search_count =int (math .ceil (search_limit /search_step ))
-    lateral_offsets =[0.0 ]
-    for step_index in range (1 ,search_count +1 ):
-        offset =step_index *search_step 
-        lateral_offsets .extend ((-offset ,offset ))
-
-    def walkable_slot_count (lateral_offset :float )->int :
-        shifted_center =mouth_center +normal *lateral_offset 
-        return sum (
-        physical .is_walkable (
-        shifted_center 
-        +tangent 
-        *(
-        physical .JUNCTION_GUARD_BRANCH_INSET 
-        +layer *physical .THICK_MOUTH_GUARD_LAYER_SPACING 
-        )
-        +normal *(lateral_min +spacing *column ),
-        physical .ROBOT_RADIUS ,
-        )
-        for layer in range (layers )
-        for column in range (columns )
-        )
-
-    best_lateral_offset =min (
-    lateral_offsets ,
-    key =lambda offset :(-walkable_slot_count (offset ),abs (offset )),
-    )
-    if abs (best_lateral_offset )>physical .EPSILON :
-        mouth_center +=normal *best_lateral_offset 
-        descriptor .observed_mouth_position =mouth_center .copy ()
-        if geometry is not None :
-            geometry .mouth_center_world =mouth_center .copy ()
-            geometry .mouth_start_world =mouth_center -normal *(0.5 *mouth_span )
-            geometry .mouth_end_world =mouth_center +normal *(0.5 *mouth_span )
-        print (
-        f"[GuardCenterCorrection] uid={descriptor .uid } "
-        f"lateral_offset={best_lateral_offset :.3f} "
-        f"walkable={walkable_slot_count (best_lateral_offset )}/"
-        f"{columns *layers }"
-        )
 
     total_required =columns *layers 
 
@@ -9524,7 +9619,9 @@ perception :AdaptivePerception |None =None ,
 
     slots :list [pygame .Vector2 ]=[]
 
+# 각 Branch 입구에 3×N Guard 대형을 세울 때, 각 Guard 로봇이 가야 할 목표 위치(slot)의 좌표를 계산
     for layer in range (layers ):
+        # row_center = c_b​ + (a_r)*(​t^_b)​    
         row_center =(
         mouth_center 
         +tangent 
@@ -9534,10 +9631,9 @@ perception :AdaptivePerception |None =None ,
         )
         )
 
-
-
+        # (lateral_min + spacing * index) = (l_n) * (​n^_b)​
         row =[
-        row_center +normal *(lateral_min +spacing *index )
+        row_center +normal * (lateral_min +spacing * index )
         for index in range (columns )
         ]
         slots .extend (row )
@@ -10746,13 +10842,40 @@ physical :types .ModuleType ,
 perception :AdaptivePerception ,
 robots :Sequence [Any ],
 geometry :ProvisionalGuardGeometry ,
+all_geometries :Sequence [ProvisionalGuardGeometry ],
 )->list [Any ]:
-    """Localization-allowed shallow mouth cohort collection; geometry is read-only."""
+    """Localization-allowed Guard WHO selection.
+
+    A NORMAL robot is eligible only while it is advancing from the Base toward
+    this Junction, is closest to this still-recruiting Branch mouth, and lies
+    inside that mouth's shallow capture region.
+    """
     descriptor =geometry .descriptor 
     width =geometry .mouth_span or descriptor .observed_physical_width 
-    tangent =geometry .branch_tangent_unit or physical .descriptor_local_basis (descriptor )[0 ]
-    lateral_axis =geometry .mouth_lateral_unit or physical .descriptor_local_basis (descriptor )[1 ]
+    tangent =(geometry .branch_tangent_unit or physical .descriptor_local_basis (descriptor )[0 ]).normalize ()
+    lateral_axis =(geometry .mouth_lateral_unit or physical .descriptor_local_basis (descriptor )[1 ]).normalize ()
     center =geometry .mouth_center_world or descriptor .observed_mouth_position 
+
+    session =multi_dfs .child_session 
+    if (
+    session is not None 
+    and session .ingress_t .length_squared ()>physical .EPSILON 
+    ):
+        ingress_forward =session .ingress_t .normalize ()
+    else :
+        ingress_forward =_body_local_unit (perception ,0.0 ).normalize ()
+
+    recruiting_geometries =[
+    item 
+    for item in all_geometries 
+    if (
+    not item .cohort_ready 
+    and len (item .selected_ids )<len (item .slots )
+    )
+    ]
+    if not recruiting_geometries :
+        return []
+
     layers =max (geometry .layers ,1 )
     wall_depth =physical .JUNCTION_GUARD_BRANCH_INSET +(layers -1 )*physical .THICK_MOUTH_GUARD_LAYER_SPACING 
     upstream =max (GUARD_CAPTURE_UPSTREAM_WIDTH_RATIO *width ,wall_depth +2.0 *physical .ROBOT_RADIUS )
@@ -10767,6 +10890,28 @@ geometry :ProvisionalGuardGeometry ,
         or not physical .is_walkable (robot .position ,robot .radius )
         ):
             continue 
+
+        forward_speed =float (robot .velocity .dot (ingress_forward ))
+        if forward_speed <=0.0 :
+            continue 
+
+        def mouth_distance_key (candidate_geometry :ProvisionalGuardGeometry )->tuple [float ,str ]:
+            candidate_center =(
+            candidate_geometry .mouth_center_world 
+            or candidate_geometry .descriptor .observed_mouth_position 
+            )
+            return (
+            robot .position .distance_squared_to (candidate_center ),
+            candidate_geometry .provisional_uid ,
+            )
+
+        nearest_geometry =min (
+        recruiting_geometries ,
+        key =mouth_distance_key ,
+        )
+        if nearest_geometry is not geometry :
+            continue 
+
         delta =robot .position -center 
         axial ,lateral =delta .dot (tangent ),delta .dot (lateral_axis )
         if (
@@ -10776,7 +10921,13 @@ geometry :ProvisionalGuardGeometry ,
         and abs (lateral )<=lateral_limit 
         ):
             candidates .append (robot )
-    return sorted (candidates ,key =lambda robot :robot .robot_id )
+    return sorted (
+    candidates ,
+    key =lambda robot :(
+    robot .position .distance_squared_to (center ),
+    robot .robot_id ,
+    ),
+    )
 
 
 def guard_mouth_coordinates (point :pygame .Vector2 ,geometry :ProvisionalGuardGeometry )->tuple [float ,float ]:
@@ -11473,10 +11624,6 @@ robots :Sequence [Any ],
 
     frame =getattr (physical ,"integration_frame",-1 )
 
-
-
-
-
     perception .guard_activation_groups =[]
 
     for geometry in perception .provisional_guards :
@@ -11500,6 +11647,7 @@ robots :Sequence [Any ],
             continue 
 
         physical .integration_guard_who_localization_enabled =True 
+        physical .integration_placement_localization_enabled =True 
 
 
 
@@ -11508,6 +11656,7 @@ robots :Sequence [Any ],
         perception ,
         robots ,
         geometry ,
+        perception .provisional_guards ,
         )
 
 
@@ -11518,31 +11667,6 @@ robots :Sequence [Any ],
         if robot .robot_id in geometry .selected_ids 
         and getattr (robot ,"integration_guard_slot_index",None )is not None 
         }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         column_priority =build_edge_sealing_slot_order (
         geometry .columns 
@@ -11613,74 +11737,14 @@ robots :Sequence [Any ],
                     )
                 continue 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            slot_axial ,slot_lateral =(
-            guard_mouth_coordinates (
-            slot ,
-            geometry ,
-            )
-            )
-
-            def guard_lane_key (
-            candidate :Any ,
-            )->tuple [float ,...]:
-                (
-                candidate_axial ,
-                candidate_lateral ,
-                )=guard_mouth_coordinates (
-                candidate .position ,
-                geometry ,
-                )
-
-                lateral_error =abs (
-                candidate_lateral 
-                -slot_lateral 
-                )
-
-                axial_error =abs (
-                candidate_axial 
-                -slot_axial 
-                )
-
-                opposite_side_penalty =float (
-                candidate_lateral 
-                *slot_lateral 
-                <0.0 
-                and min (
-                abs (candidate_lateral ),
-                abs (slot_lateral ),
-                )
-                >2.0 
-                *physical .ROBOT_RADIUS 
-                )
-
-                return (
-                opposite_side_penalty ,
-                lateral_error ,
-                0.35 *axial_error ,
-                candidate .position .distance_to (
-                slot 
-                ),
-                -candidate_axial ,
-                float (candidate .robot_id ),
-                )
-
             robot =min (
             feasible_available ,
-            key =guard_lane_key ,
+            key =lambda candidate :(
+            candidate .position .distance_squared_to (
+            slot 
+            ),
+            candidate .robot_id ,
+            ),
             )
 
             available .remove (robot )
@@ -11830,6 +11894,7 @@ robots :Sequence [Any ],
         )
 
     physical .integration_guard_who_localization_enabled =False 
+    physical .integration_placement_localization_enabled =False 
 
 def update_provisional_wall_settling_audit (
 physical :types .ModuleType ,
@@ -11855,18 +11920,6 @@ robots :Sequence [Any ],
         for robot in guards 
         )
 
-
-
-
-
-
-
-
-
-
-
-
-
         unsettled_guards =[]
 
         for robot in guards :
@@ -11888,6 +11941,7 @@ robots :Sequence [Any ],
             <=physical .JUNCTION_GUARD_POSITION_TOLERANCE 
             ):
                 continue 
+            
 
             current_anchor =getattr (
             robot ,
@@ -12123,12 +12177,6 @@ robots :Sequence [Any ],
 
 def install_thick_wall_readiness_audit (physical :types .ModuleType )->None :
     """Require and record physical multi-row coverage before DFS selection."""
-
-
-
-
-
-
     physical .FRONTIER_LINE_MAX_EDGE_GAP =max (
     float (physical .FRONTIER_LINE_MAX_EDGE_GAP ),3.5 
     )
@@ -23033,11 +23081,23 @@ class DarkRenderer :
             label_y =min (PROFILE_RECT .bottom -17 ,max (PROFILE_RECT .top +31 ,y -16 ))
             self .screen .blit (label ,(label_x ,label_y ))
 
+        threshold_active =(
+        frame .interval_valid 
+        and frame .selected is not None 
+        )
+
+        if threshold_active :
+            opening_edge_color =COLORS ["open"]
+            opening_center_color =COLORS ["open"]
+        else :
+            opening_edge_color =COLORS ["candidate"]
+            opening_center_color =COLORS ["candidate"]
+
         for opening in frame .openings :
             for key ,color ,width in (
-            ("start_angle",COLORS ["group_edge"],2 ),
-            ("end_angle",COLORS ["group_edge"],2 ),
-            ("center_angle",COLORS ["group_center"],3 ),
+            ("start_angle",opening_edge_color ,2 ),
+            ("end_angle",opening_edge_color ,2 ),
+            ("center_angle",opening_center_color ,3 ),
             ):
                 angle =opening [key ]
                 x =self ._profile_point (float (angle ),0.0 )[0 ]
@@ -23049,6 +23109,7 @@ class DarkRenderer :
         legend =(
         ("RAW",COLORS ["raw"]),
         ("SMOOTHED",COLORS ["smooth"]),
+        ("STRUCTURAL CANDIDATE",COLORS ["candidate"]),
         ("OPEN SUPPORT",COLORS ["open"]),
         ("SAFE T INTERVAL",COLORS ["safe_band"]),
         )
@@ -23081,15 +23142,53 @@ class DarkRenderer :
         frame =perception .last_frame 
         if show_rays and frame is not None :
             origin =perception .leader .position 
+
+            threshold_active =(
+            frame .interval_valid 
+            and frame .selected is not None 
+            )
+
+            def angle_inside_opening (
+            ray_angle :float ,
+            opening :dict [str ,float ],
+            )->bool :
+                start =float (opening ["start_angle"])
+                end =float (opening ["end_angle"])
+                ray_360 =ray_angle %360.0 
+                start_360 =start %360.0 
+                end_360 =end %360.0 
+
+                if start_360 <=end_360 :
+                    return start_360 <=ray_360 <=end_360 
+
+                return ray_360 >=start_360 or ray_360 <=end_360 
+
             for index in range (0 ,len (frame .angles ),3 ):
-                angle =math .radians (perception .yaw_deg +float (frame .angles [index ]))
-                endpoint =origin +pygame .Vector2 (math .cos (angle ),math .sin (angle ))*float (frame .raw [index ])
-                color =COLORS ["open"]if frame .support [index ]else COLORS ["raw"]
+                local_angle =float (frame .angles [index ])
+                world_angle =math .radians (perception .yaw_deg +local_angle )
+                endpoint =origin +pygame .Vector2 (math .cos (world_angle ),math .sin (world_angle ))*float (frame .raw [index ])
+                color =COLORS ["raw"]
+
+                if threshold_active :
+                    if frame .support [index ]:
+                        color =COLORS ["open"]
+                elif any (
+                angle_inside_opening (local_angle ,opening )
+                for opening in frame .openings 
+                ):
+                    color =COLORS ["candidate"]
+
                 pygame .draw .line (self .screen ,color ,origin ,endpoint ,1 )
+
+            center_ray_color =(
+            COLORS ["open"]
+            if threshold_active 
+            else COLORS ["candidate"]
+            )
             for opening in frame .openings :
-                angle =math .radians (perception .yaw_deg +float (opening ["center_angle"]))
-                endpoint =origin +pygame .Vector2 (math .cos (angle ),math .sin (angle ))*MAX_RANGE 
-                pygame .draw .line (self .screen ,COLORS ["threshold"],origin ,endpoint ,2 )
+                world_angle =math .radians (perception .yaw_deg +float (opening ["center_angle"]))
+                endpoint =origin +pygame .Vector2 (math .cos (world_angle ),math .sin (world_angle ))*MAX_RANGE 
+                pygame .draw .line (self .screen ,center_ray_color ,origin ,endpoint ,3 )
         if show_comm :
             physical .draw_communication_links (self .screen ,robots )
         role_colors ={
@@ -25535,13 +25634,6 @@ robots :Sequence [Any ],
         return 
 
 
-
-
-
-
-
-
-
     for uid in child .branch_order :
 
         lifecycle =(
@@ -25560,13 +25652,6 @@ robots :Sequence [Any ],
 
         if "relative_offsets"not in lifecycle :
             return 
-
-
-
-
-
-
-
 
 
     geometry_by_uid :dict [
@@ -25638,30 +25723,6 @@ robots :Sequence [Any ],
 
         if live_ids !=expected_ids :
             return 
-
-        for robot in guards :
-
-            final_anchor =getattr (
-            robot ,
-            "integration_guard_final_anchor",
-            None ,
-            )
-
-            if final_anchor is None :
-                return 
-
-            if (
-            robot .position .distance_to (
-            final_anchor 
-            )
-            >physical .JUNCTION_GUARD_POSITION_TOLERANCE 
-            ):
-                return 
-
-
-
-
-
 
 
     branch_uid =(
@@ -25749,20 +25810,6 @@ robots :Sequence [Any ],
     int (robot_id ):(float (offset [0 ]),float (offset [1 ]))
     for robot_id ,offset in lifecycle ["relative_offsets"].items ()
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -29013,7 +29060,14 @@ def main (argv :Sequence [str ]|None =None )->int :
             dt ,
             )
 
-            hold_normal_swarm_during_stationary_verification (
+            enforce_junction_entry_anchor_lead (
+            physical ,
+            perception ,
+            robots ,
+            dt ,
+            )
+
+            apply_post_anchor_normal_crawl (
             physical ,
             perception ,
             robots ,
@@ -29078,12 +29132,11 @@ def main (argv :Sequence [str ]|None =None )->int :
             is not None 
             )
 
-            if (
-            perception .state 
-            ==PerceptionState .JUNCTION_APPROACH 
-            and not anchor_motion_active 
-            ):
-                perception .leader .acceleration *=0.35 
+            if not anchor_motion_active :
+                apply_junction_approach_crawl (
+                physical ,
+                perception ,
+                )
 
             physical .integration_collision_frame_start_by_id ={
             robot .robot_id :
@@ -29209,6 +29262,14 @@ def main (argv :Sequence [str ]|None =None )->int :
                 proposed_position ,
                 dt ,
                 )
+                )
+
+                limited_position =constrain_normal_behind_anchor (
+                physical ,
+                perception ,
+                robot ,
+                before_update ,
+                limited_position ,
                 )
 
                 if (
