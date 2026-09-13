@@ -13303,7 +13303,6 @@ dt :float ,
 
     if (
     lidar_frame is not None 
-    and lidar_frame .selected is not None 
     and len (lidar_frame .angles )>0 
     ):
         forward_indices =[
@@ -13317,15 +13316,34 @@ dt :float ,
         ]
 
         if forward_indices :
-            threshold =float (
-            lidar_frame .selected 
+            observed_width =max (
+            float (
+            getattr (
+            descriptor ,
+            "observed_physical_width",
+            0.0 ,
+            )
+            or getattr (
+            descriptor ,
+            "observed_width",
+            0.0 ,
+            )
+            ),
+            4.0 *physical .ROBOT_RADIUS ,
+            )
+
+            # This is raw forward LiDAR range evidence, deliberately
+            # independent of the adaptive opening threshold.
+            front_block_distance =max (
+            0.5 *observed_width ,
+            4.0 *physical .ROBOT_RADIUS ,
             )
 
             blocked_count =sum (
-            float (
-            lidar_frame .smoothed [index ]
-            )
-            <threshold 
+            math .isfinite (float (lidar_frame .smoothed [index ]))
+            and float (lidar_frame .smoothed [index ])>0.0
+            and float (lidar_frame .smoothed [index ])
+            <=front_block_distance
             for index in forward_indices 
             )
 
@@ -13400,16 +13418,11 @@ dt :float ,
     lifecycle .get ("rigid_wall_blocked",False )
     ) if lifecycle is not None else False
 
+    # LiDAR is the dead-end decision authority.  Transport and velocity
+    # measurements remain diagnostics only.
     evidence =(
-    diagnostics .command_forward_speed 
-    >=command_threshold 
-    and diagnostics .actual_forward_speed 
-    <=progress_threshold 
-    and (
-    diagnostics .lidar_blocked 
-    or diagnostics .rigid_wall_blocked
-    )
-    and diagnostics .no_junction_evidence 
+    diagnostics .lidar_blocked
+    and diagnostics .no_junction_evidence
     )
 
     diagnostics .dwell =(
@@ -13419,7 +13432,7 @@ dt :float ,
     )
 
     diagnostics .confirmed =(
-    diagnostics .dwell >=0.45 
+    diagnostics .dwell >=0.12
     )
 
     if (
@@ -13449,7 +13462,7 @@ dt :float ,
         f"{diagnostics .rigid_wall_blocker_requirement } "
         f"no_junction="
         f"{diagnostics .no_junction_evidence } "
-        f"dwell={diagnostics .dwell :.3f}/0.450 "
+        f"dwell={diagnostics .dwell :.3f}/0.120 "
         f"confirmed={diagnostics .confirmed }"
         )
 
@@ -20646,6 +20659,7 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                     probe_delta ,
                     other ,
                     probe_fraction ,
+                    allowed_compression =push_contact_compression,
                     ):
                         robot_blockers .append (
                         (
@@ -25096,6 +25110,51 @@ physical :types .ModuleType ,
         if robot .robot_id not in boundary_ids 
         ]
 
+        return_phase =(
+        junction is not None
+        and junction .branch_phase in {
+        BranchPhase .PRESSURE_PUSH ,
+        BranchPhase .FLOW_BACKTRACK ,
+        }
+        )
+
+        if return_phase :
+            if junction .branch_phase ==BranchPhase .PRESSURE_PUSH :
+                return_speed =float (
+                physical .integration_child_pressure_push_speed
+                )
+            else :
+                return_speed =float (
+                physical .integration_child_flow_backtrack_speed
+                )
+
+            maximum_return_step =max (0.0 ,return_speed *dt )
+            # A blocked prior frame must not accumulate an unreachable return
+            # target.  Return motion is negative along the frozen tangent.
+            requested_delta =max (
+            -maximum_return_step ,
+            min (0.0 ,requested_delta ),
+            )
+
+        def is_pushable_return_normal (robot :Any )->bool :
+            """Movable return body: pushable, but never penetrable."""
+            return (
+            return_phase
+            and getattr (robot ,"role",None )=="NORMAL"
+            and not bool (getattr (robot ,"base_reserve",False ))
+            and not bool (getattr (robot ,"is_fixed_anchor",False ))
+            )
+
+        pushable_return_normals =[
+        robot for robot in external_robots
+        if is_pushable_return_normal (robot )
+        ]
+
+        hard_external_robots =[
+        robot for robot in external_robots
+        if not is_pushable_return_normal (robot )
+        ]
+
         hard_limit =float (
         getattr (
         physical ,
@@ -25104,11 +25163,25 @@ physical :types .ModuleType ,
         )
         )
 
+        push_contact_compression =max (
+        0.0 ,
+        float (physical .ROBOT_RADIUS )
+        *float (
+        getattr (
+        physical ,
+        "integration_shepherd_contact_compression_ratio",
+        0.20 ,
+        )
+        ),
+        )
+
         def pair_step_is_safe (
         member :Any ,
         delta :pygame .Vector2 ,
         other :Any ,
         fraction :float ,
+        *,
+        allowed_compression :float =0.0,
         )->bool :
             other_radius =float (
             getattr (
@@ -25117,7 +25190,11 @@ physical :types .ModuleType ,
             physical .ROBOT_RADIUS ,
             )
             )
-            minimum_distance =float (member .radius )+other_radius 
+            rigid_minimum_distance =float (member .radius )+other_radius
+            minimum_distance =max (
+            physical .EPSILON ,
+            rigid_minimum_distance -max (0.0 ,allowed_compression ),
+            )
             other_delta =(
             getattr (other ,"velocity",pygame .Vector2 ())
             *dt 
@@ -25162,7 +25239,22 @@ physical :types .ModuleType ,
                 if not physical .is_walkable (candidate ,member .radius ):
                     return False 
 
-                for other in external_robots :
+                # During return, NORMAL robots receive the Shepherd contact
+                # force, but remain non-penetrable physical discs.  Use the
+                # common group fraction so the whole rigid 3xN wall stops at
+                # the same contact boundary without distorting its shape.
+                if return_phase :
+                    for other in pushable_return_normals :
+                        if not pair_step_is_safe (
+                        member ,
+                        delta ,
+                        other ,
+                        fraction ,
+                        allowed_compression =push_contact_compression,
+                        ):
+                            return False 
+
+                for other in hard_external_robots :
                     if not pair_step_is_safe (
                     member ,
                     delta ,
@@ -25248,7 +25340,8 @@ physical :types .ModuleType ,
             probe_fraction =1.0 /4096.0 
             probe_delta =tangent *requested_delta *probe_fraction 
             walkable_blockers =[]
-            robot_blockers =[]
+            hard_robot_blockers =[]
+            pushable_normal_contacts =[]
             comm_blockers =[]
 
             for member in members :
@@ -25271,14 +25364,29 @@ physical :types .ModuleType ,
                     )
                     )
 
-                for other in external_robots :
+                for other in pushable_return_normals :
+                    if not pair_step_is_safe (
+                    member ,
+                    probe_delta ,
+                    other ,
+                    probe_fraction ,
+                    allowed_compression =push_contact_compression,
+                    ):
+                        pushable_normal_contacts .append (
+                        (
+                        member .robot_id ,
+                        other .robot_id ,
+                        )
+                        )
+
+                for other in hard_external_robots :
                     if not pair_step_is_safe (
                     member ,
                     probe_delta ,
                     other ,
                     probe_fraction ,
                     ):
-                        robot_blockers .append (
+                        hard_robot_blockers .append (
                         (
                         member .robot_id ,
                         other .robot_id ,
@@ -25318,8 +25426,11 @@ physical :types .ModuleType ,
             f"rigid_wall_count="
             f"{lifecycle ['rigid_wall_blocked_count'] }/"
             f"{lifecycle ['rigid_wall_blocker_requirement'] } "
-            f"robot={len (robot_blockers )} "
-            f"robot_pairs={robot_blockers [:5 ]} "
+            f"hard_robot={len (hard_robot_blockers )} "
+            f"hard_robot_pairs={hard_robot_blockers [:5 ]} "
+            f"pushable_normal_contact="
+            f"{len (pushable_normal_contacts )} "
+            f"pushable_pairs={pushable_normal_contacts [:5 ]} "
             f"comm={len (comm_blockers )} "
             f"comm_pairs={comm_blockers [:5 ]} "
             f"hard_limit={hard_limit :.3f}"
@@ -26947,8 +27058,6 @@ branch_uid :str ,
         f"jump={max_jump :.9f}"
         )
 
-    lifecycle ["state"]="FILL"
-
     lifecycle [
     "frontier_to_shepherd_in_place"
     ]=True 
@@ -26959,14 +27068,30 @@ branch_uid :str ,
 
 
 
+    # Dead-end was confirmed by persistent forward LiDAR blockage.  Start
+    # the physical piston immediately; this Multi-Junction path has no
+    # saturation/FILL gate.
+    lifecycle ["state"]="PRESSURE_PUSH"
+
     junction .branch_phase =(
-    BranchPhase .FILL 
+    BranchPhase .PRESSURE_PUSH
     )
 
-
-
     physical .integration_child_dfs_phase =(
-    "FILL"
+    "PRESSURE_PUSH"
+    )
+
+    physical .integration_child_flow_dwell =0.0
+
+    disable_leading_anchor (physical )
+
+    # Re-evaluate rigid Shepherd transport under PRESSURE_PUSH next frame.
+    lifecycle ["rigid_cache_frame"]=-1
+
+    print (
+    "[ChildPressurePushImmediate] "
+    f"branch={branch_uid } "
+    "reason=LIDAR_DEAD_END_CONFIRMED"
     )
 
 
@@ -27792,7 +27917,7 @@ physical :types .ModuleType ,
 robots :Sequence [Any ],
 dt :float ,
 )->None :
-    """FILL -> PRESSURE_PUSH -> FLOW_BACKTRACK -> original Child Guard."""
+    """PRESSURE_PUSH -> FLOW_BACKTRACK -> original Child Guard."""
 
     junction =multi_dfs .current 
 
@@ -27846,221 +27971,6 @@ dt :float ,
     lifecycle ["child_shepherd_odometry_depth"]=odometry_depth 
     lifecycle ["child_shepherd_odometry_time"]=now 
 
-    if branch_phase ==BranchPhase .FILL :
-
-        metrics =current_branch_pack_metrics (
-        physical ,
-        robots ,
-        branch_uid ,
-        )
-
-        baseline_density =max (
-        float (
-        physical .integration_child_fill_baseline_density 
-        or physical .EPSILON 
-        ),
-        physical .EPSILON ,
-        )
-
-        baseline_pressure =max (
-        float (
-        physical .integration_child_fill_baseline_pressure 
-        or physical .EPSILON 
-        ),
-        physical .EPSILON ,
-        )
-
-        density_ratio =(
-        float (metrics ["mean_density"])
-        /baseline_density 
-        )
-
-        pressure_ratio =(
-        float (metrics ["mean_pressure"])
-        /baseline_pressure 
-        )
-
-        cols =max (
-        1 ,
-        int (
-        lifecycle .get (
-        "cols",
-        1 ,
-        )
-        ),
-        )
-
-        min_pack_count =max (
-        int (
-        getattr (
-        physical ,
-        "FLOW_MIN_NORMAL_COUNT",
-        6 ,
-        )
-        ),
-        int (
-        math .ceil (
-        2.0 *cols 
-        )
-        ),
-        )
-
-        min_coverage =max (
-        0.80 ,
-        float (
-        getattr (
-        physical ,
-        "SATURATION_PACKED_LATERAL_COVERAGE_RATIO",
-        0.70 ,
-        )
-        ),
-        )
-
-        pack_ready =(
-        int (metrics ["count"])
-        >=min_pack_count 
-        )
-
-        coverage_ready =(
-        float (metrics ["coverage"])
-        >=min_coverage 
-        )
-
-        low_speed_ratio =float (
-        metrics ["low_speed_ratio"]
-        )
-
-
-
-
-
-        stall_ready =(
-        low_speed_ratio 
-        >=0.40 
-        )
-
-        density_ready =(
-        density_ratio 
-        >=physical .SATURATION_DENSITY_RATIO 
-        )
-
-        pressure_ready =(
-        pressure_ratio 
-        >=LOCAL_SATURATION_PRESSURE_RATIO 
-        )
-
-        ready =(
-        pack_ready 
-        and coverage_ready 
-        and stall_ready 
-        and density_ready 
-        and pressure_ready 
-        )
-
-        if ready :
-            physical .integration_child_fill_dwell +=dt 
-        else :
-            physical .integration_child_fill_dwell =0.0 
-
-        frame =getattr (
-        physical ,
-        "integration_frame",
-        -1 ,
-        )
-
-        if frame %20 ==0 :
-            print (
-            "[ChildFill] "
-            f"branch={branch_uid } "
-            f"count={metrics ['count']} "
-            f"required={min_pack_count } "
-            f"pack_ready={pack_ready } "
-            f"coverage="
-            f"{float (metrics ['coverage']):.3f} "
-            f"coverage_ready={coverage_ready } "
-            f"density_ratio={density_ratio :.3f} "
-            f"density_ready={density_ready } "
-            f"pressure_ratio={pressure_ratio :.3f} "
-            f"pressure_ready={pressure_ready } "
-            f"low_speed={low_speed_ratio :.3f} "
-            f"stall_ready={stall_ready } "
-            f"ready={ready } "
-            f"dwell="
-            f"{physical .integration_child_fill_dwell :.3f}"
-            )
-
-        required_dwell =max (
-        0.18 ,
-        float (
-        getattr (
-        physical ,
-        "SATURATION_DWELL_TIME",
-        0.18 ,
-        )
-        ),
-        )
-
-        if (
-        physical .integration_child_fill_dwell 
-        <required_dwell 
-        ):
-            return 
-
-
-
-
-
-        print (
-        "[ChildSaturationConfirmed] "
-        f"branch={branch_uid } "
-        f"count={metrics ['count']} "
-        f"coverage={float (metrics ['coverage']):.3f} "
-        f"density_ratio={density_ratio :.3f} "
-        f"pressure_ratio={pressure_ratio :.3f} "
-        f"low_speed_ratio={low_speed_ratio :.3f} "
-        f"dwell={physical .integration_child_fill_dwell :.3f}"
-        )
-
-
-        disable_leading_anchor (physical )
-
-        if junction is not None :
-            junction .branch_phase =(
-            BranchPhase .PRESSURE_PUSH 
-            )
-
-
-
-        physical .integration_child_dfs_phase =(
-        "PRESSURE_PUSH"
-        )
-
-        lifecycle ["state"]=(
-        "PRESSURE_PUSH"
-        )
-
-        physical .integration_child_flow_dwell =(
-        0.0 
-        )
-
-        print (
-        "[ChildPressurePush] "
-        f"branch={branch_uid } "
-        f"count={metrics ['count']} "
-        f"coverage="
-        f"{float (metrics ['coverage']):.3f} "
-        f"density_ratio={density_ratio :.3f} "
-        f"pressure_ratio={pressure_ratio :.3f}"
-        )
-
-        return 
-
-
-
-
-
-
-
     if branch_phase not in {
     BranchPhase .PRESSURE_PUSH ,
     BranchPhase .FLOW_BACKTRACK ,
@@ -28088,9 +27998,19 @@ dt :float ,
     default =0.0 ,
     )
 
-    current_depth =float (
-    physical .integration_frontier_depth 
+    command_depth =float (
+    physical .integration_frontier_depth
     )
+
+    # Return commands must start from the physically applied rigid-wall
+    # position, never from an unreachable target left by a blocked frame.
+    applied_depth =float (
+    lifecycle .get (
+    "rigid_applied_depth",
+    command_depth ,
+    )
+    )
+    current_depth =applied_depth
 
     if "centroid_axial"not in lifecycle :
         raise RuntimeError (
@@ -28183,46 +28103,13 @@ dt :float ,
     -return_speed *dt ,
     )
 
-
-    if normal_front is not None :
-
-        active_gap_ratio =float (
-        getattr (
-        physical ,
-        "integration_child_active_min_center_gap_ratio",
-        1.50 ,
-        )
-        )
-
-        minimum_center_gap =(
-        active_gap_ratio 
-        *physical .ROBOT_RADIUS 
-        )
-
-        hard_floor =(
-        float (normal_front )
-        +minimum_center_gap 
-        -minimum_axial_offset 
-        )
-
-
-
-        hard_floor =min (
-        current_depth ,
-        hard_floor ,
-        )
-
-        next_depth =max (
-        desired_depth ,
-        hard_floor ,
-        original_guard_depth ,
-        )
-
-    else :
-
-        next_depth =(
-        desired_depth 
-        )
+    # NORMAL observations are used below to measure established return flow.
+    # They are not a global stopping floor for the rigid 3xN Shepherd wall:
+    # the physical contact force and collision solver transmit piston pressure.
+    next_depth =max (
+    desired_depth ,
+    original_guard_depth ,
+    )
 
     physical .integration_frontier_depth =(
     next_depth 
@@ -28446,8 +28333,6 @@ dt :float ,
         f"branch={branch_uid } "
         f"phase={branch_phase .name } "
         f"return_speed={return_speed :.3f} "
-        f"active_gap="
-        f"{minimum_center_gap if normal_front is not None else -1.0 :.3f} "
         f"contact_normals="
         f"{len (child_contact_robots )} "
         f"max_contact_force="
@@ -28726,7 +28611,6 @@ dt :float ,
     branch_phase =junction .branch_phase 
 
     if branch_phase in {
-    BranchPhase .FILL ,
     BranchPhase .PRESSURE_PUSH ,
     BranchPhase .FLOW_BACKTRACK ,
     }:
