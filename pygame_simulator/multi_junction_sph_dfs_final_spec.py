@@ -117,6 +117,7 @@ PROVISIONAL_WALL_SETTLED_RATIO =0.95
 PROVISIONAL_WALL_STABILITY_DWELL =0.18 
 
 JUNCTION_ARRIVAL_RATIO_THRESHOLD =0.45 
+JUNCTION_SPREAD_DWELL =0.35 
 
 # Anchor와 NORMAL swarm이 Junction 접근 중 공통으로 사용하는 전진 속도
 INITIAL_FORWARD_SPEED = 20.0
@@ -3311,6 +3312,16 @@ robots :Sequence [Any ],
     junction =multi_dfs .current 
 
     if junction is None :
+        return 
+
+    if (
+    physical .phase ==physical .SimulationPhase .JUNCTION_SWITCH
+    and not bool (
+    getattr (
+    physical ,"integration_junction_spread_complete",False
+    )
+    )
+    ):
         return 
 
     if not junction .branch_order :
@@ -17914,191 +17925,8 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             return 
 
         if physical .phase ==physical .SimulationPhase .JUNCTION_SWITCH :
-
-
-
-
-
-            physical .junction_switch_timer +=dt 
-
-            current_junction =(
-            multi_dfs .current 
-            )
-
-            if current_junction is None :
-                raise RuntimeError (
-                "JUNCTION_SWITCH has no current Junction"
-                )
-
-
-
-
-
-
-
-
-
-            (
-            discovered ,
-            visited ,
-            legacy_remaining_uids ,
-            )=remaining_dfs_branch_uids (
-            robots 
-            )
-
-            selected_branch_uid =(
-            select_next_current_branch_uid (
-            current_junction 
-            )
-            )
-
-            if selected_branch_uid is None :
-
-                multi_dfs .refresh_subtree_complete (
-                current_junction 
-                )
-
-                if current_junction .subtree_complete :
-
-                    if legacy_remaining_uids :
-                        raise RuntimeError (
-                        "JUNCTION_SWITCH completion disagreement: "
-                        f"junction={current_junction .junction_uid } "
-                        "MultiDFS says complete but legacy "
-                        f"remaining={legacy_remaining_uids }"
-                        )
-
-                    start_final_return_pipeline (
-                    robots ,
-                    "JUNCTION_SWITCH_CURRENT_DFS_COMPLETE",
-                    )
-                    return 
-
-                raise RuntimeError (
-                "JUNCTION_SWITCH selector returned no branch "
-                "before subtree completion: "
-                f"junction={current_junction .junction_uid } "
-                f"states={current_junction .branch_states } "
-                f"active={current_junction .active_branch_uid }"
-                )
-
-            if (
-            selected_branch_uid 
-            not in legacy_remaining_uids 
-            ):
-                raise RuntimeError (
-                "JUNCTION_SWITCH selector disagreement: "
-                f"junction={current_junction .junction_uid } "
-                f"selected={selected_branch_uid } "
-                f"legacy_remaining={legacy_remaining_uids }"
-                )
-
-            requested_fixture =(
-            physical .branch_fixture_for_uid (
-            selected_branch_uid 
-            )
-            )
-
-            if requested_fixture is None :
-                raise RuntimeError (
-                "JUNCTION_SWITCH: no fixture for next UID "
-                f"{selected_branch_uid }"
-                )
-
-            selected_guard_count =sum (
-            robot .role 
-            =="JUNCTION_GUARD"
-            and robot .junction_guard_branch 
-            ==requested_fixture 
-            for robot in robots 
-            )
-
-            if selected_guard_count <=0 :
-                print (
-                f"[NextBranchWait] "
-                f"frame="
-                f"{getattr (physical ,'integration_frame',-1 )} "
-                "reason=SELECTED_GUARD_MISSING "
-                f"uid={selected_branch_uid } "
-                f"branch={requested_fixture }"
-                )
-                return 
-
-            pending_uid =getattr (
-            physical ,
-            "integration_pending_branch_uid",
-            None ,
-            )
-
-            if pending_uid is None :
-
-                physical .integration_pending_branch_uid =(
-                selected_branch_uid 
-                )
-
-                physical .integration_pending_frontier_committed =(
-                False 
-                )
-
-                request_anchor_prep (
-                physical ,
-                selected_branch_uid ,
-                )
-
-                print (
-                "[DFSBranchPrepSelected] "
-                f"junction={current_junction .junction_uid } "
-                f"uid={selected_branch_uid } "
-                f"fixture={requested_fixture } "
-                "selector=CURRENT_JUNCTION_DFS "
-                "frontier_promoted=False "
-                "context=JUNCTION_SWITCH"
-                )
-                return 
-
-            if pending_uid !=selected_branch_uid :
-                raise RuntimeError (
-                "JUNCTION_SWITCH pending branch changed "
-                "during Anchor prep: "
-                f"pending={pending_uid } "
-                f"selected={selected_branch_uid }"
-                )
-            if getattr (
-            physical ,"integration_anchor_prep_ready_uid",None 
-            )!=pending_uid :
-                return 
-
-            source_branch =physical .active_branch 
-            selected =commit_branch_uid_to_frontier (
-            robots ,
-            reference_density ,
-            pending_uid ,
-            context ="JUNCTION_SWITCH_AFTER_ANCHOR_PREP",
-            )
-            selected_uid =physical .branch_uid_for_fixture (selected )
-            if selected_uid in visited :
-                raise RuntimeError (
-                f"visited branch re-selected during Junction switch: {selected_uid }"
-                )
-
-            physical .integration_pending_frontier_committed =True 
-            promote_anchor_prep_to_leading (physical ,pending_uid )
-
-            physical .pending_branch_start =selected 
-            physical .integration_pending_branch_uid =pending_uid 
-            physical .integration_pending_frontier_committed =True 
-            physical .integration_ready_guard_handoff =True 
-            physical .integration_handoff_dwell =0.0 
-            physical .junction_guard_formation_timer =0.0 
-            physical .junction_guard_stable_dwell =0.0 
-            physical .branch_entry_timer =0.0 
-            physical .phase =physical .SimulationPhase .FORM_JUNCTION_GUARDS 
-            print (
-            f"[NextBranchLaunch] frame={getattr (physical ,'integration_frame',-1 )} "
-            f"{source_branch }->{selected } uid={selected_uid } "
-            f"frontier_committed=True guard_count={selected_guard_count } "
-            "anchor_prep_ready=True headstart_pending=True"
-            )
+            # Common Multi-DFS branch cycle is the sole sibling-switch owner.
+            # Never reform existing Guard cohorts from this legacy path.
             return 
 
         branch =physical .active_branch 
@@ -27172,13 +27000,30 @@ branch_uid :str ,
     "IDLE"
     )
 
+    # Let the returning NORMAL body spread through the Junction under its
+    # existing SPH/backtracking momentum before the common cycle prepares the
+    # next UNVISITED Branch.
     physical .phase =(
-    physical .SimulationPhase .FORM_JUNCTION_GUARDS
+    physical .SimulationPhase .JUNCTION_SWITCH
+    )
+    physical .junction_switch_timer =0.0 
+    physical .integration_junction_spread_complete =False 
+    physical .integration_junction_spread_until =(
+    float (physical .simulation_time )+JUNCTION_SPREAD_DWELL
     )
     physical .active_branch =None 
+    physical .active_branch_uid =None 
+    physical .integration_pending_branch_uid =None 
+    physical .integration_pending_frontier_committed =False 
 
     disable_leading_anchor (
     physical 
+    )
+
+    print (
+    "[JunctionSpreadStart] "
+    f"junction={junction .junction_uid } "
+    f"completed_branch={branch_uid } dwell={JUNCTION_SPREAD_DWELL :.3f}"
     )
 
     print (
@@ -28182,20 +28027,24 @@ dt :float ,
         -minimum_axial_offset ,
         )
 
-        # The contact floor is an approach limit only.  Once the full-width
-        # pack is contacted, keep advancing the piston toward the Junction;
-        # otherwise the full-width contact would self-lock the Shepherd.
-        if hard_contact_floor <current_depth -physical .EPSILON :
+        # Only approach while genuinely separated from the pack.  A tiny
+        # numerical gap is already contact and must activate the piston.
+        contact_activation_gap =max (
+        0.50 *physical .ROBOT_RADIUS ,
+        2.0 *physical .EPSILON ,
+        )
+        gap_to_pack =max (0.0 ,current_depth -hard_contact_floor )
+        if gap_to_pack >contact_activation_gap :
             next_depth =max (proposed_command ,hard_contact_floor )
             backtrack_mode ="FULL_WIDTH_APPROACH"
         else :
             if branch_phase ==BranchPhase .PRESSURE_PUSH :
-                active_scale =0.35 
+                active_scale =0.55 
                 backtrack_mode =(
                 "ACTIVE_FULL_WIDTH_COMPRESSION_PUSH"
                 )
             else :
-                active_scale =0.60 
+                active_scale =0.85 
                 backtrack_mode =(
                 "ACTIVE_FULL_WIDTH_FLOW_BACKTRACK"
                 )
@@ -28739,6 +28588,25 @@ iterations :int =8,
                         corrections +=1 
                         max_correction =max (max_correction ,applied )
 
+        # NORMAL-NORMAL separation can move a robot back across the piston
+        # face.  Finish every iteration by re-applying the one-sided seal.
+        for robot in movable_normals :
+            lateral_position =float (robot .position .dot (lateral_axis ))
+            if not lateral_min -radius <=lateral_position <=lateral_max +radius :
+                continue 
+            axial_position =float (robot .position .dot (return_axis ))
+            if axial_position <piston_face -recovery_back_band :
+                continue 
+            penetration =required_normal_axial -axial_position 
+            if penetration <=0.0 :
+                continue 
+            correction =min (penetration ,maximum_projection_step )
+            candidate =robot .position +return_axis *correction 
+            if physical .is_walkable (candidate ,robot .radius ):
+                robot .position =candidate 
+                corrections +=1 
+                max_correction =max (max_correction ,correction )
+
     # Projection is actual motion; expose it to the backflow gate.
     for robot in movable_normals :
         frame_start =frame_start_by_id .get (robot .robot_id)
@@ -29214,6 +29082,47 @@ dt :float ,
     if junction is None :
         return 
 
+    if physical .phase ==physical .SimulationPhase .JUNCTION_SWITCH :
+        spread_complete =bool (
+        getattr (physical ,"integration_junction_spread_complete",False )
+        )
+
+        if not spread_complete :
+            spread_until =getattr (
+            physical ,"integration_junction_spread_until",None
+            )
+            if spread_until is None :
+                spread_until =(
+                float (physical .simulation_time )+JUNCTION_SPREAD_DWELL
+                )
+                physical .integration_junction_spread_until =spread_until 
+
+            if float (physical .simulation_time )<float (spread_until ):
+                frame =int (getattr (physical ,"integration_frame",-1 ))
+                if frame %10 ==0 :
+                    remaining =max (
+                    0.0 ,
+                    float (spread_until )-float (physical .simulation_time ),
+                    )
+                    print (
+                    "[JunctionSpread] "
+                    f"frame={frame } junction={junction .junction_uid } "
+                    f"remaining={remaining :.3f}"
+                    )
+                return 
+
+            physical .integration_junction_spread_until =None 
+            physical .integration_junction_spread_complete =True 
+            print (
+            "[JunctionSpreadComplete] "
+            f"frame={getattr (physical ,'integration_frame',-1 )} "
+            f"junction={junction .junction_uid } "
+            "guards_preserved=True handoff=COMMON_BRANCH_CYCLE"
+            )
+
+        # No return here: preserve JUNCTION_SWITCH and continue directly into
+        # the one common sibling-Branch handoff below.
+
     if multi_dfs .parent_release_pending :
         return 
 
@@ -29287,6 +29196,85 @@ dt :float ,
     robots ,
     )
 
+# ============================================================
+# TEMP DEBUG: trace robots observed remaining on a Branch side.
+# This diagnostic is read-only; it never changes role, velocity, or position.
+# ============================================================
+TRACE_RESIDUAL_ROBOT_IDS ={
+30,59,60,64,86,87,94,97,101,532,
+}
+TRACE_LAST_ROLE_BY_ID :dict [int,str]={}
+
+
+def log_residual_robot_trace (
+physical :types .ModuleType ,
+robots :Sequence [Any ],
+)->None :
+    """Emit role history and periodic local Branch coordinates for trace IDs."""
+    frame =int (getattr (physical ,"integration_frame",-1 ))
+    junction =multi_dfs .current 
+    active_uid =(
+    junction .active_branch_uid 
+    if junction is not None else None 
+    )
+    if active_uid is None :
+        active_uid =getattr (physical ,"active_branch_uid",None )
+
+    descriptor =(
+    physical .branch_descriptors_by_uid .get (active_uid )
+    if active_uid is not None else None 
+    )
+    if descriptor is None :
+        active_fixture =getattr (physical ,"active_branch",None )
+        if active_fixture is not None :
+            descriptor =physical .branch_motion_descriptor (active_fixture )
+
+    robots_by_id ={robot .robot_id :robot for robot in robots }
+    for robot_id in sorted (TRACE_RESIDUAL_ROBOT_IDS ):
+        robot =robots_by_id .get (robot_id )
+        if robot is None :
+            continue 
+        role =str (getattr (robot ,"role","UNKNOWN"))
+        previous_role =TRACE_LAST_ROLE_BY_ID .get (robot_id )
+        if previous_role !=role :
+            print (
+            "[ResidualRoleChange] "
+            f"frame={frame } id={robot_id } {previous_role }->{role } "
+            f"relay_index={getattr (robot ,'relay_index',-1 )} "
+            f"relay_hold_local={getattr (robot ,'relay_hold_local',False )} "
+            f"relay_scope={getattr (robot ,'relay_scope',None )} "
+            f"relay_owner={getattr (robot ,'relay_owner_edge_id',None )}"
+            )
+            TRACE_LAST_ROLE_BY_ID [robot_id ]=role 
+
+        if frame %10 !=0 :
+            continue 
+        axial =float ("nan")
+        lateral =float ("nan")
+        axial_velocity =float ("nan")
+        if descriptor is not None :
+            axial,lateral =physical .branch_local_coordinates (
+            robot .position ,descriptor
+            )
+            tangent =descriptor .local_outgoing_direction 
+            if tangent .length_squared ()>physical .EPSILON :
+                tangent =tangent .normalize ()
+                axial_velocity =robot .velocity .dot (tangent )
+        comm_parent =getattr (robot ,"comm_parent",None )
+        print (
+        "[ResidualTrace] "
+        f"frame={frame } id={robot_id } phase={physical .phase .name } "
+        f"branch_uid={active_uid } role={role } "
+        f"axial={axial :.3f} lateral={lateral :.3f} "
+        f"axial_v={axial_velocity :.3f} speed={robot .velocity .length ():.3f} "
+        f"relay_index={getattr (robot ,'relay_index',-1 )} "
+        f"relay_hold={getattr (robot ,'relay_hold_local',False )} "
+        f"relay_scope={getattr (robot ,'relay_scope',None )} "
+        f"relay_owner={getattr (robot ,'relay_owner_edge_id',None )} "
+        f"connected={getattr (robot ,'connected_to_base',False )} "
+        f"comm_parent={getattr (comm_parent ,'robot_id',None )}"
+        )
+
 
 def mean_nearest_spacing (robots :Sequence [Any ])->float :
     values :list [float ]=[]
@@ -29343,6 +29331,8 @@ def main (argv :Sequence [str ]|None =None )->int :
     physical .integration_latest_lidar_frame =None 
     physical .integration_dead_end_diagnostics ={}
     physical .integration_return_completion_dwell ={}
+    physical .integration_junction_spread_until =None 
+    physical .integration_junction_spread_complete =False 
 
     physical .integration_parent_return_active =False 
     physical .integration_parent_return_arrived =False 
@@ -29526,6 +29516,7 @@ def main (argv :Sequence [str ]|None =None )->int :
                     paused =not paused 
                 elif event .key ==pygame .K_r :
                     multi_dfs =MultiJunctionManager ()
+                    TRACE_LAST_ROLE_BY_ID .clear ()
                     robots ,reference_density ,color_reference_density =physical .initialize_simulation ()
                     initialize_deployment_fields (physical ,robots )
                     reference_density ,color_reference_density =refresh_centered_deployment_physics (
@@ -30404,6 +30395,10 @@ def main (argv :Sequence [str ]|None =None )->int :
                     ]}"
                     )
             physical .update_metrics_per_frame (robots ,dt )
+            log_residual_robot_trace (
+            physical ,
+            robots ,
+            )
             if (
             (
             physical .phase ==physical .SimulationPhase .RETURN_TO_BASE 
