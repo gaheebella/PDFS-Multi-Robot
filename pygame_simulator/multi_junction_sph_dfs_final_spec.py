@@ -3807,13 +3807,6 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
     if multi_dfs .child_probe_active :
         if active_uid !=multi_dfs .child_probe_branch_uid :
             return 
@@ -3834,20 +3827,6 @@ dt :float ,
 
         tangent =tangent .normalize ()
         normal =normal .normalize ()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
         session =multi_dfs .child_session 
@@ -3871,37 +3850,12 @@ dt :float ,
         lateral_velocity =lidar_robot .velocity .dot (left_axis )
 
 
-
-
-
-
-
         lateral_command =3.0 *(left_range -right_range )-2.2 *lateral_velocity 
 
         lateral_command =max (
         -55.0 ,
         min (55.0 ,lateral_command ),
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -3929,12 +3883,6 @@ dt :float ,
 
 
 
-
-
-
-
-
-
             existing_axial_acc =float (
             lidar_robot .acceleration .dot (
             axial_direction 
@@ -3945,39 +3893,6 @@ dt :float ,
             axial_direction 
             *existing_axial_acc 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
             probe_cruise_speed =10.0 
@@ -4093,32 +4008,11 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         if (
         multi_dfs .child_candidate_active 
         and session is not None 
         and session .candidate_depth_local is not None 
         ):
-
-
-
-
 
 
             candidate_forward_speed =max (
@@ -4132,10 +4026,6 @@ dt :float ,
             session .candidate_depth_local 
             -session .candidate_traveled_axial ,
             )
-
-
-
-
 
 
 
@@ -4157,21 +4047,6 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             slowdown_distance =max (
             CHILD_APPROACH_SLOWDOWN_W_RATIO 
             *candidate_width ,
@@ -4181,21 +4056,6 @@ dt :float ,
             remaining_depth =(
             session .candidate_remaining_depth 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
             (
@@ -4276,13 +4136,6 @@ dt :float ,
                 return 
 
 
-
-
-
-
-
-
-
             drive_ratio =float (
             np .clip (
             remaining_depth 
@@ -4294,39 +4147,11 @@ dt :float ,
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
             axial_velocity =float (
             lidar_robot .velocity .dot (
             session .ingress_t 
             )
             )
-
-
-
-
-
-
-
-
-
-
 
             target_axial_speed =(
             3.0 
@@ -4337,22 +4162,6 @@ dt :float ,
             target_axial_speed 
             -axial_velocity 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
             existing_axial_acc =float (
             lidar_robot .acceleration .dot (
@@ -4373,10 +4182,6 @@ dt :float ,
             0.25 
             *physical .MAX_ACCELERATION 
             )
-
-
-
-
 
 
 
@@ -7014,6 +6819,15 @@ robots :Sequence [Any ],
         robot .integration_anchor_relative_lateral =None 
         robot .integration_anchor_follow_forward =None 
         robot .integration_anchor_follow_lateral =None 
+    junction =multi_dfs .current 
+    if (
+    junction is not None 
+    and junction .branch_phase in {
+    BranchPhase .PRESSURE_PUSH ,
+    BranchPhase .FLOW_BACKTRACK ,
+    }
+    ):
+        return 
     if getattr (physical ,"integration_anchor_breakout_active",False ):
         return 
     if physical .phase not in {
@@ -9374,7 +9188,7 @@ descriptor :Any ,
 
     mouth_half =0.5 *float (descriptor .observed_physical_width )
     wall_clearance =max (
-    3.0 *physical .ROBOT_RADIUS ,
+    2.80 *physical .ROBOT_RADIUS ,
     physical .ROBOT_RADIUS +0.50 ,
     )
     center_half =max (
@@ -16285,34 +16099,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                     ))
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
                     follow_force =pygame .Vector2 ()
 
                     if (
@@ -19858,19 +19644,51 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                 normal .normalize ()
                 )
 
+            (
+            blocker_frame_start ,
+            blocker_frame_end ,
+            )=_collision_other_frame_segment (
+            blocker ,
+            dt ,
+            )
+
+            blocker_total_movement =(
+            blocker_frame_end 
+            -blocker_frame_start 
+            )
+
+            # time_span is already the remaining fraction after the hit.
+            # Resolve the residual in the moving blocker's frame so a
+            # NORMAL contacted by a moving Shepherd inherits its normal
+            # displacement instead of treating the Shepherd as stationary.
+            blocker_remaining =(
+            blocker_total_movement 
+            *time_span 
+            )
+
+            relative_residual =(
+            residual 
+            -blocker_remaining 
+            )
+
             inward =float (
-            residual .dot (
+            relative_residual .dot (
             normal 
             )
             )
 
-            slide =residual .copy ()
+            relative_slide =relative_residual .copy ()
 
             if inward <0.0 :
-                slide -=(
+                relative_slide -=(
                 normal 
                 *inward 
                 )
+
+            slide =(
+            blocker_remaining 
+            +relative_slide 
+            )
 
 
 
@@ -25163,16 +24981,11 @@ physical :types .ModuleType ,
         )
         )
 
-        push_contact_compression =max (
-        0.0 ,
-        float (physical .ROBOT_RADIUS )
-        *float (
-        getattr (
-        physical ,
-        "integration_shepherd_contact_compression_ratio",
-        0.20 ,
-        )
-        ),
+        # Pack-coupled depth control is the primary anti-tunnel mechanism.
+        # This is only a final center-crossing emergency guard.
+        emergency_min_center_gap =max (
+        1.05 *float (physical .ROBOT_RADIUS ),
+        float (physical .EPSILON ),
         )
 
         def pair_step_is_safe (
@@ -25239,20 +25052,10 @@ physical :types .ModuleType ,
                 if not physical .is_walkable (candidate ,member .radius ):
                     return False 
 
-                # During return, NORMAL robots receive the Shepherd contact
-                # force, but remain non-penetrable physical discs.  Use the
-                # common group fraction so the whole rigid 3xN wall stops at
-                # the same contact boundary without distorting its shape.
-                if return_phase :
-                    for other in pushable_return_normals :
-                        if not pair_step_is_safe (
-                        member ,
-                        delta ,
-                        other ,
-                        fraction ,
-                        allowed_compression =push_contact_compression,
-                        ):
-                            return False 
+                # Return-phase NORMAL robots, including the movable LiDAR
+                # Anchor, are the piston body.  They are driven by Shepherd
+                # contact forces and pack-coupled rear-surface control, not
+                # used as per-disc rigid-wall feasibility blockers here.
 
                 for other in hard_external_robots :
                     if not pair_step_is_safe (
@@ -25263,19 +25066,23 @@ physical :types .ModuleType ,
                     ):
                         return False 
 
-                parent =getattr (member ,"comm_parent",None )
+                # A return piston may re-parent after the communication graph
+                # is rebuilt below.  Do not deadlock the whole rigid wall on
+                # one exploration-era parent edge at the hard range limit.
+                if not return_phase :
+                    parent =getattr (member ,"comm_parent",None )
 
-                if (
-                parent is not None 
-                and getattr (member ,"connected_to_base",False )
-                ):
-                    if getattr (parent ,"robot_id",None )in boundary_ids :
-                        parent_candidate =parent .position +delta 
-                    else :
-                        parent_candidate =parent .position 
+                    if (
+                    parent is not None 
+                    and getattr (member ,"connected_to_base",False )
+                    ):
+                        if getattr (parent ,"robot_id",None )in boundary_ids :
+                            parent_candidate =parent .position +delta 
+                        else :
+                            parent_candidate =parent .position 
 
-                    if candidate .distance_to (parent_candidate )>hard_limit :
-                        return False 
+                        if candidate .distance_to (parent_candidate )>hard_limit :
+                            return False 
 
             return True 
 
@@ -25341,7 +25148,7 @@ physical :types .ModuleType ,
             probe_delta =tangent *requested_delta *probe_fraction 
             walkable_blockers =[]
             hard_robot_blockers =[]
-            pushable_normal_contacts =[]
+            pushable_contact_diagnostics =[]
             comm_blockers =[]
 
             for member in members :
@@ -25365,14 +25172,24 @@ physical :types .ModuleType ,
                     )
 
                 for other in pushable_return_normals :
+                    other_radius =float (
+                    getattr (
+                    other ,"radius",physical .ROBOT_RADIUS
+                    )
+                    )
+                    allowed_emergency_compression =max (
+                    0.0 ,
+                    float (member .radius )+other_radius
+                    -emergency_min_center_gap ,
+                    )
                     if not pair_step_is_safe (
                     member ,
                     probe_delta ,
                     other ,
                     probe_fraction ,
-                    allowed_compression =push_contact_compression,
+                    allowed_compression =allowed_emergency_compression,
                     ):
-                        pushable_normal_contacts .append (
+                        pushable_contact_diagnostics .append (
                         (
                         member .robot_id ,
                         other .robot_id ,
@@ -25395,25 +25212,26 @@ physical :types .ModuleType ,
                         )
                         break 
 
-                parent =getattr (member ,"comm_parent",None )
-                if (
-                parent is not None 
-                and getattr (member ,"connected_to_base",False )
-                ):
-                    if getattr (parent ,"robot_id",None )in boundary_ids :
-                        parent_candidate =parent .position +probe_delta 
-                    else :
-                        parent_candidate =parent .position 
+                if not return_phase :
+                    parent =getattr (member ,"comm_parent",None )
+                    if (
+                    parent is not None 
+                    and getattr (member ,"connected_to_base",False )
+                    ):
+                        if getattr (parent ,"robot_id",None )in boundary_ids :
+                            parent_candidate =parent .position +probe_delta 
+                        else :
+                            parent_candidate =parent .position 
 
-                    parent_distance =candidate .distance_to (parent_candidate )
-                    if parent_distance >hard_limit :
-                        comm_blockers .append (
-                        (
-                        member .robot_id ,
-                        getattr (parent ,"robot_id",None ),
-                        round (parent_distance ,3 ),
-                        )
-                        )
+                        parent_distance =candidate .distance_to (parent_candidate )
+                        if parent_distance >hard_limit :
+                            comm_blockers .append (
+                            (
+                            member .robot_id ,
+                            getattr (parent ,"robot_id",None ),
+                            round (parent_distance ,3 ),
+                            )
+                            )
 
             print (
             "[CurrentRigidBlockReason] "
@@ -25428,9 +25246,10 @@ physical :types .ModuleType ,
             f"{lifecycle ['rigid_wall_blocker_requirement'] } "
             f"hard_robot={len (hard_robot_blockers )} "
             f"hard_robot_pairs={hard_robot_blockers [:5 ]} "
-            f"pushable_normal_contact="
-            f"{len (pushable_normal_contacts )} "
-            f"pushable_pairs={pushable_normal_contacts [:5 ]} "
+            f"pushable_contact_diag="
+            f"{len (pushable_contact_diagnostics )} "
+            f"pushable_contact_pairs="
+            f"{pushable_contact_diagnostics [:5 ]} "
             f"comm={len (comm_blockers )} "
             f"comm_pairs={comm_blockers [:5 ]} "
             f"hard_limit={hard_limit :.3f}"
@@ -25763,6 +25582,10 @@ physical :types .ModuleType ,
 
         contact_count =0 
 
+        return_axis =(
+        descriptor .local_return_direction .normalize ()
+        )
+
         for shepherd in shepherds :
 
             delta =(
@@ -25774,26 +25597,19 @@ physical :types .ModuleType ,
             delta .length_squared ()
             )
 
+            contact_radius =max (
+            float (robot .radius )
+            +float (shepherd .radius )
+            +0.05 *radius ,
+            shell_ratio *radius ,
+            )
+
             if distance_sq <=physical .EPSILON :
-
-                contact_normal =(
-                descriptor .local_return_direction .normalize ()
-                )
-
                 distance =0.0 
-
+                contact_normal =return_axis .copy ()
             else :
-
                 distance =math .sqrt (
                 distance_sq 
-                )
-
-                contact_radius =max (
-                float (robot .radius )
-                +float (shepherd .radius )
-                +0.05 *radius ,
-
-                shell_ratio *radius ,
                 )
 
                 if distance >=contact_radius :
@@ -25802,6 +25618,11 @@ physical :types .ModuleType ,
                 contact_normal =(
                 delta /distance 
                 )
+
+                # A numerical overlap must never turn a return piston force
+                # toward the dead-end side of the Shepherd wall.
+                if contact_normal .dot (return_axis )<=0.0 :
+                    contact_normal =return_axis .copy ()
 
             compression =max (
             0.0 ,
@@ -26053,20 +25874,6 @@ physical :types .ModuleType ,
             tangent *drive_force 
             +normal *lateral_force 
             )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -27066,6 +26873,21 @@ branch_uid :str ,
     "shepherd_shape_locked"
     ]=True 
 
+    # Begin physical return from the actually applied rigid-wall position,
+    # not from a Frontier target that may have been blocked earlier.
+    actual_return_depth =float (
+    lifecycle .get (
+    "rigid_applied_depth",
+    physical .integration_frontier_depth ,
+    )
+    )
+    physical .integration_frontier_depth =actual_return_depth
+    lifecycle ["backtrack_command_depth"]=actual_return_depth
+    lifecycle ["backtrack_pack_rear_depth"]=None
+    lifecycle ["backtrack_support_depth"]=None
+    lifecycle ["backtrack_support_count"]=0
+    lifecycle ["backtrack_lateral_coverage"]=0.0
+    lifecycle ["backtrack_mode"]="START"
 
 
     # Dead-end was confirmed by persistent forward LiDAR blockage.  Start
@@ -27077,6 +26899,12 @@ branch_uid :str ,
     BranchPhase .PRESSURE_PUSH
     )
 
+    # Keep the legacy physical authority synchronized with Multi-DFS while
+    # the same-ID Frontier wall is acting as the return piston.
+    physical .phase =(
+    physical .SimulationPhase .PRESSURE_PUSH
+    )
+
     physical .integration_child_dfs_phase =(
     "PRESSURE_PUSH"
     )
@@ -27084,6 +26912,24 @@ branch_uid :str ,
     physical .integration_child_flow_dwell =0.0
 
     disable_leading_anchor (physical )
+
+    perception =getattr (
+    physical ,
+    "integration_perception",
+    None ,
+    )
+
+    if perception is not None :
+        perception .anchor_fixed =False 
+        anchor =perception .leader 
+        anchor .is_fixed_anchor =False 
+        anchor .base_reserve =False 
+        if anchor .role not in {
+        "PEBBLE",
+        "JUNCTION_GUARD",
+        "SHEPHERD",
+        }:
+            anchor .role ="NORMAL"
 
     # Re-evaluate rigid Shepherd transport under PRESSURE_PUSH next frame.
     lifecycle ["rigid_cache_frame"]=-1
@@ -27325,6 +27171,11 @@ branch_uid :str ,
     physical .integration_child_dfs_phase =(
     "IDLE"
     )
+
+    physical .phase =(
+    physical .SimulationPhase .FORM_JUNCTION_GUARDS
+    )
+    physical .active_branch =None 
 
     disable_leading_anchor (
     physical 
@@ -27912,6 +27763,202 @@ dt :float ,
     )
 
 
+def current_branch_backtrack_support (
+physical :types .ModuleType ,
+robots :Sequence [Any ],
+branch_uid :str ,
+descriptor :Any ,
+lifecycle :dict [str ,Any ],
+)->dict [str ,Any ]:
+    """Measure full-width NORMAL support immediately ahead of this Shepherd.
+
+    This is a physical anti-tunnel measurement, not a saturation or phase gate.
+    It builds one rear-surface estimate per lateral lane of the frozen 3xN wall.
+    """
+
+    empty ={
+    "rear_depth":None,
+    "support_depth":None,
+    "support_count":0,
+    "coverage":0.0,
+    "broad_support":False,
+    "nearby_normal_count":0,
+    "minimum_axial_offset":0.0,
+    }
+
+    wall_ids =set (getattr (physical ,"integration_frontier_ids",set ()))
+    shepherds =[
+    robot for robot in robots
+    if (
+    robot .robot_id in wall_ids
+    and robot .role =="SHEPHERD"
+    and robot .shepherd_branch ==branch_uid
+    )
+    ]
+
+    if not shepherds :
+        return empty
+
+    offsets =lifecycle .get ("relative_offsets",{})
+    if not offsets :
+        return empty
+
+    axial_offsets =[
+    float (value [0 ])for value in offsets .values ()
+    ]
+    minimum_axial_offset =min (axial_offsets ,default =0.0)
+    applied_depth =float (
+    lifecycle .get (
+    "rigid_applied_depth",
+    physical .integration_frontier_depth ,
+    )
+    )
+    junction_face_depth =applied_depth +minimum_axial_offset
+
+    row_tolerance =max (
+    0.25 *float (physical .ROBOT_RADIUS ),
+    float (physical .EPSILON ),
+    )
+    face_row =[
+    shepherd for shepherd in shepherds
+    if abs (
+    float (offsets .get (shepherd .robot_id ,(0.0 ,0.0 ))[0 ])
+    -minimum_axial_offset
+    )<=row_tolerance
+    ]
+    if not face_row :
+        face_row =shepherds
+
+    tangent ,lateral_axis =physical .descriptor_local_basis (descriptor )
+    tangent =tangent .normalize ()
+    lateral_axis =lateral_axis .normalize ()
+    usable_half =max (
+    physical .local_physical_usable_half_width (descriptor ),
+    float (lifecycle .get ("usable_half_width",0.0)),
+    )
+    if usable_half <=physical .EPSILON :
+        return empty
+
+    cols =max (1 ,int (lifecycle .get ("cols",1)))
+    bin_count =max (5 ,cols)
+    contact_window =max (
+    float (physical .SHEPHERD_LOCAL_FLOW_DEPTH ),
+    6.0 *float (physical .ROBOT_RADIUS ),
+    )
+    face_tolerance =0.65 *float (physical .ROBOT_RADIUS )
+    lateral_limit =usable_half +float (physical .ROBOT_RADIUS )
+    samples_by_id :dict [int ,tuple [float ,float ]]={}
+    nearby_normal_ids :set [int ]=set ()
+
+    for shepherd in face_row :
+        shepherd_axial ,shepherd_lateral =offsets .get (
+        shepherd .robot_id ,(0.0 ,0.0)
+        )
+        observations =observe_local_neighbors (
+        shepherd ,
+        robots ,
+        tangent ,
+        lateral_axis =lateral_axis ,
+        max_range =physical .COMM_RANGE ,
+        predicate =lambda robot :(
+        robot .role =="NORMAL"
+        and not robot .base_reserve
+        and not bool (getattr (robot ,"is_fixed_anchor",False ))
+        ),
+        )
+
+        for observation in observations :
+            relative_axial =(
+            float (shepherd_axial )
+            +float (observation .relative_axial )
+            -minimum_axial_offset
+            )
+            relative_lateral =(
+            float (shepherd_lateral )
+            +float (observation .relative_lateral )
+            )
+
+            if (
+            relative_axial <=physical .ROBOT_RADIUS
+            and abs (relative_lateral)
+            <=usable_half +2.0 *physical .ROBOT_RADIUS
+            ):
+                nearby_normal_ids .add (observation .robot .robot_id)
+
+            if not (
+            -contact_window <=relative_axial <=face_tolerance
+            and abs (relative_lateral)<=lateral_limit
+            ):
+                continue
+
+            previous =samples_by_id .get (observation .robot .robot_id)
+            if previous is None or relative_axial >previous [0 ]:
+                samples_by_id [observation .robot .robot_id]=(
+                relative_axial ,relative_lateral
+                )
+
+    per_bin_depths :list [list [float ]]=[
+    []for _ in range (bin_count)
+    ]
+    for relative_axial ,relative_lateral in samples_by_id .values ():
+        u =(
+        relative_lateral +usable_half
+        )/max (2.0 *usable_half ,physical .EPSILON )
+        index =int (physical .clamp (u *bin_count ,0 ,bin_count -1))
+        per_bin_depths [index ].append (relative_axial)
+
+    occupied =[values for values in per_bin_depths if values]
+    coverage =len (occupied )/max (bin_count ,1)
+    base ={
+    "rear_depth":None,
+    "support_depth":None,
+    "support_count":0,
+    "coverage":coverage,
+    "broad_support":False,
+    "nearby_normal_count":len (nearby_normal_ids ),
+    "minimum_axial_offset":minimum_axial_offset,
+    }
+    if not occupied :
+        return base
+
+    lane_rears =[max (values )for values in occupied]
+    rear_relative =(
+    float (np .quantile (lane_rears ,0.90))
+    if len (lane_rears )>=5
+    else float (max (lane_rears ))
+    )
+    rear_depth =junction_face_depth +rear_relative
+    rear_band =max (
+    3.0 *physical .ROBOT_RADIUS ,
+    0.55 *physical .SAFE_RADIUS ,
+    )
+    support_count =sum (
+    1 for relative_axial ,_ in samples_by_id .values ()
+    if relative_axial >=rear_relative -rear_band
+    )
+    contact_center_gap =2.05 *physical .ROBOT_RADIUS
+    support_depth =(
+    rear_depth +contact_center_gap -minimum_axial_offset
+    )
+    minimum_support =max (
+    int (getattr (physical ,"FLOW_MIN_NORMAL_COUNT",8)),
+    int (math .ceil (cols *0.90)),
+    )
+    broad_support =(
+    coverage >=0.70
+    and support_count >=minimum_support
+    )
+    return {
+    "rear_depth":rear_depth,
+    "support_depth":support_depth,
+    "support_count":support_count,
+    "coverage":coverage,
+    "broad_support":broad_support,
+    "nearby_normal_count":len (nearby_normal_ids ),
+    "minimum_axial_offset":minimum_axial_offset,
+    }
+
+
 def update_current_shepherd_cycle (
 physical :types .ModuleType ,
 robots :Sequence [Any ],
@@ -28097,23 +28144,94 @@ dt :float ,
         physical .integration_child_flow_backtrack_speed 
         )
 
-    desired_depth =max (
-    original_guard_depth ,
-    current_depth 
-    -return_speed *dt ,
+    support =current_branch_backtrack_support (
+    physical ,robots ,branch_uid ,descriptor ,lifecycle
     )
+    rear_depth =support ["rear_depth"]
+    support_depth =support ["support_depth"]
+    support_count =int (support ["support_count"])
+    lateral_coverage =float (support ["coverage"])
+    broad_support =bool (support ["broad_support"])
+    nearby_normal_count =int (support ["nearby_normal_count"])
+    minimum_axial_offset =float (support ["minimum_axial_offset"])
 
-    # NORMAL observations are used below to measure established return flow.
-    # They are not a global stopping floor for the rigid 3xN Shepherd wall:
-    # the physical contact force and collision solver transmit piston pressure.
-    next_depth =max (
-    desired_depth ,
+    # Generate every target from the actual rigid-wall position.  This avoids
+    # accumulating an unreachable command while the physical piston is held.
+    max_forward_step =max (0.0 ,return_speed *dt )
+    proposed_command =max (
     original_guard_depth ,
+    current_depth -max_forward_step ,
     )
+    hard_contact_floor =None
 
-    physical .integration_frontier_depth =(
-    next_depth 
-    )
+    if broad_support and rear_depth is not None :
+        active_min_center_gap =max (
+        1.05 *physical .ROBOT_RADIUS ,
+        physical .ROBOT_RADIUS *float (
+        getattr (
+        physical ,
+        "integration_child_active_min_center_gap_ratio",
+        1.50 ,
+        )
+        ),
+        )
+        hard_contact_floor =max (
+        original_guard_depth ,
+        float (rear_depth )
+        +active_min_center_gap
+        -minimum_axial_offset ,
+        )
+
+        # The contact floor is an approach limit only.  Once the full-width
+        # pack is contacted, keep advancing the piston toward the Junction;
+        # otherwise the full-width contact would self-lock the Shepherd.
+        if hard_contact_floor <current_depth -physical .EPSILON :
+            next_depth =max (proposed_command ,hard_contact_floor )
+            backtrack_mode ="FULL_WIDTH_APPROACH"
+        else :
+            if branch_phase ==BranchPhase .PRESSURE_PUSH :
+                active_scale =0.35 
+                backtrack_mode =(
+                "ACTIVE_FULL_WIDTH_COMPRESSION_PUSH"
+                )
+            else :
+                active_scale =0.60 
+                backtrack_mode =(
+                "ACTIVE_FULL_WIDTH_FLOW_BACKTRACK"
+                )
+
+            active_step =max_forward_step *active_scale 
+            next_depth =max (
+            original_guard_depth ,
+            current_depth -active_step ,
+            )
+    elif rear_depth is not None :
+        # A narrow set of contacted lanes must not freeze the complete 3xN
+        # wall.  Individual emergency disc checks still prevent tunnelling.
+        partial_command =max (
+        original_guard_depth ,
+        current_depth -max_forward_step *0.35,
+        )
+        next_depth =partial_command
+        backtrack_mode ="ACTIVE_PARTIAL_PUSH"
+    elif nearby_normal_count >0 :
+        next_depth =max (
+        original_guard_depth ,
+        current_depth -max_forward_step *0.35,
+        )
+        backtrack_mode ="SEEK_PACK"
+    else :
+        next_depth =proposed_command
+        backtrack_mode ="RETURN_WITH_CLEAR_LOCAL_SPACE"
+
+    next_depth =max (original_guard_depth ,float (next_depth ))
+    physical .integration_frontier_depth =next_depth
+    lifecycle ["backtrack_command_depth"]=next_depth
+    lifecycle ["backtrack_pack_rear_depth"]=rear_depth
+    lifecycle ["backtrack_support_depth"]=support_depth
+    lifecycle ["backtrack_support_count"]=support_count
+    lifecycle ["backtrack_lateral_coverage"]=lateral_coverage
+    lifecycle ["backtrack_mode"]=backtrack_mode
 
 
 
@@ -28272,6 +28390,9 @@ dt :float ,
             )
             branch_phase =junction .branch_phase 
 
+            physical .phase =(
+            physical .SimulationPhase .FLOW_BACKTRACK
+            )
 
 
             physical .integration_child_dfs_phase =(
@@ -28349,8 +28470,15 @@ dt :float ,
         f"depth={current_depth :.3f}"
         f"->{next_depth :.3f} "
         f"original_guard_depth={original_guard_depth :.3f} "
-        f"normal_front="
-        f"{float (normal_front )if normal_front is not None else -1.0 :.3f} "
+        f"pack_rear="
+        f"{float (rear_depth )if rear_depth is not None else -1.0 :.3f} "
+        f"support_depth="
+        f"{float (support_depth )if support_depth is not None else -1.0 :.3f} "
+        f"support_count={support_count } "
+        f"coverage={lateral_coverage :.3f} "
+        f"hard_floor="
+        f"{float (hard_contact_floor )if hard_contact_floor is not None else -1.0 :.3f} "
+        f"mode={backtrack_mode } "
         f"branch_normals={len (branch_normals )} "
         f"moving_ratio={moving_ratio :.3f} "
         f"mean_return_speed={mean_return_speed :.3f}"
@@ -28446,6 +28574,191 @@ dt :float ,
     robots ,
     branch_uid ,
     )
+
+
+def resolve_current_return_contacts (
+physical :types .ModuleType ,
+robots :Sequence [Any ],
+dt :float ,
+iterations :int =8,
+)->None :
+    """Coupled non-penetration projection for the kinematic return piston.
+
+    Shepherds remain a rigid kinematic wall.  Movable NORMAL robots (including
+    the released LiDAR Anchor) are projected as one packed body after their
+    individual updates, so piston pressure propagates through adjacent layers
+    without allowing a NORMAL to remain on the dead-end side of the wall.
+    """
+    junction =multi_dfs .current 
+    if (
+    junction is None 
+    or junction .branch_phase not in {
+    BranchPhase .PRESSURE_PUSH ,
+    BranchPhase .FLOW_BACKTRACK ,
+    }
+    ):
+        return 
+
+    branch_uid =junction .active_branch_uid 
+    descriptor =(
+    physical .branch_descriptors_by_uid .get (branch_uid )
+    if branch_uid is not None else None 
+    )
+    if descriptor is None :
+        return 
+
+    shepherd_ids =set (getattr (physical ,"integration_frontier_ids",set ()))
+    shepherds =[
+    robot for robot in robots 
+    if (
+    robot .robot_id in shepherd_ids 
+    and robot .role =="SHEPHERD"
+    and robot .shepherd_branch ==branch_uid 
+    )
+    ]
+    movable_normals =[
+    robot for robot in robots 
+    if (
+    robot .role =="NORMAL"
+    and not robot .base_reserve 
+    and not bool (getattr (robot ,"is_fixed_anchor",False ))
+    )
+    ]
+    if not shepherds or not movable_normals :
+        return 
+
+    return_axis =descriptor .local_return_direction .normalize ()
+    _,lateral_axis =physical .descriptor_local_basis (descriptor )
+    lateral_axis =lateral_axis .normalize ()
+    radius =float (physical .ROBOT_RADIUS )
+    piston_center_gap =1.95 *radius 
+    recovery_back_band =4.0 *radius 
+    maximum_projection_step =0.35 *radius 
+    frame_start_by_id =getattr (
+    physical ,"integration_collision_frame_start_by_id",{}
+    )
+    corrections =0 
+    max_correction =0.0 
+
+    for _ in range (iterations ):
+        piston_face =max (
+        float (shepherd .position .dot (return_axis ))
+        for shepherd in shepherds 
+        )
+        shepherd_laterals =[
+        float (shepherd .position .dot (lateral_axis ))
+        for shepherd in shepherds 
+        ]
+        lateral_min =min (shepherd_laterals )-radius 
+        lateral_max =max (shepherd_laterals )+radius 
+        required_normal_axial =piston_face +piston_center_gap 
+
+        # One-sided piston constraint: projected bodies must stay Junction-side
+        # of the active Shepherd face, but remote unrelated robots are untouched.
+        for robot in movable_normals :
+            lateral_position =float (robot .position .dot (lateral_axis ))
+            if not lateral_min -radius <=lateral_position <=lateral_max +radius :
+                continue 
+            axial_position =float (robot .position .dot (return_axis ))
+            if axial_position <piston_face -recovery_back_band :
+                continue 
+            penetration =required_normal_axial -axial_position 
+            if penetration <=0.0 :
+                continue 
+            correction =min (penetration ,maximum_projection_step )
+            candidate =robot .position +return_axis *correction 
+            if physical .is_walkable (candidate ,robot .radius ):
+                robot .position =candidate 
+                corrections +=1 
+                max_correction =max (max_correction ,correction )
+
+        # Iteratively propagate that correction through the packed NORMAL body.
+        cell_size =max (2.0 *radius ,physical .EPSILON )
+        cells :dict [tuple [int,int],list [Any ]]={}
+        for robot in movable_normals :
+            key =(
+            int (math .floor (robot .position .x /cell_size )),
+            int (math .floor (robot .position .y /cell_size )),
+            )
+            cells .setdefault (key,[]).append (robot )
+
+        checked_pairs :set [tuple [int,int]]=set ()
+        for (cell_x,cell_y),members in cells .items ():
+            candidates =[
+            candidate for dx in (-1,0,1) for dy in (-1,0,1)
+            for candidate in cells .get ((cell_x +dx,cell_y +dy),[])
+            ]
+            for robot_a in members :
+                for robot_b in candidates :
+                    if robot_a is robot_b :
+                        continue 
+                    pair =(
+                    min (robot_a .robot_id,robot_b .robot_id),
+                    max (robot_a .robot_id,robot_b .robot_id),
+                    )
+                    if pair in checked_pairs :
+                        continue 
+                    checked_pairs .add (pair)
+                    delta =robot_b .position -robot_a .position 
+                    distance_sq =delta .length_squared ()
+                    minimum_distance =float (robot_a .radius )+float (robot_b .radius )
+                    if distance_sq >=minimum_distance *minimum_distance :
+                        continue 
+                    if distance_sq <=physical .EPSILON :
+                        direction =lateral_axis .copy ()
+                        if robot_a .robot_id >robot_b .robot_id :
+                            direction *=-1.0 
+                        distance =0.0 
+                    else :
+                        distance =math .sqrt (distance_sq)
+                        direction =delta /distance 
+                    overlap =minimum_distance -distance 
+                    if overlap <=0.0 :
+                        continue 
+                    half =0.5 *overlap 
+                    candidate_a =robot_a .position -direction *half 
+                    candidate_b =robot_b .position +direction *half 
+                    a_ok =physical .is_walkable (candidate_a,robot_a .radius )
+                    b_ok =physical .is_walkable (candidate_b,robot_b .radius )
+                    applied =0.0 
+                    if a_ok and b_ok :
+                        robot_a .position =candidate_a 
+                        robot_b .position =candidate_b 
+                        applied =half 
+                    elif a_ok :
+                        candidate_a =robot_a .position -direction *overlap 
+                        if physical .is_walkable (candidate_a,robot_a .radius ):
+                            robot_a .position =candidate_a 
+                            applied =overlap 
+                    elif b_ok :
+                        candidate_b =robot_b .position +direction *overlap 
+                        if physical .is_walkable (candidate_b,robot_b .radius ):
+                            robot_b .position =candidate_b 
+                            applied =overlap 
+                    if applied >0.0 :
+                        corrections +=1 
+                        max_correction =max (max_correction ,applied )
+
+    # Projection is actual motion; expose it to the backflow gate.
+    for robot in movable_normals :
+        frame_start =frame_start_by_id .get (robot .robot_id)
+        if frame_start is None :
+            continue 
+        actual_velocity =(
+        robot .position -pygame .Vector2 (frame_start )
+        )/max (dt,physical .EPSILON )
+        robot .velocity =actual_velocity .copy ()
+        robot .observed_velocity =actual_velocity .copy ()
+
+    frame =int (getattr (physical ,"integration_frame",-1 ))
+    if frame %10 ==0 :
+        print (
+        "[ReturnContactSolve] "
+        f"frame={frame } branch={branch_uid } "
+        f"phase={junction .branch_phase .name } iterations={iterations } "
+        f"corrections={corrections } max_correction={max_correction :.3f} "
+        f"shepherds={len (shepherds )} movable_normals={len (movable_normals )}"
+        )
 
 
 def update_current_frontier_exploration (
@@ -28887,7 +29200,7 @@ dt :float ,
     f"runtime={runtime_kind }"
     )
 
-
+# 반복되는 브랜치 탐색 공통 사이클
 def update_current_branch_cycle (
 physical :types .ModuleType ,
 perception :AdaptivePerception ,
@@ -29415,7 +29728,40 @@ def main (argv :Sequence [str ]|None =None )->int :
             "samples":[],
             }
 
-            for robot in robots :
+            junction_for_update =multi_dfs .current 
+
+            return_update_phase =bool (
+            junction_for_update is not None 
+            and junction_for_update .branch_phase in {
+            BranchPhase .PRESSURE_PUSH ,
+            BranchPhase .FLOW_BACKTRACK ,
+            }
+            )
+
+            if return_update_phase :
+                rigid_return_ids =set (
+                getattr (
+                physical ,
+                "integration_frontier_ids",
+                set (),
+                )
+                )
+
+                robot_update_order =sorted (
+                robots ,
+                key =lambda robot :(
+                0 
+                if (
+                robot .robot_id in rigid_return_ids 
+                and robot .role =="SHEPHERD"
+                )
+                else 1 
+                ),
+                )
+            else :
+                robot_update_order =robots 
+
+            for robot in robot_update_order :
                 if (
                 perception .anchor_fixed 
                 and robot is perception .leader 
@@ -29632,6 +29978,16 @@ def main (argv :Sequence [str ]|None =None )->int :
                     displacement ,
                     )
 
+            # Individual motion limits have run.  Couple the moving Shepherd
+            # piston and the complete movable NORMAL pack once per frame.
+            if return_update_phase :
+                resolve_current_return_contacts (
+                physical ,
+                robots ,
+                dt ,
+                iterations =8,
+                )
+
             collision_stats =getattr (
             physical ,
             "integration_universal_collision_stats",
@@ -29660,7 +30016,10 @@ def main (argv :Sequence [str ]|None =None )->int :
 
 
 
-            if not final_return_control_active :
+            if (
+            not final_return_control_active 
+            and not return_update_phase
+            ):
 
                 enforce_anchor_fan_no_overtake (
                 physical ,
