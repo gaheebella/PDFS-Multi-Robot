@@ -120,7 +120,6 @@ JUNCTION_ARRIVAL_RATIO_THRESHOLD =0.45
 
 # Anchor와 NORMAL swarm이 Junction 접근 중 공통으로 사용하는 전진 속도
 INITIAL_FORWARD_SPEED = 20.0
-SPH_EQUILIBRIUM_SPACING = 4.8
 LATERAL_BASELINE_SAMPLES = 10 
 
 LATERAL_RANGE_JUMP_THRESHOLD =2.0 *TAU 
@@ -4403,8 +4402,6 @@ dt :float ,
                 f"{session .candidate_traveled_axial :.2f} "
                 f"remaining="
                 f"{remaining_depth :.2f} "
-                f"stop_tol="
-                f"{stop_tolerance :.2f} "
                 f"sph_axial_removed="
                 f"{existing_axial_acc :.2f} "
                 f"axial_v="
@@ -5705,6 +5702,9 @@ physical :types .ModuleType ,
         !=physical .SimulationPhase .MOVE_TO_JUNCTION 
         ):
             return original_route_force (robot )
+
+        if getattr (robot ,"is_lidar_robot",False ):
+            return pygame .Vector2 ()
 
         if robot .role in {
         "PEBBLE",
@@ -7351,160 +7351,143 @@ dt :float ,
         f"half_width={yield_half_width :.2f}"
         )
 
-def apply_uniform_initial_forward_drive(
-    physical: types.ModuleType,
-    perception: AdaptivePerception,
-    robots: Sequence[Any],
-) -> None:
-    """
-    Before Physical-DFS handoff, Anchor and NORMAL robots
-    move with the same nominal forward speed.
-
-    The Anchor is excluded once it is fixed at the
-    detected Junction entrance.
-    """
-
-    if perception.handoff_complete:
-        return
-
-    if perception.state not in {
-        PerceptionState.MOVING,
-        PerceptionState.JUNCTION_APPROACH,
-        PerceptionState.FIXED_ACCUMULATING,
-        PerceptionState.BRANCHES_READY,
-    }:
-        return
-
-    session = multi_dfs.child_session
-
+def control_initial_mobile_anchor (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+robots :Sequence [Any ],
+)->None :
+    """Control only the Root BASE-to-J0 LiDAR Anchor."""
     if (
-        session is not None
-        and session.ingress_t.length_squared() > physical.EPSILON
+    physical .phase 
+    !=physical .SimulationPhase .MOVE_TO_JUNCTION 
     ):
-        forward = session.ingress_t.normalize()
-    else:
-        forward = _body_local_unit(
-            perception,
-            0.0,
-        ).normalize()
+        return 
+    if perception .handoff_complete :
+        return 
 
-    anchor = perception.leader
+    anchor =perception .leader 
+    if perception .anchor_fixed :
+        return 
+    lidar_frame =perception .last_frame 
+    if lidar_frame is None :
+        return 
 
-    kp = 5.0
-    max_drive_accel = 0.10 * physical.MAX_ACCELERATION
-
-    for robot in robots:
-
-        # Anchor: Junction entrance에 정지하기 전까지만 전진 제어
-        if robot is anchor:
-            if perception.anchor_fixed:
-                continue
-
-        # 나머지는 NORMAL만 전진 제어
-        elif robot.role != "NORMAL":
-            continue
-
-        if robot.base_reserve and robot is not anchor:
-            continue
-
-        forward_speed = float(
-            robot.velocity.dot(forward)
-        )
-
-        speed_error = (
-            INITIAL_FORWARD_SPEED
-            - forward_speed
-        )
-
-        drive_accel = float(
-            np.clip(
-                kp * speed_error,
-                -max_drive_accel,
-                +max_drive_accel,
-            )
-        )
-
-        robot.acceleration += (
-            forward * drive_accel
-        )   
-
-#Anchor 와 NORMAL 로봇들의 공통 초기 속도
-def apply_uniform_initial_forward_speed(
-    physical: types.ModuleType,
-    perception: AdaptivePerception,
-    robots: Sequence[Any],
-) -> None:
-
-    if perception.handoff_complete:
-        return
-
-    if perception.state not in {
-        PerceptionState.MOVING,
-        PerceptionState.JUNCTION_APPROACH,
-        PerceptionState.FIXED_ACCUMULATING,
-        PerceptionState.BRANCHES_READY,
-    }:
-        return
-
-    session = multi_dfs.child_session
-
+    forward =_body_local_unit (perception ,0.0 )
+    left_axis =_body_local_unit (perception ,-90.0 )
     if (
-        session is not None
-        and session.ingress_t.length_squared() > physical.EPSILON
+    forward .length_squared ()<=physical .EPSILON 
+    or left_axis .length_squared ()<=physical .EPSILON 
     ):
-        forward = session.ingress_t.normalize()
-    else:
-        forward = _body_local_unit(
-            perception,
-            0.0,
-        ).normalize()
+        return 
+    forward =forward .normalize ()
+    left_axis =left_axis .normalize ()
 
-    anchor = perception.leader
+    observations =observe_local_neighbors (
+    anchor ,
+    robots ,
+    forward ,
+    lateral_axis =left_axis ,
+    max_range =0.90 *physical .COMM_RANGE ,
+    predicate =lambda robot :(
+    robot is not anchor 
+    and robot .role =="NORMAL"
+    and not robot .base_reserve 
+    ),
+    )
+    lateral_band =max (
+    1.5 *physical .SMOOTHING_LENGTH ,
+    3.0 *physical .SAFE_RADIUS ,
+    )
+    observations =[
+    observation 
+    for observation in observations 
+    if abs (observation .relative_lateral )<=lateral_band 
+    ]
 
-    for robot in robots:
+    target_gap =float (physical .integration_anchor_target_gap )
+    if observations :
+        front_relative =max (
+        observation .relative_axial 
+        for observation in observations 
+        )
+        front_cohort =[
+        observation .robot 
+        for observation in observations 
+        if observation .relative_axial >=(
+        front_relative -2.0 *physical .GRID_ROW_SPACING 
+        )
+        ]
+        current_gap =-float (front_relative )
+        swarm_front_speed =float (
+        np .median (
+        [robot .velocity .dot (forward )for robot in front_cohort ]
+        )
+        )
+        target_speed =(
+        swarm_front_speed +3.0 *(target_gap -current_gap )
+        )
+    else :
+        current_gap =float ("inf")
+        swarm_front_speed =0.0 
+        target_speed =0.0 
 
-        # Guard / Frontier / Shepherd / Relay는 이 제어 대상이 아님
-        if robot is not anchor and robot.role != "NORMAL":
-            continue
+    root_cruise_speed =18.0 *ROBOT_MOTION_SPEED_SCALE 
+    target_speed =float (np .clip (target_speed ,0.0 ,root_cruise_speed ))
+    if perception .state ==PerceptionState .JUNCTION_APPROACH :
+        target_speed =min (target_speed ,0.85 *root_cruise_speed )
 
-        # Junction 입구에 도착하여 정지한 Anchor는 건드리지 않음
-        if robot is anchor and perception.anchor_fixed:
-            continue
+    anchor_forward_speed =float (anchor .velocity .dot (forward ))
+    longitudinal_accel =float (
+    np .clip (
+    6.0 *(target_speed -anchor_forward_speed ),
+    -0.35 *physical .MAX_ACCELERATION ,
+    +0.35 *physical .MAX_ACCELERATION ,
+    )
+    )
 
-        if robot.base_reserve and robot is not anchor:
-            continue
-
-        # 기존 velocity를 전진 성분 + 횡방향 성분으로 분해
-        forward_speed = float(
-            robot.velocity.dot(forward)
+    left_range =_range_at_local_angle (lidar_frame ,-90.0 )
+    right_range =_range_at_local_angle (lidar_frame ,+90.0 )
+    corridor_acquired =(
+    left_range <0.98 *MAX_RANGE 
+    and right_range <0.98 *MAX_RANGE 
+    )
+    lateral_speed =float (anchor .velocity .dot (left_axis ))
+    if corridor_acquired :
+        center_error =left_range -right_range 
+        lateral_accel =float (
+        np .clip (
+        4.5 *center_error -3.0 *lateral_speed ,
+        -0.30 *physical .MAX_ACCELERATION ,
+        +0.30 *physical .MAX_ACCELERATION ,
+        )
+        )
+    else :
+        center_error =0.0 
+        lateral_accel =float (
+        np .clip (
+        -2.5 *lateral_speed ,
+        -0.15 *physical .MAX_ACCELERATION ,
+        +0.15 *physical .MAX_ACCELERATION ,
+        )
         )
 
-        lateral_velocity = (
-            robot.velocity
-            - forward * forward_speed
+    anchor .acceleration .update (0.0 ,0.0 )
+    anchor .acceleration +=forward *longitudinal_accel 
+    anchor .acceleration +=left_axis *lateral_accel 
+
+    if physical .integration_frame %10 ==0 :
+        print (
+        "[InitialMobileAnchor] "
+        f"frame={physical .integration_frame } "
+        f"id={anchor .robot_id } "
+        f"gap={current_gap :.2f} "
+        f"target_gap={target_gap :.2f} "
+        f"swarm_front_speed={swarm_front_speed :.2f} "
+        f"anchor_speed={anchor_forward_speed :.2f} "
+        f"target_speed={target_speed :.2f} "
+        f"center_error={center_error :.2f}"
         )
 
-        # 전진 성분만 모든 로봇에 동일하게 설정
-        # 횡방향 SPH 움직임은 그대로 허용
-        robot.velocity = (
-            lateral_velocity
-            + forward * INITIAL_FORWARD_SPEED
-        )
-
-        # 다른 force가 전진축 속도를 계속 변화시키지 못하도록
-        # 전진축 acceleration만 제거
-        forward_acceleration = float(
-            robot.acceleration.dot(forward)
-        )
-
-        robot.acceleration -= (
-            forward * forward_acceleration
-        )
-
-        if hasattr(robot, "commanded_velocity"):
-            robot.commanded_velocity = (
-                robot.velocity.copy()
-            )
 
 def constrain_normal_behind_anchor (
 physical :types .ModuleType ,
@@ -7514,6 +7497,11 @@ before_update :pygame .Vector2 ,
 proposed_position :pygame .Vector2 ,
 )->pygame .Vector2 :
     """Cancel only this frame's pre-stop NORMAL Anchor crossing."""
+    if (
+    physical .phase ==physical .SimulationPhase .MOVE_TO_JUNCTION 
+    and not perception .handoff_complete 
+    ):
+        return proposed_position 
     if perception .anchor_fixed :
         return proposed_position 
     anchor =perception .leader 
@@ -7553,10 +7541,7 @@ dt :float ,
     if perception .anchor_fixed :
         return 
     anchor =perception .leader 
-    root_entry_active =(
-    physical .phase ==physical .SimulationPhase .MOVE_TO_JUNCTION 
-    and not perception .handoff_complete 
-    )
+    root_entry_active =False 
     session =multi_dfs .child_session 
     child_entry_active =(
     multi_dfs .child_probe_active 
@@ -11744,30 +11729,81 @@ robots :Sequence [Any ],
 
 
 
-        occupied_slots ={
-        int (robot .integration_guard_slot_index )
-        for robot in robots 
-        if robot .robot_id in geometry .selected_ids 
-        and getattr (robot ,"integration_guard_slot_index",None )is not None 
-        }
+        occupied_by_slot ={}
+        for robot in robots :
+            if robot .robot_id not in geometry .selected_ids :
+                continue 
+            slot_index =getattr (
+            robot ,
+            "integration_guard_slot_index",
+            None ,
+            )
+            if slot_index is None :
+                continue 
+            occupied_by_slot [int (slot_index )]=robot 
 
-        column_priority =build_edge_sealing_slot_order (
-        geometry .columns 
-        )
+        occupied_slots =set (occupied_by_slot .keys ())
+        row_release_settled_ratio =0.90 
+        active_layer =geometry .layers -1 
 
-        slot_priority =[
-        layer *geometry .columns +column 
-        for layer in reversed (
-        range (geometry .layers )
-        )
-        for column in column_priority 
-        ]
+        while active_layer >=0 :
+            layer_start =active_layer *geometry .columns 
+            layer_slot_indices =list (
+            range (
+            layer_start ,
+            layer_start +geometry .columns ,
+            )
+            )
+            layer_robots =[
+            occupied_by_slot .get (slot_index )
+            for slot_index in layer_slot_indices 
+            ]
+            layer_fully_assigned =all (
+            robot is not None 
+            for robot in layer_robots 
+            )
+            if not layer_fully_assigned :
+                break 
 
-        empty_slots =[
-        slot_index 
-        for slot_index in slot_priority 
-        if slot_index not in occupied_slots 
-        ]
+            settled_count =0 
+            for robot in layer_robots :
+                final_anchor =getattr (
+                robot ,
+                "integration_guard_final_anchor",
+                None ,
+                )
+                if final_anchor is None :
+                    continue 
+                if (
+                robot .position .distance_to (final_anchor )
+                <=physical .JUNCTION_GUARD_POSITION_TOLERANCE 
+                ):
+                    settled_count +=1 
+
+            settled_ratio =settled_count /max (len (layer_slot_indices ),1 )
+            if settled_ratio <row_release_settled_ratio :
+                break 
+            active_layer -=1 
+
+        if active_layer <0 :
+            empty_slots =[]
+        else :
+            column_priority =list (range (geometry .columns ))
+            empty_slots =[
+            active_layer *geometry .columns +column 
+            for column in column_priority 
+            if active_layer *geometry .columns +column not in occupied_slots 
+            ]
+
+        if frame %20 ==0 and active_layer >=0 :
+            print (
+            "[GuardRowStage] "
+            f"uid={geometry .provisional_uid } "
+            f"active_layer={active_layer } "
+            "order=DEEP_TO_JUNCTION "
+            f"filled={sum (slot in occupied_slots for slot in range (active_layer *geometry .columns ,(active_layer +1 )*geometry .columns ))}/"
+            f"{geometry .columns }"
+            )
 
 
 
@@ -12149,7 +12185,7 @@ robots :Sequence [Any ],
         and maximum_internal_gap 
         <=physical .FRONTIER_LINE_MAX_INTERNAL_GAP 
         )
-        if structurally_sealed and settled_ratio >=PROVISIONAL_WALL_SETTLED_RATIO :
+        if structurally_sealed :
             status ["wall_ready_dwell"]=min (
             float (status .get ("wall_ready_dwell",0.0 ))+
             float (getattr (physical ,"NORMAL_PHYSICS_MAX_DT",1.0 /60.0 )),
@@ -12172,12 +12208,11 @@ robots :Sequence [Any ],
         "ready":ready ,
         })
         reasons =[]
-        if settled_ratio <PROVISIONAL_WALL_SETTLED_RATIO :reasons .append ("settled_ratio")
         if complete_rows !=geometry .layers :reasons .append ("complete_rows")
         if minimum_span_ratio <physical .FRONTIER_LINE_MIN_SPAN_RATIO :reasons .append ("span_ratio")
         if maximum_edge_gap >physical .FRONTIER_LINE_MAX_EDGE_GAP :reasons .append ("edge_gap")
         if maximum_internal_gap >physical .FRONTIER_LINE_MAX_INTERNAL_GAP :reasons .append ("internal_gap")
-        if structurally_sealed and settled_ratio >=PROVISIONAL_WALL_SETTLED_RATIO and not ready :
+        if structurally_sealed and not ready :
             reasons .append ("stable_dwell")
         if getattr (physical ,"integration_frame",0 )%10 ==0 or ready :
             print (f"[WallReadyBlocker] uid={geometry .provisional_uid } guard_count={len (guards )} expected={len (geometry .slots )} settled={settled }/{len (guards )} settled_ratio={settled_ratio :.3f} complete_rows={complete_rows }/{geometry .layers } expected_span={expected_span_max :.3f} actual_span={actual_span_max :.3f} span_ratio={minimum_span_ratio :.3f} left_edge_gap={left_edge_gap_max :.3f} right_edge_gap={right_edge_gap_max :.3f} max_edge_gap={maximum_edge_gap :.3f} max_internal_gap={maximum_internal_gap :.3f} structurally_sealed={structurally_sealed } stable_dwell={status ['wall_ready_dwell']:.3f} ready={ready } blocking_reasons={reasons }")
@@ -12344,7 +12379,6 @@ def install_thick_wall_readiness_audit (physical :types .ModuleType )->None :
             and columns >=physical .JUNCTION_GUARD_MIN_COUNT 
             and len (guards )>=rows *columns 
             and complete_rows ==rows 
-            and branch_stats ["settled_ratio"]>=PROVISIONAL_WALL_SETTLED_RATIO 
             and minimum_span_ratio 
             >=physical .FRONTIER_LINE_MIN_SPAN_RATIO 
             and maximum_edge_gap 
@@ -22773,7 +22807,7 @@ def log_wall_ready_blockers (physical :types .ModuleType ,perception :AdaptivePe
         status =physical .integration_wall_status .get (geometry .provisional_uid ,{})
         guards =[r for r in robots if r .robot_id in geometry .selected_ids ]
         complete =sum (sum (1 for r in guards if r .junction_guard_layer ==layer )>=geometry .columns for layer in range (geometry .layers ))
-        checks =[("settled_ratio",float (status .get ("settled_ratio",0.0 ))>=PROVISIONAL_WALL_SETTLED_RATIO ),("span_ratio",float (status .get ("min_span_ratio",0.0 ))>=float (physical .FRONTIER_LINE_MIN_SPAN_RATIO )),("edge_gap",float (status .get ("max_edge_gap",float ("inf")))<=float (physical .FRONTIER_LINE_MAX_EDGE_GAP )),("internal_gap",float (status .get ("max_internal_gap",float ("inf")))<=float (physical .FRONTIER_LINE_MAX_INTERNAL_GAP )),("slots_walkable",int (status .get ("slots_walkable",0 ))>=len (geometry .slots )),("complete_rows",complete ==geometry .layers )]
+        checks =[("span_ratio",float (status .get ("min_span_ratio",0.0 ))>=float (physical .FRONTIER_LINE_MIN_SPAN_RATIO )),("edge_gap",float (status .get ("max_edge_gap",float ("inf")))<=float (physical .FRONTIER_LINE_MAX_EDGE_GAP )),("internal_gap",float (status .get ("max_internal_gap",float ("inf")))<=float (physical .FRONTIER_LINE_MAX_INTERNAL_GAP )),("slots_walkable",int (status .get ("slots_walkable",0 ))>=len (geometry .slots )),("complete_rows",complete ==geometry .layers )]
         reasons =[name for name ,ok in checks if not ok ]
         print (f"[WallReadyBlocker] branch={geometry .local_branch_key or geometry .provisional_uid } guard_count={len (guards )} expected={len (geometry .slots )} rows={geometry .layers } columns={geometry .columns } complete_rows={complete } settled_ratio={status .get ('settled_ratio',0.0 ):.3f} min_span_ratio={status .get ('min_span_ratio',0.0 ):.3f} max_edge_gap={status .get ('max_edge_gap',float ('inf')):.3f} max_internal_gap={status .get ('max_internal_gap',float ('inf')):.3f} slots_walkable={status .get ('slots_walkable',0 )} ready={bool (status .get ('ready',False ))} blocking_reasons={reasons }")
 
@@ -24516,11 +24550,9 @@ robots :Sequence [Any ],
 def initialize_deployment_fields(
     physical: types.ModuleType,
     robots: Sequence[Any],
-):
-    audit = center_initial_grid_formation(
-        physical,
-        robots,
-    )
+)->dict[str, float | int | bool]:
+    # Keep the original single-junction grid exactly; NORMAL positions are not
+    # repacked for the Multi-Junction deployment.
 
     for robot in robots:
         robot.body_yaw = -0.5 * math.pi
@@ -24528,22 +24560,75 @@ def initialize_deployment_fields(
         robot.heading_parent_id = None
         robot.heading_hop = 0
 
-        # All robots start with the same forward speed.
-        robot.velocity.update(
-            0.0,
-            -INITIAL_FORWARD_SPEED,
+    anchor =next (
+    (
+    robot 
+    for robot in robots 
+    if robot .robot_id ==LIDAR_ROBOT_ID 
+    ),
+    None ,
+    )
+    if anchor is None :
+        raise RuntimeError (
+        f"LiDAR Anchor {LIDAR_ROBOT_ID} not found"
         )
 
-        robot.acceleration.update(0.0, 0.0)
-        robot.filtered_acceleration.update(0.0, 0.0)
+    anchor .is_lidar_robot =True 
+    anchor .is_fixed_anchor =False 
+    anchor .base_reserve =False 
 
-        if hasattr(robot, "commanded_velocity"):
-            robot.commanded_velocity.update(
-                0.0,
-                -INITIAL_FORWARD_SPEED,
-            )
+    normals =[
+    robot 
+    for robot in robots 
+    if robot is not anchor 
+    ]
+    front_y =min (robot .position .y for robot in normals )
+    front_row =[
+    robot 
+    for robot in normals 
+    if abs (robot .position .y -front_y )<=0.5 *physical .GRID_ROW_SPACING 
+    ]
 
-    return audit
+    target_gap =float (physical .integration_anchor_target_gap )
+    anchor_position =pygame .Vector2 (
+    physical .center_x ,
+    front_y -target_gap ,
+    )
+    if not physical .is_walkable (anchor_position ,anchor .radius ):
+        raise RuntimeError (
+        "Initial front-center Anchor position is not walkable: "
+        f"{anchor_position}"
+        )
+
+    anchor .position .update (anchor_position .x ,anchor_position .y )
+    anchor .previous_position =anchor .position .copy ()
+    anchor .velocity .update (0.0 ,0.0 )
+    anchor .acceleration .update (0.0 ,0.0 )
+    anchor .filtered_acceleration .update (0.0 ,0.0 )
+
+    if hasattr (anchor ,"commanded_velocity"):
+        anchor .commanded_velocity .update (0.0 ,0.0 )
+    if hasattr (anchor ,"observed_velocity"):
+        anchor .observed_velocity .update (0.0 ,0.0 )
+
+    print (
+    "[InitialGridPreserved] "
+    f"robots={len (robots )} "
+    f"anchor_id={anchor .robot_id } "
+    f"front_row={len (front_row )} "
+    f"anchor=({anchor .position .x :.2f},"
+    f"{anchor .position .y :.2f}) "
+    f"target_gap={target_gap :.2f} "
+    "normal_repack=False"
+    )
+
+    return {
+    "previous_front_count":len (front_row ),
+    "previous_center_robot":True ,
+    "front_count":len (front_row ),
+    "corridor_center_x":float (physical .center_x ),
+    "front_y":float (front_y ),
+    }
 
 
 
@@ -24567,7 +24652,7 @@ def refresh_centered_deployment_physics(
     # The initial grid is intentionally denser than the desired SPH equilibrium.
     reference_density = (
         physical.compute_reference_density_from_spacing(
-            SPH_EQUILIBRIUM_SPACING,
+            physical.REFERENCE_EQUILIBRIUM_SPACING,
             physical.SMOOTHING_LENGTH,
         )
     )
@@ -25046,7 +25131,21 @@ physical :types .ModuleType ,
                 candidate =member .position +probe_delta 
 
                 if not physical .is_walkable (candidate ,member .radius ):
-                    walkable_blockers .append (member .robot_id )
+                    walkable_blockers .append (
+                    (
+                    member .robot_id ,
+                    getattr (member ,"integration_guard_slot_index",-1 ),
+                    getattr (member ,"junction_guard_layer",-1 ),
+                    round (member .position .x ,3 ),
+                    round (member .position .y ,3 ),
+                    round (candidate .x ,3 ),
+                    round (candidate .y ,3 ),
+                    physical .is_walkable (
+                    member .position ,
+                    member .radius ,
+                    ),
+                    )
+                    )
 
                 for other in external_robots :
                     if not pair_step_is_safe (
@@ -29275,13 +29374,6 @@ def main (argv :Sequence [str ]|None =None )->int :
 
 
 
-            physical .compute_sph_forces (
-            robots ,
-            physics_grid ,
-            spatial_grid ,
-            dt ,
-            )
-
             physical.compute_sph_forces(
                 robots,
                 physics_grid,
@@ -29289,18 +29381,10 @@ def main (argv :Sequence [str ]|None =None )->int :
                 dt,
             )
 
-            apply_uniform_initial_forward_drive(
-                physical,
-                perception,
-                robots,
-            )
-
-            # 기존 다음 코드 계속
-
-            apply_uniform_initial_forward_speed(
-                physical,
-                perception,
-                robots,
+            control_initial_mobile_anchor (
+            physical ,
+            perception ,
+            robots ,
             )
 
             if not final_return_control_active :
