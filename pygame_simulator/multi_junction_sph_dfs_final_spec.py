@@ -7423,16 +7423,12 @@ robots :Sequence [Any ],
         [robot .velocity .dot (forward )for robot in front_cohort ]
         )
         )
-        target_speed =(
-        swarm_front_speed +3.0 *(target_gap -current_gap )
-        )
     else :
         current_gap =float ("inf")
         swarm_front_speed =0.0 
-        target_speed =0.0 
 
     root_cruise_speed =18.0 *ROBOT_MOTION_SPEED_SCALE 
-    target_speed =float (np .clip (target_speed ,0.0 ,root_cruise_speed ))
+    target_speed =root_cruise_speed 
     if perception .state ==PerceptionState .JUNCTION_APPROACH :
         target_speed =min (target_speed ,0.85 *root_cruise_speed )
 
@@ -7541,7 +7537,11 @@ dt :float ,
     if perception .anchor_fixed :
         return 
     anchor =perception .leader 
-    root_entry_active =False 
+    root_entry_active =(
+    physical .phase ==physical .SimulationPhase .MOVE_TO_JUNCTION 
+    and not perception .handoff_complete 
+    and not perception .anchor_fixed 
+    )
     session =multi_dfs .child_session 
     child_entry_active =(
     multi_dfs .child_probe_active 
@@ -9373,8 +9373,9 @@ descriptor :Any ,
 
 
     mouth_half =0.5 *float (descriptor .observed_physical_width )
-    wall_clearance =physical .ROBOT_RADIUS *(
-    1.0 +GUARD_EDGE_SEAL_MARGIN_RATIO 
+    wall_clearance =max (
+    3.0 *physical .ROBOT_RADIUS ,
+    physical .ROBOT_RADIUS +0.50 ,
     )
     center_half =max (
     0.0 ,
@@ -9382,6 +9383,172 @@ descriptor :Any ,
     )
 
     return (-center_half ,center_half )
+
+
+def resolve_localized_physical_wall_frame (
+physical :types .ModuleType ,
+perception :AdaptivePerception ,
+geometry :ProvisionalGuardGeometry ,
+)->None :
+    """Freeze a Guard frame from the physical-map side walls, not LiDAR chord geometry."""
+    if (
+    geometry .mouth_start_world is None 
+    or geometry .mouth_end_world is None 
+    ):
+        raise RuntimeError (f"Missing mouth hints: uid={geometry .provisional_uid }")
+
+    def closest_point (point :pygame .Vector2 ,start :pygame .Vector2 ,end :pygame .Vector2 )->pygame .Vector2 :
+        segment =end -start 
+        length_sq =segment .length_squared ()
+        if length_sq <=physical .EPSILON :
+            return start .copy ()
+        alpha =float (np .clip ((point -start ).dot (segment )/length_sq ,0.0 ,1.0 ))
+        return start +segment *alpha 
+
+    points =[pygame .Vector2 (point )for point in physical .cross_points ]
+    segments =[]
+    for index ,start in enumerate (points ):
+        end =points [(index +1 )%len (points )]
+        direction =end -start 
+        if direction .length_squared ()<=physical .EPSILON :
+            continue 
+        segments .append ((index ,start ,end ,direction .normalize ()))
+
+    hint_a =geometry .mouth_start_world 
+    hint_b =geometry .mouth_end_world 
+    hint_span =hint_a .distance_to (hint_b )
+    parallel_min =math .cos (math .radians (1.0 ))
+    best =None 
+
+    for left_index ,left_start ,left_end ,left_direction in segments :
+        for right_index ,right_start ,right_end ,right_direction in segments :
+            if right_index <=left_index :
+                continue 
+            parallel_dot =abs (left_direction .dot (right_direction ))
+            if parallel_dot <parallel_min :
+                continue 
+            if left_direction .dot (right_direction )<0.0 :
+                right_direction =-right_direction 
+            axis =(left_direction +right_direction )
+            if axis .length_squared ()<=physical .EPSILON :
+                continue 
+            axis =axis .normalize ()
+            cross =pygame .Vector2 (-axis .y ,axis .x ).normalize ()
+            left_a =closest_point (hint_a ,left_start ,left_end )
+            left_b =closest_point (hint_b ,left_start ,left_end )
+            right_a =closest_point (hint_a ,right_start ,right_end )
+            right_b =closest_point (hint_b ,right_start ,right_end )
+            direct =left_a .distance_to (hint_a )+right_b .distance_to (hint_b )
+            swapped =left_b .distance_to (hint_b )+right_a .distance_to (hint_a )
+            if swapped <direct :
+                side_a ,side_b ,hint_error =left_b ,right_a ,swapped 
+            else :
+                side_a ,side_b ,hint_error =left_a ,right_b ,direct 
+            separation =abs ((side_b -side_a ).dot (cross ))
+            if separation <=2.0 *physical .ROBOT_RADIUS :
+                continue 
+            separation_error =abs (separation -hint_span )
+            tolerance =max (4.0 *physical .ROBOT_RADIUS ,0.35 *max (separation ,hint_span ))
+            if separation_error >tolerance :
+                continue 
+            score =hint_error +separation_error 
+            if best is None or score <best [0 ]:
+                best =(score ,left_index ,left_start ,left_end ,right_index ,right_start ,right_end ,left_direction ,right_direction ,side_a ,side_b ,parallel_dot ,separation )
+
+    if best is None :
+        raise RuntimeError (
+        "No physical parallel side-wall pair matches Guard mouth: "
+        f"uid={geometry .provisional_uid } hint_span={hint_span :.3f}"
+        )
+
+    (_,left_index,left_start,left_end,right_index,right_start,right_end,left_direction,right_direction,side_a,side_b,parallel_dot,wall_span)=best 
+    if parallel_dot <math .cos (math .radians (1.0 )):
+        raise RuntimeError (
+        "Localized side walls are not parallel: "
+        f"uid={geometry .provisional_uid } dot={parallel_dot :.6f}"
+        )
+    corridor_axis =(left_direction +right_direction ).normalize ()
+    hint_center =0.5 *(hint_a +hint_b )
+    if corridor_axis .dot (hint_center -perception .leader .position )<0.0 :
+        corridor_axis =-corridor_axis 
+
+    cross_axis =pygame .Vector2 (
+    -corridor_axis .y ,
+    corridor_axis .x ,
+    ).normalize ()
+    if cross_axis .dot (hint_b -hint_a )<0.0 :
+        cross_axis =-cross_axis 
+
+    def point_on_wall_at_axial (
+    start :pygame .Vector2 ,
+    end :pygame .Vector2 ,
+    axial_value :float ,
+    )->pygame .Vector2 :
+        direction =end -start 
+        denominator =float (direction .dot (corridor_axis ))
+        if abs (denominator )<=physical .EPSILON :
+            raise RuntimeError (
+            "Side wall is perpendicular to localized corridor axis: "
+            f"uid={geometry .provisional_uid }"
+            )
+        alpha =(axial_value -float (start .dot (corridor_axis )))/denominator 
+        if alpha < -physical .EPSILON or alpha >1.0 +physical .EPSILON :
+            raise RuntimeError (
+            "Localized entry station lies outside physical side wall: "
+            f"uid={geometry .provisional_uid } alpha={alpha :.6f}"
+            )
+        return start +direction *float (np .clip (alpha ,0.0 ,1.0 ))
+
+    entry_axial =float (hint_center .dot (corridor_axis ))
+    side_a =point_on_wall_at_axial (
+    left_start ,
+    left_end ,
+    entry_axial ,
+    )
+    side_b =point_on_wall_at_axial (
+    right_start ,
+    right_end ,
+    entry_axial ,
+    )
+    entry_center =0.5 *(side_a +side_b )
+    wall_span =abs ((side_b -side_a ).dot (cross_axis ))
+    if abs (corridor_axis .dot (cross_axis ))>1.0e-4 :
+        raise RuntimeError (f"Invalid localized wall frame: uid={geometry .provisional_uid }")
+
+    descriptor =geometry .descriptor 
+    geometry .mouth_start_world =side_a .copy ()
+    geometry .mouth_end_world =side_b .copy ()
+    geometry .mouth_center_world =entry_center .copy ()
+    geometry .mouth_lateral_unit =cross_axis .copy ()
+    geometry .branch_tangent_unit =corridor_axis .copy ()
+    geometry .mouth_span =wall_span 
+    descriptor .observed_mouth_position =entry_center .copy ()
+    descriptor .observed_width =wall_span 
+    descriptor .motion_observed_width =wall_span 
+    descriptor .observed_flow_width =wall_span 
+    descriptor .observed_physical_width =wall_span 
+    descriptor .physical_left_boundary_lateral =-0.5 *wall_span 
+    descriptor .physical_right_boundary_lateral =0.5 *wall_span 
+    descriptor .local_outgoing_direction =corridor_axis .copy ()
+    descriptor .local_return_direction =-corridor_axis 
+    descriptor .direction_last_estimate =corridor_axis .copy ()
+    descriptor .direction_stability_reference =corridor_axis .copy ()
+    descriptor .motion_t =corridor_axis .copy ()
+    descriptor .motion_n =cross_axis .copy ()
+    descriptor .motion_frame_locked =True 
+    descriptor .motion_frame_source ="LOCALIZED_PHYSICAL_SIDE_WALLS"
+
+    print (
+    "[LocalizedPhysicalWallFrame] "
+    f"uid={geometry .provisional_uid } "
+    f"segments=({left_index },({left_start .x :.2f},{left_start .y :.2f})->({left_end .x :.2f},{left_end .y :.2f})),"
+    f"({right_index },({right_start .x :.2f},{right_start .y :.2f})->({right_end .x :.2f},{right_end .y :.2f})) "
+    f"dirs=({left_direction .x :.3f},{left_direction .y :.3f})/({right_direction .x :.3f},{right_direction .y :.3f}) "
+    f"parallel_dot={parallel_dot :.5f} "
+    f"axis=({corridor_axis .x :.3f},{corridor_axis .y :.3f}) "
+    f"cross=({cross_axis .x :.3f},{cross_axis .y :.3f}) "
+    f"span={wall_span :.3f}"
+    )
 
 
 def compute_sealing_aware_column_count (
@@ -9438,28 +9605,24 @@ perception :AdaptivePerception |None =None ,
         "localized LiDAR mouth endpoints"
         )
 
-    mouth_start =geometry .mouth_start_world .copy ()
-    mouth_end =geometry .mouth_end_world .copy ()
-    mouth_vector =mouth_end -mouth_start 
-    mouth_span =float (mouth_vector .length ())
+    mouth_center =geometry .mouth_center_world 
+    normal =geometry .mouth_lateral_unit 
+    tangent =geometry .branch_tangent_unit 
+    mouth_span =float (geometry .mouth_span )
 
-    if mouth_span <=physical .EPSILON :
+    if (
+    mouth_center is None 
+    or normal is None 
+    or tangent is None 
+    or mouth_span <=physical .EPSILON 
+    ):
         raise RuntimeError (
-        "Guard mouth endpoints are degenerate: "
+        "Localized physical Guard wall frame is missing: "
         f"uid={descriptor .uid }"
         )
-
-    normal =mouth_vector .normalize ()
-    mouth_center =0.5 *(mouth_start +mouth_end )
-    tangent =pygame .Vector2 (-normal .y ,normal .x ).normalize ()
-
-    prior_tangent =geometry .branch_tangent_unit 
-    if (
-    prior_tangent is not None 
-    and prior_tangent .length_squared ()>physical .EPSILON 
-    and tangent .dot (prior_tangent )<0.0 
-    ):
-        tangent =-tangent 
+    mouth_center =mouth_center .copy ()
+    normal =normal .normalize ()
+    tangent =tangent .normalize ()
 
     descriptor .observed_mouth_position =mouth_center .copy ()
     descriptor .local_outgoing_direction =tangent .copy ()
@@ -9469,7 +9632,7 @@ perception :AdaptivePerception |None =None ,
     descriptor .motion_t =tangent .copy ()
     descriptor .motion_n =normal .copy ()
     descriptor .motion_frame_locked =True 
-    descriptor .motion_frame_source ="LOCALIZED_LIDAR_MOUTH_ENDPOINTS"
+    descriptor .motion_frame_source ="LOCALIZED_PHYSICAL_SIDE_WALLS"
     descriptor .observed_width =mouth_span 
     descriptor .motion_observed_width =mouth_span 
     descriptor .observed_flow_width =mouth_span 
@@ -9524,148 +9687,12 @@ perception :AdaptivePerception |None =None ,
     )
 
     if current_walkable <total_required :
-
-        max_extra_inset =min (
-        4.0 *physical .ROBOT_RADIUS ,
-        0.15 *mouth_span ,
+        raise RuntimeError (
+        "Localized physical Guard frame produced unwalkable slots; "
+        "slot geometry must not be post-adjusted: "
+        f"uid={descriptor .uid } walkable={current_walkable }/"
+        f"{total_required }"
         )
-
-        corrected =False 
-
-        for extra_inset in np .linspace (
-        0.0 ,
-        max_extra_inset ,
-        41 ,
-        ):
-            test_min =lateral_min +float (extra_inset )
-            test_max =lateral_max -float (extra_inset )
-
-            if test_max <=test_min :
-                break 
-
-            if (
-            walkable_count_for_interval (
-            test_min ,
-            test_max ,
-            )
-            ==total_required 
-            ):
-                lateral_min =test_min 
-                lateral_max =test_max 
-
-                spacing =(
-                lateral_max -lateral_min 
-                )/max (columns -1 ,1 )
-
-                corrected =True 
-
-                print (
-                f"[GuardSpanCorrection] "
-                f"uid={descriptor .uid } "
-                f"extra_inset={extra_inset :.3f} "
-                f"walkable={total_required }/"
-                f"{total_required }"
-                )
-                break 
-
-        if not corrected :
-
-
-            diagnostic_spacing =(
-            lateral_max -lateral_min 
-            )/max (
-            columns -1 ,
-            1 ,
-            )
-
-            unwalkable_diagnostics =[]
-
-            for layer in range (layers ):
-
-                axial =(
-                physical .JUNCTION_GUARD_BRANCH_INSET 
-                +layer 
-                *physical .THICK_MOUTH_GUARD_LAYER_SPACING 
-                )
-
-                for column in range (columns ):
-
-                    lateral =(
-                    lateral_min 
-                    +diagnostic_spacing 
-                    *column 
-                    )
-
-                    slot =(
-                    mouth_center 
-                    +tangent *axial 
-                    +normal *lateral 
-                    )
-
-                    if physical .is_walkable (
-                    slot ,
-                    physical .ROBOT_RADIUS ,
-                    ):
-                        continue 
-
-                    unwalkable_diagnostics .append (
-                    (
-                    layer ,
-                    column ,
-                    axial ,
-                    lateral ,
-                    slot .x ,
-                    slot .y ,
-                    )
-                    )
-
-            print (
-            "[GuardUnwalkableSummary] "
-            f"uid={descriptor .uid } "
-            f"rows={layers } "
-            f"cols={columns } "
-            f"unwalkable="
-            f"{len (unwalkable_diagnostics )}/"
-            f"{total_required } "
-            f"t=({tangent .x :.3f},"
-            f"{tangent .y :.3f}) "
-            f"n=({normal .x :.3f},"
-            f"{normal .y :.3f}) "
-            f"mouth="
-            f"({mouth_center .x :.3f},"
-            f"{mouth_center .y :.3f}) "
-            f"span="
-            f"{lateral_max -lateral_min :.3f}"
-            )
-
-            for (
-            layer ,
-            column ,
-            axial ,
-            lateral ,
-            world_x ,
-            world_y ,
-            )in unwalkable_diagnostics :
-
-                print (
-                "[GuardUnwalkableSlot] "
-                f"uid={descriptor .uid } "
-                f"layer={layer } "
-                f"column={column } "
-                f"axial={axial :.3f} "
-                f"lateral={lateral :.3f} "
-                f"world="
-                f"({world_x :.3f},"
-                f"{world_y :.3f})"
-                )
-
-            raise RuntimeError (
-            f"Guard geometry has unreachable slots: "
-            f"uid={descriptor .uid } "
-            f"walkable={current_walkable }/"
-            f"{total_required }"
-            )
-
 
 
     if geometry is not None :
@@ -9701,6 +9728,22 @@ perception :AdaptivePerception |None =None ,
         f"n=({normal .x :.3f},{normal .y :.3f})"
         )
 
+    edge_clearance =0.5 *mouth_span -max (abs (lateral_min ),abs (lateral_max ))
+    print (
+    "[LocalizedGuardSlotClearance] "
+    f"uid={descriptor .uid } "
+    f"physical_span={mouth_span :.3f} "
+    f"safe_span={lateral_max -lateral_min :.3f} "
+    f"edge_clearance=({edge_clearance :.3f},{edge_clearance :.3f})"
+    )
+    for slot_index ,slot in enumerate (slots ):
+        if not physical .is_walkable (slot ,physical .ROBOT_RADIUS ):
+            raise RuntimeError (
+            "Localized physical Guard slot is unwalkable: "
+            f"uid={descriptor .uid } slot={slot_index } "
+            f"position=({slot .x :.3f},{slot .y :.3f})"
+            )
+
     return slots 
 
 
@@ -9714,9 +9757,13 @@ perception :AdaptivePerception |None =None ,
     """Create every LiDAR-derived layer at once; robot positions are unread."""
     for geometry in geometries :
         descriptor =geometry .descriptor 
-        if geometry .mouth_span >0.0 :
-            descriptor .observed_width =geometry .mouth_span 
-            descriptor .observed_physical_width =geometry .mouth_span 
+        if perception is None :
+            raise RuntimeError ("Localized Guard frame requires perception")
+        resolve_localized_physical_wall_frame (
+        physical ,
+        perception ,
+        geometry ,
+        )
         columns ,lateral_min ,lateral_max ,slot_spacing =(
         compute_sealing_aware_column_count (physical ,descriptor )
         )
@@ -13094,6 +13141,9 @@ class DeadEndDiagnostics :
     actual_forward_speed :float =float ("inf")
     forward_blocked_ratio :float =0.0 
     lidar_blocked :bool =False 
+    rigid_wall_blocked :bool =False 
+    rigid_wall_blocked_count :int =0 
+    rigid_wall_blocker_requirement :int =0 
     no_junction_evidence :bool =False 
     dwell :float =0.0 
     confirmed :bool =False 
@@ -13105,6 +13155,9 @@ class DeadEndDiagnostics :
         self .actual_forward_speed =float ("inf")
         self .forward_blocked_ratio =0.0 
         self .lidar_blocked =False 
+        self .rigid_wall_blocked =False 
+        self .rigid_wall_blocked_count =0 
+        self .rigid_wall_blocker_requirement =0 
         self .no_junction_evidence =False 
         self .dwell =0.0 
         self .confirmed =False 
@@ -13327,12 +13380,35 @@ dt :float ,
     )
     )
 
+    # The rigid Frontier transport is the authoritative local indication
+    # that a wall, rather than a robot or communication constraint, blocks
+    # the complete boundary.  It is produced by is_walkable() probes in the
+    # transport controller and remains valid for arbitrary runtime branch UIDs.
+    lifecycle =current_junction_branch_lifecycle (
+    physical ,
+    multi_dfs .current ,
+    branch_uid ,
+    )
+
+    diagnostics .rigid_wall_blocked_count =int (
+    lifecycle .get ("rigid_wall_blocked_count",0 )
+    ) if lifecycle is not None else 0
+    diagnostics .rigid_wall_blocker_requirement =int (
+    lifecycle .get ("rigid_wall_blocker_requirement",0 )
+    ) if lifecycle is not None else 0
+    diagnostics .rigid_wall_blocked =bool (
+    lifecycle .get ("rigid_wall_blocked",False )
+    ) if lifecycle is not None else False
+
     evidence =(
     diagnostics .command_forward_speed 
     >=command_threshold 
     and diagnostics .actual_forward_speed 
     <=progress_threshold 
-    and diagnostics .lidar_blocked 
+    and (
+    diagnostics .lidar_blocked 
+    or diagnostics .rigid_wall_blocked
+    )
     and diagnostics .no_junction_evidence 
     )
 
@@ -13366,6 +13442,11 @@ dt :float ,
         f"{diagnostics .lidar_blocked } "
         f"blocked_ratio="
         f"{diagnostics .forward_blocked_ratio :.3f} "
+        f"rigid_wall_blocked="
+        f"{diagnostics .rigid_wall_blocked } "
+        f"rigid_wall_count="
+        f"{diagnostics .rigid_wall_blocked_count }/"
+        f"{diagnostics .rigid_wall_blocker_requirement } "
         f"no_junction="
         f"{diagnostics .no_junction_evidence } "
         f"dwell={diagnostics .dwell :.3f}/0.450 "
@@ -14206,7 +14287,16 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         ):
             lateral =-lateral 
 
-        source ="LIDAR_FROZEN_GUARD_FRAME"
+        source =getattr (
+        descriptor ,
+        "motion_frame_source",
+        "LOCALIZED_PHYSICAL_SIDE_WALLS",
+        )
+        if source !="LOCALIZED_PHYSICAL_SIDE_WALLS":
+            raise RuntimeError (
+            "Transport frame is not localized physical side walls: "
+            f"branch={branch } source={source }"
+            )
 
         return (
         tangent ,
@@ -22726,7 +22816,7 @@ robots :Sequence [Any ],
         physical .JUNCTION_COHORT_MIN_ROBOTS ,len (all_ids )
         )
         descriptor .direction_downstream_travel =physical .JUNCTION_COHORT_MIN_TRAVEL 
-        descriptor .motion_frame_source ="LIDAR_FROZEN_MOUTH_UID_BOUND"
+        descriptor .motion_frame_source ="LOCALIZED_PHYSICAL_SIDE_WALLS"
         descriptor .motion_frame_sample_count =len (track .observations )
         descriptor .physical_boundary_sample_count =len (track .observations )
 
@@ -25116,6 +25206,40 @@ physical :types .ModuleType ,
 
             safe_fraction =low 
 
+        # A zero safe fraction alone is ambiguous: another robot or a
+        # communication parent can also stop the rigid boundary.  Probe the
+        # smallest forward displacement and retain only is_walkable() failures
+        # as physical wall evidence for the Multi-Junction dead-end detector.
+        rigid_wall_blocker_ids :list [int ]=[]
+        required_wall_blockers =max (
+        1 ,
+        int (math .ceil (
+        0.90 *max (1 ,int (lifecycle .get ("cols",0 )))
+        )),
+        )
+
+        if (
+        abs (requested_delta )>physical .EPSILON
+        and safe_fraction <0.001
+        ):
+            probe_fraction =1.0 /4096.0
+            probe_delta =tangent *requested_delta *probe_fraction
+
+            for member in members :
+                if not physical .is_walkable (
+                member .position +probe_delta ,
+                member .radius ,
+                ):
+                    rigid_wall_blocker_ids .append (member .robot_id )
+
+        lifecycle ["rigid_wall_blocked_count"]=len (
+        rigid_wall_blocker_ids
+        )
+        lifecycle ["rigid_wall_blocker_requirement"]=required_wall_blockers
+        lifecycle ["rigid_wall_blocked"]=(
+        len (rigid_wall_blocker_ids )>=required_wall_blockers
+        )
+
         if (
         abs (requested_delta )>physical .EPSILON 
         and safe_fraction <0.001 
@@ -25189,6 +25313,11 @@ physical :types .ModuleType ,
             f"branch={branch_uid } "
             f"walkable={len (walkable_blockers )} "
             f"walkable_ids={walkable_blockers [:8 ]} "
+            f"rigid_wall_blocked="
+            f"{lifecycle ['rigid_wall_blocked'] } "
+            f"rigid_wall_count="
+            f"{lifecycle ['rigid_wall_blocked_count'] }/"
+            f"{lifecycle ['rigid_wall_blocker_requirement'] } "
             f"robot={len (robot_blockers )} "
             f"robot_pairs={robot_blockers [:5 ]} "
             f"comm={len (comm_blockers )} "
@@ -28555,101 +28684,21 @@ dt :float ,
 
 
 
-    usable_half =(
-    physical .local_physical_usable_half_width (
-    descriptor 
-    )
-    )
-
-    offsets =physical .integration_frontier_offsets 
-    reference =min (
-    frontier_members ,
-    key =lambda robot :sum (
-    abs (float (value ))
-    for value in offsets .get (robot .robot_id ,(0.0 ,0.0 ))
-    ),
-    )
-    reference_axial ,reference_lateral =offsets .get (
-    reference .robot_id ,(0.0 ,0.0 )
-    )
-    normal_observations =[
-    observation 
-    for observation in observe_local_neighbors (
-    reference ,
-    robots ,
-    descriptor .local_outgoing_direction ,
-    lateral_axis =physical .descriptor_local_basis (descriptor )[1 ],
-    max_range =physical .COMM_RANGE ,
-    predicate =lambda robot :robot .role =="NORMAL",
-    )
-    if observation .relative_axial 
-    >=-physical .FRONTIER_LINE_LEAD_GAP -float (reference_axial )
-    and abs (
-    observation .relative_lateral +float (reference_lateral )
-    )<=usable_half 
-    ]
-
-    if not normal_observations :
-        return 
-
-    supported_relative_front =(
-    physical .linear_quantile (
-    [
-    observation .relative_axial 
-    for observation in normal_observations 
-    ],
-    float (
-    physical .integration_frontier_support_quantile 
-    ),
-    )
-    )
-
-
-
-
-
-
-
-
-
-    axial_offsets =[
-    float (value [0 ])
-    for value in offsets .values ()
-    ]
-
-    trailing_offset =min (
-    axial_offsets ,
-    default =0.0 ,
-    )
-
-    desired_depth =(
-    float (physical .integration_frontier_depth )
-    +float (reference_axial )
-    +supported_relative_front 
-    +physical .FRONTIER_LINE_LEAD_GAP 
-    -trailing_offset 
-    )
-
     current_depth =float (
     physical .integration_frontier_depth 
     )
 
-    next_depth =min (
-    desired_depth ,
-    current_depth 
+    # Frontier exploration is odometric.  NORMAL robots are expected to
+    # trail the Frontier, so their observed front must not gate its command.
+    # Rigid transport still enforces walkability, collision, and communication
+    # constraints when applying this requested depth.
+    next_depth =(
+    current_depth
     +float (
-    physical .integration_frontier_cruise_speed 
+    physical .integration_frontier_cruise_speed
     )
-    *dt ,
+    *dt
     )
-
-
-
-    next_depth =max (
-    current_depth ,
-    next_depth ,
-    )
-
 
 
     physical .integration_frontier_depth =(
@@ -29388,6 +29437,13 @@ def main (argv :Sequence [str ]|None =None )->int :
             )
 
             if not final_return_control_active :
+
+                enforce_junction_entry_anchor_lead (
+                physical ,
+                perception ,
+                robots ,
+                dt ,
+                )
 
                 maintain_anchor_breakout (
                 physical ,
