@@ -12283,6 +12283,14 @@ def compute_sph_forces(
             robot_i,
             route_force,
         )
+        absolute_damping = (
+            DAMPING
+            + (
+                INITIAL_SAFETY_EXTRA_DAMPING
+                if release_active
+                else 0.0
+            )
+        )
         total = (
             sph_force
             + goal_force
@@ -12291,15 +12299,7 @@ def compute_sph_forces(
             + contact_obstacle_force
             + decision_guidance_force
             + initial_junction_wall_force
-            - (
-                DAMPING
-                + (
-                    INITIAL_SAFETY_EXTRA_DAMPING
-                    if release_active
-                    else 0.0
-                )
-            )
-            * robot_i.velocity
+            - absolute_damping * robot_i.velocity
         )
         acceleration_limit = (
             INITIAL_SAFE_MAX_ACCELERATION

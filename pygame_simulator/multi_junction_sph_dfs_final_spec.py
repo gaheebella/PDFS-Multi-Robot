@@ -33,7 +33,12 @@ from pygame_simulator import (
 )
 
 WINDOW_SIZE = (1440, 900)
-ROBOT_MOTION_SPEED_SCALE = 2.5
+ROBOT_MOTION_SPEED_SCALE = 20.0
+JUNCTION_INGRESS_TARGET_SPEED = (
+    20.0 * ROBOT_MOTION_SPEED_SCALE
+)
+JUNCTION_FRONT_RAY_HALF_ANGLE_DEG = 30.0
+JUNCTION_FRONT_OCCUPANCY_DWELL_FRAMES = 3
 MAIN_RECT = pygame.Rect(16, 54, 824, 830)
 PROFILE_RECT = pygame.Rect(870, 72, 540, 410)
 DIAGNOSTIC_RECT = pygame.Rect(870, 506, 540, 370)
@@ -90,11 +95,6 @@ float (adaptive .FROZEN_PARAMETERS ["min_opening_width_deg"]),
 LOCAL_SATURATION_PRESSURE_RATIO =1.02 
 
 
-
-
-
-
-
 PROVISIONAL_MOUTH_WIDTH_W_RATIO =0.75 
 PROVISIONAL_MOUTH_WIDTH_MIN_RATIO =0.80 
 PROVISIONAL_JUNCTION_DEPTH_MIN_WIDTH_RATIO =0.95 
@@ -119,8 +119,6 @@ PROVISIONAL_WALL_STABILITY_DWELL =0.18
 JUNCTION_ARRIVAL_RATIO_THRESHOLD =0.45 
 JUNCTION_SPREAD_DWELL =0.35 
 
-# Anchor와 NORMAL swarm이 Junction 접근 중 공통으로 사용하는 전진 속도
-INITIAL_FORWARD_SPEED = 20.0
 LATERAL_BASELINE_SAMPLES = 10 
 
 LATERAL_RANGE_JUMP_THRESHOLD =2.0 *TAU 
@@ -325,10 +323,6 @@ class ProvisionalGuardGeometry :
 
 
 
-
-
-
-
 @dataclass 
 class ChildObservationSession :
     """Fresh LiDAR observation session for one possible Child Junction."""
@@ -429,10 +423,7 @@ class MultiJunctionFrame :
     )
 
 
-
     subtree_complete :bool =False 
-
-
 
 
     parent_return_started :bool =False 
@@ -3334,6 +3325,31 @@ robots :Sequence [Any ],
     ):
         return 
 
+    if (
+    junction .parent_junction_uid is None 
+    and not perception .handoff_complete
+    ):
+        return 
+
+    if getattr (
+    physical ,
+    "integration_junction_front_ready_uid",
+    None ,
+    )!=junction .junction_uid :
+        return 
+
+    if (
+    getattr (physical ,"integration_junction_ingress_active",False )
+    and getattr (physical ,"integration_junction_ingress_uid",None )
+    ==junction .junction_uid
+    ):
+        physical .integration_junction_ingress_active =False 
+        print (
+        "[JunctionIngressStop] "
+        f"junction={junction .junction_uid } "
+        "reason=GUARDS_READY_AND_FRONT_NORMAL_RAYS_FULL"
+        )
+
 
 
     if not getattr (
@@ -5500,75 +5516,138 @@ physical :types .ModuleType ,
     "runtime_detection_authority=LIDAR_ONLY"
     )
 
-def install_local_forward_ingress (
-physical :types .ModuleType ,
-)->None :
-    """Install body-local forward propulsion during initial ingress."""
+def install_local_forward_ingress(
+    physical: types.ModuleType,
+) -> None:
+    """Disable explicit route propulsion during initial swarm ingress."""
+    original_route_force = physical.compute_route_force
+    original_compression_envelope = physical.get_base_compression_envelope
 
-    original_route_force =physical .compute_route_force 
-    original_compression_envelope =(
-    physical .get_base_compression_envelope 
-    )
-
-    def local_route_force (
-    robot :Any ,
-    )->pygame .Vector2 :
+    def local_route_force(robot: Any) -> pygame.Vector2:
+        if physical.phase == physical.SimulationPhase.MOVE_TO_JUNCTION:
+            return pygame.Vector2()
         if (
-        physical .phase 
-        !=physical .SimulationPhase .MOVE_TO_JUNCTION 
+            physical.phase in {
+                physical.SimulationPhase.FORM_JUNCTION_GUARDS,
+                physical.SimulationPhase.JUNCTION_SWITCH,
+            }
+            and robot.role == "NORMAL"
         ):
-            return original_route_force (robot )
+            return pygame.Vector2()
+        return original_route_force(robot)
 
-        if getattr (robot ,"is_lidar_robot",False ):
-            return pygame .Vector2 ()
-
-        if robot .role in {
-        "PEBBLE",
-        "RELAY",
-        "TRUNK_RELAY",
-        }:
-            return pygame .Vector2 ()
-
-        yaw =float (
-        getattr (
-        robot ,
-        "body_yaw",
-        -0.5 *math .pi ,
-        )
-        )
-
-        weight =float (
-        getattr (
-        robot ,
-        "propulsion_weight",
-        adaptive .LOCAL_FOLLOWER_DRIVE_WEIGHT ,
-        )
-        )
-
-        forward =pygame .Vector2 (
-        math .cos (yaw ),
-        math .sin (yaw ),
-        )
-
-        return pygame.Vector2()
-
-
-
-    physical .compute_route_force =(
-    local_route_force 
+    physical.compute_route_force = local_route_force
+    physical.get_base_compression_envelope = lambda: (
+        0.0
+        if physical.phase == physical.SimulationPhase.MOVE_TO_JUNCTION
+        else original_compression_envelope()
     )
 
 
-    physical .get_base_compression_envelope =(
-    lambda :(
-    0.0 
-    if (
-    physical .phase 
-    ==physical .SimulationPhase .MOVE_TO_JUNCTION 
-    )
-    else original_compression_envelope ()
-    )
-    )
+def install_lidar_as_sph_member(
+    physical: types.ModuleType,
+) -> None:
+    """Temporarily treat the LiDAR Anchor as an ordinary SPH particle."""
+    original_compute_densities = physical.compute_densities
+    original_compute_pressures = physical.compute_pressures
+    original_compute_sph_forces = physical.compute_sph_forces
+
+    def get_lidar_anchor(robots: Sequence[Any]) -> Any | None:
+        return next(
+            (
+                robot
+                for robot in robots
+                if (
+                    getattr(robot, "is_lidar_robot", False)
+                    or robot.robot_id == LIDAR_ROBOT_ID
+                )
+            ),
+            None,
+        )
+
+    def run_with_anchor_as_sph_member(
+        robots: Sequence[Any],
+        function: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        anchor = get_lidar_anchor(robots)
+        if anchor is None:
+            return function(robots, *args, **kwargs)
+
+        previous_lidar_flag = bool(getattr(anchor, "is_lidar_robot", False))
+        anchor.is_lidar_robot = False
+        try:
+            return function(robots, *args, **kwargs)
+        finally:
+            anchor.is_lidar_robot = previous_lidar_flag
+
+    def compute_densities_with_anchor(robots, grid):
+        return run_with_anchor_as_sph_member(
+            robots,
+            original_compute_densities,
+            grid,
+        )
+
+    def compute_pressures_with_anchor(robots, reference_density):
+        return run_with_anchor_as_sph_member(
+            robots,
+            original_compute_pressures,
+            reference_density,
+        )
+
+    def compute_sph_forces_with_anchor(
+        robots,
+        grid,
+        communication_grid,
+        dt=1.0 / 60.0,
+    ):
+        return run_with_anchor_as_sph_member(
+            robots,
+            original_compute_sph_forces,
+            grid,
+            communication_grid,
+            dt,
+        )
+
+    physical.compute_densities = compute_densities_with_anchor
+    physical.compute_pressures = compute_pressures_with_anchor
+    physical.compute_sph_forces = compute_sph_forces_with_anchor
+
+
+def install_junction_ingress_comm_policy(
+    physical: types.ModuleType,
+) -> None:
+    """Release NORMAL-parent motion leashes during common ingress."""
+    original_velocity_guard = physical.apply_communication_velocity_guard
+    original_separation_guard = physical.constrain_communication_parent_separation
+
+    def bypass_junction_ingress_leash(robot: Any) -> bool:
+        return bool(
+            getattr(
+                physical,
+                "integration_junction_ingress_active",
+                False,
+            )
+            and robot.role == "NORMAL"
+            and not robot.base_reserve
+        )
+
+    def inertial_velocity_guard(robot: Any, dt: float) -> None:
+        if bypass_junction_ingress_leash(robot):
+            return
+        original_velocity_guard(robot, dt)
+
+    def inertial_separation_guard(
+        robot: Any,
+        old_position: pygame.Vector2,
+    ) -> None:
+        if bypass_junction_ingress_leash(robot):
+            return
+        original_separation_guard(robot, old_position)
+
+    physical.apply_communication_velocity_guard = inertial_velocity_guard
+    physical.constrain_communication_parent_separation = inertial_separation_guard
 
 
 def circular_error (a :float ,b :float )->float :
@@ -6807,113 +6886,113 @@ predicate :Any |None =None ,
     return observations 
 
 
-def update_anchor_follow_tree (
-physical :types .ModuleType ,
-perception :AdaptivePerception ,
-robots :Sequence [Any ],
-)->None :
-    """Build a local Anchor-rooted fan graph; Guards may relay information."""
-    prep_uid =getattr (physical ,"integration_anchor_prep_request_uid",None )
-    leading_uid =getattr (physical ,"integration_leading_anchor_uid",None )
-    branch_uid =prep_uid or leading_uid 
-    for robot in robots :
-        robot .integration_anchor_follow_hop =-1 
-        robot .integration_anchor_follow_layer =-1 
-        robot .integration_anchor_follow_parent =None 
-        robot .integration_anchor_relative_axial =None 
-        robot .integration_anchor_relative_lateral =None 
-        robot .integration_anchor_follow_forward =None 
-        robot .integration_anchor_follow_lateral =None 
-    junction =multi_dfs .current 
+def update_anchor_follow_tree(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+) -> None:
+    """Build a local Anchor-rooted tree only during active exploration."""
+    for robot in robots:
+        robot.integration_anchor_follow_hop = -1
+        robot.integration_anchor_follow_layer = -1
+        robot.integration_anchor_follow_parent = None
+        robot.integration_anchor_relative_axial = None
+        robot.integration_anchor_relative_lateral = None
+        robot.integration_anchor_follow_forward = None
+        robot.integration_anchor_follow_lateral = None
+
+    branch_uid = getattr(physical, "integration_leading_anchor_uid", None)
+    if branch_uid is None or physical.phase != physical.SimulationPhase.EXPLORE_BRANCH:
+        return
+
+    junction = multi_dfs.current
     if (
-    junction is not None 
-    and junction .branch_phase in {
-    BranchPhase .PRESSURE_PUSH ,
-    BranchPhase .FLOW_BACKTRACK ,
-    }
+        junction is None
+        or junction.branch_phase not in {
+            BranchPhase.FRONTIER_BOOTSTRAP,
+            BranchPhase.EXPLORE,
+        }
+        or getattr(physical, "integration_anchor_breakout_active", False)
     ):
-        return 
-    if getattr (physical ,"integration_anchor_breakout_active",False ):
-        return 
-    if physical .phase not in {
-    physical .SimulationPhase .FORM_JUNCTION_GUARDS ,
-    physical .SimulationPhase .JUNCTION_SWITCH ,
-    physical .SimulationPhase .EXPLORE_BRANCH ,
-    }:
-        return 
-    anchor =perception .leader 
-    anchor .integration_anchor_follow_hop =0 
-    anchor .integration_anchor_follow_layer =0 
-    anchor .integration_anchor_relative_axial =0.0 
-    anchor .integration_anchor_relative_lateral =0.0 
-    descriptor =(
-    physical .branch_descriptors_by_uid .get (branch_uid )
-    if branch_uid is not None else None 
-    )
-    if descriptor is not None :
-        forward ,lateral =physical .descriptor_local_basis (descriptor )
-        forward =forward .normalize ()
-        lateral =lateral .normalize ()
-    else :
-        yaw =float (getattr (anchor ,"body_yaw",math .radians (perception .yaw_deg )))
-        forward =pygame .Vector2 (math .cos (yaw ),math .sin (yaw )).normalize ()
-        lateral =pygame .Vector2 (-forward .y ,forward .x ).normalize ()
-    anchor .integration_anchor_follow_forward =forward .copy ()
-    anchor .integration_anchor_follow_lateral =lateral .copy ()
-    queue =[anchor ]
-    cursor =0 
-    relay_guards =0 
+        return
 
+    descriptor = physical.branch_descriptors_by_uid.get(branch_uid)
+    if descriptor is None:
+        return
 
+    forward, lateral = physical.descriptor_local_basis(descriptor)
+    if (
+        forward.length_squared() <= physical.EPSILON
+        or lateral.length_squared() <= physical.EPSILON
+    ):
+        return
+    forward = forward.normalize()
+    lateral = lateral.normalize()
 
+    anchor = perception.leader
+    anchor.integration_anchor_follow_hop = 0
+    anchor.integration_anchor_follow_layer = 0
+    anchor.integration_anchor_follow_parent = None
+    anchor.integration_anchor_relative_axial = 0.0
+    anchor.integration_anchor_relative_lateral = 0.0
+    anchor.integration_anchor_follow_forward = forward.copy()
+    anchor.integration_anchor_follow_lateral = lateral.copy()
 
-    follow_tree_roles =(
-    {"NORMAL"}
-    if physical .phase ==physical .SimulationPhase .EXPLORE_BRANCH 
-    else {"NORMAL","JUNCTION_GUARD"}
-    )
+    queue = [anchor]
+    cursor = 0
+    while cursor < len(queue):
+        parent = queue[cursor]
+        cursor += 1
+        parent_hop = int(
+            getattr(parent, "integration_anchor_follow_hop", 0)
+        )
+        for child in getattr(parent, "comm_neighbors", ()):
+            if (
+                child is anchor
+                or child.role != "NORMAL"
+                or child.base_reserve
+                or getattr(child, "integration_anchor_follow_hop", -1) >= 0
+            ):
+                continue
 
-    while cursor <len (queue ):
-        current =queue [cursor ]
-        cursor +=1 
-        hop =int (getattr (current ,"integration_anchor_follow_hop",0 ))
-        for neighbor in getattr (current ,"comm_neighbors",()):
-            role =getattr (neighbor ,"role",None )
-            if (neighbor is anchor or role not in follow_tree_roles 
-            or (role =="NORMAL"and getattr (neighbor ,"base_reserve",False ))
-            or getattr (neighbor ,"integration_anchor_follow_hop",-1 )>=0 ):
-                continue 
-            observation =observe_local_neighbors (
-            current ,[neighbor ],forward ,lateral_axis =lateral ,
-            max_range =physical .COMM_RANGE ,
+            observations = observe_local_neighbors(
+                parent,
+                [child],
+                forward,
+                lateral_axis=lateral,
+                max_range=physical.COMM_RANGE,
             )
-            if not observation :
-                continue 
-            obs =observation [0 ]
-            neighbor .integration_anchor_follow_hop =hop +1 
-            neighbor .integration_anchor_follow_layer =(
-            int (getattr (current ,"integration_anchor_follow_layer",0 ))
-            +(1 if role =="NORMAL"else 0 )
-            )
-            neighbor .integration_anchor_follow_parent =current 
-            neighbor .integration_anchor_relative_axial =(
-            float (getattr (current ,"integration_anchor_relative_axial",0.0 )or 0.0 )
-            +float (obs .relative_axial )
-            )
-            neighbor .integration_anchor_relative_lateral =(
-            float (getattr (current ,"integration_anchor_relative_lateral",0.0 )or 0.0 )
-            +float (obs .relative_lateral )
-            )
-            neighbor .integration_anchor_follow_forward =forward .copy ()
-            neighbor .integration_anchor_follow_lateral =lateral .copy ()
-            queue .append (neighbor )
-            if role =="JUNCTION_GUARD":
-                relay_guards +=1 
-    if getattr (physical ,"integration_frame",0 )%20 ==0 :
-        linked =[robot for robot in robots if getattr (robot ,"integration_anchor_follow_layer",-1 )>0 ]
-        print (
-        f"[AnchorFollowTree] branch={branch_uid or 'STAGING'} linked_normals={len (linked )} "
-        f"relay_guards={relay_guards } max_layer={max ((int (robot .integration_anchor_follow_layer )for robot in linked ),default =0 )}"
+            if not observations:
+                continue
+            obs = observations[0]
+
+            # The child must be behind its parent along the frozen branch axis.
+            if obs.relative_axial >= 0.0:
+                continue
+
+            child.integration_anchor_follow_hop = parent_hop + 1
+            child.integration_anchor_follow_layer = parent_hop + 1
+            child.integration_anchor_follow_parent = parent
+            child.integration_anchor_relative_axial = float(obs.relative_axial)
+            child.integration_anchor_relative_lateral = float(obs.relative_lateral)
+            child.integration_anchor_follow_forward = forward.copy()
+            child.integration_anchor_follow_lateral = lateral.copy()
+            queue.append(child)
+
+    if physical.integration_frame % 20 == 0:
+        linked = [
+            robot
+            for robot in robots
+            if getattr(robot, "integration_anchor_follow_hop", -1) > 0
+        ]
+        max_hop = max(
+            (int(robot.integration_anchor_follow_hop) for robot in linked),
+            default=0,
+        )
+        print(
+            "[AnchorFollowTree] "
+            f"branch={branch_uid} linked_normals={len(linked)} "
+            f"max_hop={max_hop}"
         )
 
 
@@ -11738,6 +11817,21 @@ robots :Sequence [Any ],
 
             robot .role ="JUNCTION_GUARD"
 
+            ingress_direction =getattr (
+            physical ,
+            "integration_junction_ingress_direction",
+            pygame .Vector2 (),
+            )
+            if ingress_direction .length_squared ()>physical .EPSILON :
+                ingress_direction =ingress_direction .normalize ()
+                forward_speed =float (
+                robot .velocity .dot (ingress_direction )
+                )
+                if forward_speed >0.0 :
+                    robot .velocity -=ingress_direction *forward_speed 
+            robot .acceleration .update (0.0 ,0.0 )
+            robot .filtered_acceleration .update (0.0 ,0.0 )
+
             robot .integration_guard_waypoints =[
             waypoint .copy ()
             for waypoint in slot_waypoints 
@@ -13615,23 +13709,7 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
 
 
 
-
-
-
-
-
     original_robot_update =physical .Robot .update 
-
-
-
-
-
-
-
-
-
-
-
 
 
     return_speed_scale =(
@@ -22460,6 +22538,15 @@ perception :AdaptivePerception ,
 robots :Sequence [Any ],
 )->None :
     """Refine LiDAR WHERE, retain provisional WHO, and enable Physical DFS."""
+    junction =multi_dfs .current 
+    front_normal_rays_ready =(
+    junction is not None 
+    and getattr (
+    physical ,
+    "integration_junction_front_ready_uid",
+    None ,
+    )==junction .junction_uid
+    )
     eligible =[r for r in robots if r .role =="NORMAL"and not r .base_reserve ]
     scale =float (np .median ([g .mouth_span for g in perception .provisional_guards if g .mouth_span >0.0 ])if perception .provisional_guards else 1.0 )
 
@@ -22520,7 +22607,7 @@ robots :Sequence [Any ],
     and all_guard_cohorts_complete 
     and all_provisional_walls_ready 
     ),
-    "junction_arrived":junction_arrived ,
+    "front_normal_rays_ready":front_normal_rays_ready ,
     }
 
     if perception .handoff_complete or perception .anchor_position is None or not perception .provisional_guard_started or not perception .provisional_guards :
@@ -22546,6 +22633,12 @@ robots :Sequence [Any ],
     )
     if not allowed :
         return 
+    physical .integration_junction_ingress_active =False 
+    print (
+    "[JunctionIngressStop] "
+    f"junction={junction .junction_uid if junction is not None else 'UNKNOWN'} "
+    "reason=GUARDS_READY_AND_FRONT_NORMAL_RAYS_FULL"
+    )
     refine_guard_geometry_from_persistent_lidar (
     physical ,perception ,robots 
     )
@@ -24099,14 +24192,23 @@ def initialize_deployment_fields(
 
     anchor .position .update (anchor_position .x ,anchor_position .y )
     anchor .previous_position =anchor .position .copy ()
-    anchor .velocity .update (0.0 ,0.0 )
-    anchor .acceleration .update (0.0 ,0.0 )
-    anchor .filtered_acceleration .update (0.0 ,0.0 )
 
-    if hasattr (anchor ,"commanded_velocity"):
-        anchor .commanded_velocity .update (0.0 ,0.0 )
-    if hasattr (anchor ,"observed_velocity"):
-        anchor .observed_velocity .update (0.0 ,0.0 )
+    # Begin from rest so the initial lattice can first deform under SPH.
+    for robot in robots :
+        robot .velocity .update (0.0 ,0.0 )
+        robot .acceleration .update (0.0 ,0.0 )
+        robot .filtered_acceleration .update (0.0 ,0.0 )
+        if hasattr (robot ,"commanded_velocity"):
+            robot .commanded_velocity .update (0.0 ,0.0 )
+        if hasattr (robot ,"observed_velocity"):
+            robot .observed_velocity .update (0.0 ,0.0 )
+
+    physical .integration_junction_ingress_active =False 
+    physical .integration_junction_ingress_uid =None 
+    physical .integration_junction_ingress_direction =pygame .Vector2 ()
+    physical .integration_junction_ingress_started_uids =set ()
+    physical .integration_junction_front_ready_uid =None 
+    physical .integration_junction_front_full_streak =0 
 
     print(
     "[InitialGridSpawnOnly] "
@@ -24118,6 +24220,12 @@ def initialize_deployment_fields(
     f"target_gap={target_gap:.2f} "
     "normal_position_lock=False"
     )      
+    print (
+    "[Init] "
+    "initial_motion=SPH_ONLY "
+    "junction_ingress_trigger=AFTER_STATIONARY_CONFIRMATION "
+    "continuous_forward_drive=False"
+    )
 
     return {
     "previous_front_count":len (front_row ),
@@ -24127,6 +24235,224 @@ def initialize_deployment_fields(
     "front_y":float (front_y ),
     }
 
+
+def current_junction_confirmation_ready(
+    perception: AdaptivePerception,
+) -> bool:
+    junction = multi_dfs.current
+    if junction is None:
+        return False
+    if junction.parent_junction_uid is None:
+        return bool(
+            perception.junction_confirmed
+            and perception.state in {
+                PerceptionState.BRANCHES_READY,
+                PerceptionState.PHYSICAL_DFS,
+            }
+        )
+    session = multi_dfs.child_session
+    return bool(
+        session is not None
+        and session.stationary_confirmed
+        and junction.parent_junction_uid == session.parent_junction_uid
+        and junction.incoming_branch_uid == session.parent_branch_uid
+    )
+
+
+def start_current_junction_ingress_if_ready(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+) -> None:
+    junction = multi_dfs.current
+    if junction is None:
+        return
+    started_uids = getattr(
+        physical,
+        "integration_junction_ingress_started_uids",
+        set(),
+    )
+    if junction.junction_uid in started_uids:
+        return
+    if not current_junction_confirmation_ready(perception):
+        return
+    if not perception.anchor_fixed:
+        return
+    if not perception.provisional_guard_started or not perception.provisional_guards:
+        return
+
+    forward = junction.ingress_direction_local
+    if forward is None or forward.length_squared() <= physical.EPSILON:
+        raise RuntimeError(
+            "confirmed Junction has no valid ingress direction: "
+            f"{junction.junction_uid}"
+        )
+    forward = forward.normalize()
+    physical.integration_junction_ingress_active = True
+    physical.integration_junction_ingress_uid = junction.junction_uid
+    physical.integration_junction_ingress_direction = forward.copy()
+    physical.integration_junction_front_ready_uid = None
+    physical.integration_junction_front_full_streak = 0
+    started_uids.add(junction.junction_uid)
+    physical.integration_junction_ingress_started_uids = started_uids
+
+    movable_normals = [
+        robot
+        for robot in robots
+        if robot is not perception.leader and robot.role == "NORMAL"
+    ]
+    print(
+        "[JunctionIngressStart] "
+        f"junction={junction.junction_uid} "
+        f"depth={multi_dfs.depth} "
+        f"normal_count={len(movable_normals)} "
+        f"direction=({forward.x:.3f},{forward.y:.3f}) "
+        "trigger=STATIONARY_JUNCTION_CONFIRMED"
+    )
+
+
+def apply_current_junction_normal_ingress_drive(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+    dt: float,
+) -> None:
+    if not getattr(physical, "integration_junction_ingress_active", False):
+        return
+    junction = multi_dfs.current
+    if (
+        junction is None
+        or getattr(physical, "integration_junction_ingress_uid", None)
+        != junction.junction_uid
+    ):
+        return
+    forward = getattr(
+        physical,
+        "integration_junction_ingress_direction",
+        pygame.Vector2(),
+    )
+    if forward.length_squared() <= physical.EPSILON:
+        return
+    forward = forward.normalize()
+    for robot in robots:
+        if robot is perception.leader or robot.role != "NORMAL":
+            continue
+        current_forward_speed = float(
+            robot.velocity.dot(forward)
+        )
+        if current_forward_speed < JUNCTION_INGRESS_TARGET_SPEED:
+            forward_deficit = (
+                JUNCTION_INGRESS_TARGET_SPEED
+                - current_forward_speed
+            )
+            robot.velocity += forward * forward_deficit
+    forward_speeds = [
+        float(robot.velocity.dot(forward))
+        for robot in robots
+        if (
+            robot is not perception.leader
+            and robot.role == "NORMAL"
+        )
+    ]
+    if physical.integration_frame % 10 == 0 and forward_speeds:
+        print(
+            "[JunctionIngressDrive] "
+            f"junction={junction.junction_uid} "
+            f"normal_count={len(forward_speeds)} "
+            f"forward_min={min(forward_speeds):.2f} "
+            f"forward_mean={float(np.mean(forward_speeds)):.2f} "
+            f"forward_max={max(forward_speeds):.2f} "
+            f"target={JUNCTION_INGRESS_TARGET_SPEED:.2f}"
+        )
+
+
+def _ray_circle_hit_distance(
+    origin: pygame.Vector2,
+    direction: pygame.Vector2,
+    center: pygame.Vector2,
+    radius: float,
+) -> float | None:
+    relative = center - origin
+    projection = relative.dot(direction)
+    if projection <= 0.0:
+        return None
+    perpendicular_sq = relative.length_squared() - projection * projection
+    radius_sq = radius * radius
+    if perpendicular_sq > radius_sq:
+        return None
+    offset = math.sqrt(max(0.0, radius_sq - perpendicular_sq))
+    distance = projection - offset
+    if distance < 0.0:
+        distance = projection + offset
+    return float(distance) if distance >= 0.0 else None
+
+
+def update_current_junction_front_normal_occupancy(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+    lidar_frame: LidarFrame,
+) -> None:
+    if not getattr(physical, "integration_junction_ingress_active", False):
+        return
+    junction = multi_dfs.current
+    if junction is None or not perception.anchor_fixed:
+        return
+    anchor = perception.leader
+    front_indices = [
+        index
+        for index, angle in enumerate(lidar_frame.angles)
+        if abs(float(angle)) <= JUNCTION_FRONT_RAY_HALF_ANGLE_DEG
+    ]
+    if not front_indices:
+        return
+    normal_hit_count = 0
+    for index in front_indices:
+        direction = _body_local_unit(perception, float(lidar_frame.angles[index]))
+        if direction.length_squared() <= physical.EPSILON:
+            continue
+        direction = direction.normalize()
+        wall_distance = float(lidar_frame.raw[index])
+        nearest_robot = None
+        nearest_distance = float("inf")
+        for robot in robots:
+            if robot is anchor:
+                continue
+            hit_distance = _ray_circle_hit_distance(
+                anchor.position,
+                direction,
+                robot.position,
+                float(robot.radius),
+            )
+            if hit_distance is None or hit_distance >= wall_distance:
+                continue
+            if hit_distance < nearest_distance:
+                nearest_distance = hit_distance
+                nearest_robot = robot
+        if nearest_robot is not None and nearest_robot.role == "NORMAL":
+            normal_hit_count += 1
+
+    strict_full = normal_hit_count == len(front_indices)
+    physical.integration_junction_front_full_streak = (
+        physical.integration_junction_front_full_streak + 1
+        if strict_full
+        else 0
+    )
+    ready = (
+        physical.integration_junction_front_full_streak
+        >= JUNCTION_FRONT_OCCUPANCY_DWELL_FRAMES
+    )
+    if ready:
+        physical.integration_junction_front_ready_uid = junction.junction_uid
+    if physical.integration_frame % 10 == 0:
+        print(
+            "[JunctionFrontNormalRays] "
+            f"junction={junction.junction_uid} "
+            f"normal_hits={normal_hit_count}/{len(front_indices)} "
+            f"strict_full={strict_full} "
+            f"streak={physical.integration_junction_front_full_streak}/"
+            f"{JUNCTION_FRONT_OCCUPANCY_DWELL_FRAMES} ready={ready}"
+        )
 
 
 def refresh_centered_deployment_physics(
@@ -25262,7 +25588,70 @@ physical :types .ModuleType ,
 
         return total_force 
 
+    def anchor_tree_follow_force(
+        robot: Any,
+        forward: pygame.Vector2,
+        lateral: pygame.Vector2,
+    ) -> pygame.Vector2:
+        """Add weak local guidance only when a parent link is stretched."""
+        parent = getattr(robot, "integration_anchor_follow_parent", None)
+        if parent is None:
+            return pygame.Vector2()
 
+        observations = observe_local_neighbors(
+            robot,
+            [parent],
+            forward,
+            lateral_axis=lateral,
+            max_range=physical.COMM_RANGE,
+        )
+        if not observations:
+            return pygame.Vector2()
+        obs = observations[0]
+        if obs.relative_axial <= 0.0:
+            return pygame.Vector2()
+
+        follow_start = max(
+            1.5 * float(physical.REFERENCE_EQUILIBRIUM_SPACING),
+            0.35 * float(physical.COMM_RANGE),
+        )
+        follow_full = max(
+            follow_start + physical.EPSILON,
+            0.80 * float(physical.COMM_RANGE),
+        )
+        stretch_ratio = float(
+            np.clip(
+                (obs.relative_range - follow_start)
+                / max(follow_full - follow_start, physical.EPSILON),
+                0.0,
+                1.0,
+            )
+        )
+        if stretch_ratio <= 0.0:
+            return pygame.Vector2()
+
+        force_limit = float(
+            getattr(
+                physical,
+                "ROUTE_FORCE",
+                adaptive.LOCAL_FORWARD_DRIVE_FORCE,
+            )
+        )
+        forward_force = force_limit * stretch_ratio
+        lateral_force = float(
+            np.clip(
+                0.20
+                * force_limit
+                * stretch_ratio
+                * (
+                    obs.relative_lateral
+                    / max(obs.relative_range, physical.EPSILON)
+                ),
+                -0.20 * force_limit,
+                0.20 * force_limit,
+            )
+        )
+        return forward * forward_force + lateral * lateral_force
 
     def current_branch_route_force (
     robot :Any ,
@@ -25371,123 +25760,36 @@ physical :types .ModuleType ,
         tangent =tangent .normalize ()
         normal =normal .normalize ()
 
-        base_drive_force =float (
-        getattr (
-        physical ,
-        "ROUTE_FORCE",
-        adaptive .LOCAL_FORWARD_DRIVE_FORCE ,
-        )
-        )
-
         if branch_phase in {
-        BranchPhase .FRONTIER_BOOTSTRAP ,
-        BranchPhase .EXPLORE ,
-        BranchPhase .FILL ,
+            BranchPhase.FRONTIER_BOOTSTRAP,
+            BranchPhase.EXPLORE,
         }:
-            drive_force =3.0 *base_drive_force 
-        else :
-            drive_force =base_drive_force 
+            # The LiDAR Anchor is the tree root, not a follower.
+            if (
+                getattr(robot, "is_lidar_robot", False)
+                or robot.robot_id == LIDAR_ROBOT_ID
+            ):
+                return pygame.Vector2()
+            return anchor_tree_follow_force(robot, tangent, normal)
 
-        centering_gain =float (
-        getattr (
-        physical ,
-        "CENTERING_GAIN",
-        1.0 ,
-        )
-        )
-        peer_observations =observe_local_neighbors (
-        robot ,
-        getattr (physical ,"integration_current_robots",()),
-        tangent ,
-        max_range =physical .COMM_RANGE ,
-        predicate =lambda other :(
-        other .role =="NORMAL"and not other .base_reserve 
-        ),
-        )
-        local_lateral_error =(
-        float (np .median ([
-        observation .relative_lateral 
-        for observation in peer_observations 
-        ]))
-        if peer_observations else 0.0 
-        )
+        # Once a dead end is reached, release the follower tree and let the
+        # NORMAL body evolve through SPH alone.
+        if branch_phase == BranchPhase.FILL:
+            return pygame.Vector2()
 
-
-
-
-
-
-
-
-
-
-
+        # Backtracking has no branch-wide forward/lateral guidance: only the
+        # physical Shepherd contact force is added to the SPH body.
         if branch_phase in {
-        BranchPhase .FRONTIER_BOOTSTRAP ,
-        BranchPhase .EXPLORE ,
-        BranchPhase .FILL ,
+            BranchPhase.PRESSURE_PUSH,
+            BranchPhase.FLOW_BACKTRACK,
         }:
-
-            lateral_force =(
-            centering_gain 
-            *local_lateral_error 
+            return current_shepherd_contact_force(
+                robot,
+                descriptor,
+                branch_uid,
             )
 
-            max_lateral_force =(
-            0.45 *drive_force 
-            )
-
-            lateral_force =max (
-            -max_lateral_force ,
-            min (
-            max_lateral_force ,
-            lateral_force ,
-            ),
-            )
-
-            return (
-            tangent *drive_force 
-            +normal *lateral_force 
-            )
-
-
-
-        if branch_phase in {
-        BranchPhase .PRESSURE_PUSH ,
-        BranchPhase .FLOW_BACKTRACK ,
-        }:
-
-            lateral_force =(
-            centering_gain 
-            *local_lateral_error 
-            )
-
-            lateral_limit =(
-            0.35 *drive_force 
-            )
-
-            lateral_force =max (
-            -lateral_limit ,
-            min (
-            lateral_limit ,
-            lateral_force ,
-            ),
-            )
-
-            force =(
-            normal *lateral_force 
-            )
-
-            force +=current_shepherd_contact_force (
-            robot ,
-            descriptor ,
-            branch_uid ,
-            )
-            return force 
-
-        return original_route_force (
-        robot 
-        )
+        return original_route_force(robot)
 
     physical .compute_route_force =(
     current_branch_route_force 
@@ -29181,6 +29483,8 @@ def main (argv :Sequence [str ]|None =None )->int :
     install_current_branch_physical_drive (
     physical 
     )
+    install_lidar_as_sph_member (physical )
+    install_junction_ingress_comm_policy (physical )
     def integration_log_sink (active_robots :Sequence [Any ],reason :str )->Path :
         """Keep the reference module's legacy CSV untouched."""
         physical .metrics .saved =True 
@@ -29210,7 +29514,11 @@ def main (argv :Sequence [str ]|None =None )->int :
     print (f"[Init] initial_mean_density={initial_mean_density :.6f}")
     print (f"[Init] reference_density={reference_density :.6f}")
     print ("[Init] artificial_initial_compression=False")
-    print ("[Init] SPH_from_first_frame=True local_forward_from_first_frame=True")
+    print (
+    "[Init] SPH_from_first_frame=True "
+    "anchor_is_sph_member=True "
+    "initial_route_forward=False"
+    )
     print (
     "[Init] physical_shepherd_only=True "
     "invisible_return_curtain=False"
@@ -29365,10 +29673,11 @@ def main (argv :Sequence [str ]|None =None )->int :
                 dt,
             )
 
-            control_initial_mobile_anchor (
-            physical ,
-            perception ,
-            robots ,
+            apply_current_junction_normal_ingress_drive(
+                physical,
+                perception,
+                robots,
+                dt,
             )
 
             if not final_return_control_active :
@@ -29391,20 +29700,6 @@ def main (argv :Sequence [str ]|None =None )->int :
                 physical ,
                 perception ,
                 robots ,
-                )
-
-                apply_anchor_prep_corridor_yield (
-                physical ,
-                perception ,
-                robots ,
-                dt ,
-                )
-
-                enforce_anchor_fan_no_overtake (
-                physical ,
-                perception ,
-                robots ,
-                dt ,
                 )
 
                 update_current_branch_cycle (
@@ -29752,13 +30047,6 @@ def main (argv :Sequence [str ]|None =None )->int :
             and not return_update_phase
             ):
 
-                enforce_anchor_fan_no_overtake (
-                physical ,
-                perception ,
-                robots ,
-                dt ,
-                )
-
                 perception .enforce_anchor ()
 
             spatial_grid =physical .build_spatial_grid (
@@ -29923,6 +30211,12 @@ def main (argv :Sequence [str ]|None =None )->int :
                 lidar_frame ,
                 )
 
+            start_current_junction_ingress_if_ready(
+                physical,
+                perception,
+                robots,
+            )
+
             if parent_guard_reformation_pending :
                 update_parent_guard_reformation (
                 physical ,
@@ -29952,6 +30246,13 @@ def main (argv :Sequence [str ]|None =None )->int :
                 physical ,
                 perception ,
                 robots ,
+                )
+
+                update_current_junction_front_normal_occupancy(
+                    physical,
+                    perception,
+                    robots,
+                    lidar_frame,
                 )
 
                 cycle_junction =multi_dfs .current 
