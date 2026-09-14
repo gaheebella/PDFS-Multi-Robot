@@ -584,9 +584,15 @@ ROBOT_RADIUS = 1.60 * MAP_SCALE
 GRID_SPACING = 4.00 * MAP_SCALE
 GRID_ROW_SPACING = 3.80 * MAP_SCALE
 
-SMOOTHING_LENGTH = 22.0 * MAP_SCALE
+# Keep the initial lattice clear of both Base-corridor side walls so early
+# SPH expansion has lateral room before any wall contact.
+INITIAL_GRID_SIDE_MARGIN = 8.0 * MAP_SCALE
+
+# Keep signed-pressure interaction active through the communication-safe span.
+SMOOTHING_LENGTH = 40.0 * MAP_SCALE
 PRESSURE_GAIN = 2800.0
-STIFFNESS_EXPONENT = 0.2
+# Preserve a meaningful signed-pressure response below reference density.
+STIFFNESS_EXPONENT = 0.5
 VISCOSITY_XI1 = 0.9
 VISCOSITY_XI2 = 1.2
 MOTION_SPEED_MULTIPLIER = 4.5
@@ -2328,7 +2334,9 @@ class Robot:
                 return
 
         self.velocity += self.acceleration * dt
-        if self.role in {"NORMAL", "FRONTIER_SHEPHERD"}:
+        # Only the rigid Frontier/Shepherd formation needs corridor-lateral
+        # damping.  NORMAL robots remain free to deform under SPH.
+        if self.role == "FRONTIER_SHEPHERD":
             region = get_robot_region(self.position)
             lateral_decay = math.exp(
                 -CORRIDOR_LATERAL_VELOCITY_DAMPING * dt
@@ -4774,9 +4782,23 @@ def resolve_local_frontier_handoff_depth(
 
 def create_grid_robots(robot_count: int):
     robots = []
-    left = center_x - half_width + ROBOT_RADIUS + 4 * MAP_SCALE
-    right = center_x + half_width - ROBOT_RADIUS - 4 * MAP_SCALE
-    top = center_y + half_width + 12 * MAP_SCALE
+    usable_left = (
+        center_x
+        - half_width
+        + ROBOT_RADIUS
+        + INITIAL_GRID_SIDE_MARGIN
+    )
+    usable_right = (
+        center_x
+        + half_width
+        - ROBOT_RADIUS
+        - INITIAL_GRID_SIDE_MARGIN
+    )
+    top = (
+        center_y
+        + half_width
+        + 12 * MAP_SCALE
+    )
     bottom = (
         center_y
         + half_width
@@ -4784,15 +4806,37 @@ def create_grid_robots(robot_count: int):
         - ROBOT_RADIUS
         - 7 * MAP_SCALE
     )
-    per_row = max(1, int((right - left) // GRID_SPACING) + 1)
+    per_row = max(
+        1,
+        int((usable_right - usable_left) // GRID_SPACING) + 1,
+    )
+
     for robot_id in range(robot_count):
-        row, column = divmod(robot_id, per_row)
-        x = left + column * GRID_SPACING
+        row, column = divmod(
+            robot_id,
+            per_row,
+        )
+        row_start = row * per_row
+        row_count = min(
+            per_row,
+            robot_count - row_start,
+        )
+        row_width = (row_count - 1) * GRID_SPACING
+        row_left = center_x - 0.5 * row_width
+        x = row_left + column * GRID_SPACING
         y = bottom - row * GRID_ROW_SPACING
+
         if y < top:
-            print(f"Warning: only {len(robots)} robots fit in the entrance.")
+            print(
+                f"Warning: only {len(robots)} "
+                "robots fit in the entrance."
+            )
             break
-        robots.append(Robot(x, y, robot_id))
+
+        robots.append(
+            Robot(x, y, robot_id)
+        )
+
     return robots
 
 
@@ -7471,52 +7515,7 @@ def get_lane_preserving_cohort_direction(
     branch: str,
     final_target: Optional[pygame.Vector2] = None,
 ) -> pygame.Vector2:
-    """Route a whole-width cohort through the Junction without center collapse.
-
-    The spawn-lane x coordinate is continuously mapped to a lateral Branch
-    coordinate.  Robots therefore turn as parallel streamlines instead of all
-    aiming at the same branch-mouth point.
-    """
-    region = get_robot_region(robot.position)
-    lane_offset = get_cohort_lane_offset(robot)
-
-    if region == "BOTTOM":
-        target = pygame.Vector2(
-            center_x + lane_offset,
-            center_y + half_width - FILL_LANE_LOOKAHEAD * 0.35,
-        )
-        return normalized_direction_toward(robot.position, target)
-
-    if region == "JUNCTION":
-        if branch == "UP":
-            target = pygame.Vector2(
-                center_x + lane_offset,
-                center_y - half_width - FILL_LANE_LOOKAHEAD,
-            )
-        elif branch == "LEFT":
-            target = pygame.Vector2(
-                center_x - half_width - FILL_LANE_LOOKAHEAD,
-                center_y + lane_offset,
-            )
-        else:
-            target = pygame.Vector2(
-                center_x + half_width + FILL_LANE_LOOKAHEAD,
-                center_y + lane_offset,
-            )
-        return normalized_direction_toward(robot.position, target)
-
-    if region == branch:
-        axial_target = (
-            final_target.copy()
-            if final_target is not None
-            else get_branch_tip_target(branch)
-        )
-        if branch == "UP":
-            axial_target.x = center_x + lane_offset
-        else:
-            axial_target.y = center_y + lane_offset
-        return normalized_direction_toward(robot.position, axial_target)
-
+    """Route direction without preserving the initial deployment lane."""
     return geodesic_edf_direction(
         robot.position,
         branch,
@@ -8170,19 +8169,25 @@ def evaluate_flow_preserving_rollout(
                     accelerations[i] += viscosity_force
                     accelerations[j] -= viscosity_force
 
-                repulsion = (
-                    REPULSION_GAIN
-                    * (
-                        1.0
-                        / max(distance, SAFE_RADIUS) ** 2
+                direction_away = r_ij / (distance + EPSILON)
+
+                # Match the real SPH dynamics: explicit repulsion protects
+                # only true safety-distance penetrations, while signed
+                # pressure regulates density and cohesion otherwise.
+                if distance < SAFE_RADIUS:
+                    penetration_ratio = (
+                        SAFE_RADIUS - distance
+                    ) / max(
+                        SAFE_RADIUS,
+                        EPSILON,
                     )
-                    * (
-                        r_ij
-                        / (distance + EPSILON)
+                    repulsion = (
+                        REPULSION_GAIN
+                        * penetration_ratio
+                        * direction_away
                     )
-                )
-                accelerations[i] += repulsion
-                accelerations[j] -= repulsion
+                    accelerations[i] += repulsion
+                    accelerations[j] -= repulsion
 
         for index, particle in enumerate(particles):
             region = get_robot_region(particle.position)
@@ -11282,24 +11287,30 @@ def update_initial_release_flow_event(
 
 
 def initial_safety_conditioning_active() -> bool:
-    """Keep shock guards until timeout or the event-triggered decay finishes."""
-    if phase not in {
-        SimulationPhase.MOVE_TO_JUNCTION,
-        SimulationPhase.EXPLORE_BRANCH,
-    }:
+    """Apply temporary conditioning only after initial Base ingress."""
+
+    # Base -> J0 구간에서는 SPH를 처음부터 그대로 사용한다.
+    if phase == SimulationPhase.MOVE_TO_JUNCTION:
         return False
+
+    # 기존 EXPLORE_BRANCH safety logic은 유지한다.
+    if phase != SimulationPhase.EXPLORE_BRANCH:
+        return False
+
     if simulation_time < BASE_COMPRESSION_DURATION:
         return False
+
     if initial_release_event_time is not None:
         return (
             simulation_time - initial_release_event_time
             < INITIAL_RELEASE_EVENT_DECAY_TIME
         )
+
     return (
         simulation_time
-        < BASE_COMPRESSION_DURATION + INITIAL_SAFETY_WINDOW_DURATION
+        < BASE_COMPRESSION_DURATION
+        + INITIAL_SAFETY_WINDOW_DURATION
     )
-
 
 def get_base_compression_envelope() -> float:
     """Fast smooth rise, sustained compression, then a smooth release."""
@@ -11818,13 +11829,6 @@ def compute_route_force(robot):
                 force.y = (
                     -INITIAL_INGRESS_FORCE * scale * route_multiplier
                 )
-            if region == "BOTTOM":
-                lane_error = robot.ingress_lane_x - robot.position.x
-                force.x = clamp(
-                    INITIAL_INGRESS_LANE_GAIN * lane_error,
-                    -INITIAL_INGRESS_LANE_MAX_FORCE,
-                    INITIAL_INGRESS_LANE_MAX_FORCE,
-                )
     elif phase == SimulationPhase.FORM_JUNCTION_GUARDS:
         if region in BRANCHES:
             force = normalized_direction_toward(
@@ -12081,63 +12085,14 @@ def compute_route_force(robot):
                 * RETURN_EGRESS_FORCE
                 * RETURN_STRAGGLER_FORCE_MULTIPLIER
             )
-            lane_error = robot.ingress_lane_x - robot.position.x
-            force.x += clamp(
-                RETURN_LANE_GAIN * lane_error,
-                -RETURN_LANE_MAX_FORCE,
-                RETURN_LANE_MAX_FORCE,
-            )
         else:
             bottom_target = get_bottom_hold_point()
             y_distance = bottom_target.y - robot.position.y
             if y_distance > 0.0:
                 scale = max(RETURN_MIN_FORCE_SCALE, min(1.0, y_distance / RETURN_BRAKE_DISTANCE))
                 force.y = RETURN_EGRESS_FORCE * scale
-            lane_error = robot.ingress_lane_x - robot.position.x
-            force.x = clamp(RETURN_LANE_GAIN * lane_error, -RETURN_LANE_MAX_FORCE, RETURN_LANE_MAX_FORCE)
 
     force += compute_backtrack_bridge_force(robot)
-
-    cohort_phase = phase in {
-        SimulationPhase.EXPLORE_BRANCH,
-        SimulationPhase.FORM_SHEPHERD_BOUNDARY,
-        SimulationPhase.FILL_BEHIND_SHEPHERD,
-    }
-    lane_offset = (
-        get_cohort_lane_offset(robot)
-        if cohort_phase
-        and (
-            region in {"BOTTOM", "JUNCTION"}
-            or region == active_branch
-        )
-        else 0.0
-    )
-    if region in {"UP", "BOTTOM"}:
-        lateral_target = center_x + (
-            lane_offset
-            if region == "BOTTOM" or region == active_branch
-            else 0.0
-        )
-        force.x += CENTERING_GAIN * (
-            lateral_target - robot.position.x
-        )
-    elif region in {"LEFT", "RIGHT"}:
-        lateral_target = center_y + (
-            lane_offset if region == active_branch else 0.0
-        )
-        lateral_error = lateral_target - robot.position.y
-        if (
-            phase == SimulationPhase.FILL_BEHIND_SHEPHERD
-            and robot.role == "NORMAL"
-            and region == active_branch
-        ):
-            force.y += clamp(
-                FILL_BRANCH_LANE_CENTERING_GAIN * lateral_error,
-                -FILL_BRANCH_LANE_FORCE_LIMIT,
-                FILL_BRANCH_LANE_FORCE_LIMIT,
-            )
-        else:
-            force.y += CENTERING_GAIN * lateral_error
     return force
 
 
@@ -12215,24 +12170,29 @@ def compute_sph_forces(
                 continue
 
             distance = math.sqrt(distance_sq)
-            repulsion_force += (
-                REPULSION_GAIN
-                * (
-                    1.0
-                    / max(distance, SAFE_RADIUS) ** 2
+            direction_away = r_ij / (distance + EPSILON)
+
+            # Keep the explicit collision term local to true safety-distance
+            # penetrations.  Density regulation and cohesion outside this
+            # range remain the responsibility of signed SPH pressure.
+            if distance < SAFE_RADIUS:
+                penetration_ratio = (
+                    SAFE_RADIUS - distance
+                ) / max(
+                    SAFE_RADIUS,
+                    EPSILON,
                 )
-                * (
-                    r_ij
-                    / (distance + EPSILON)
+                repulsion_force += (
+                    REPULSION_GAIN
+                    * penetration_ratio
+                    * direction_away
                 )
-            )
 
             if getattr(robot_j, "is_lidar_robot", False):
                 continue
 
             neighbor_count += 1
             neighbor_center += robot_j.position
-            direction_away = r_ij / distance
             gradient = spiky_gradient(r_ij, SMOOTHING_LENGTH)
             coefficient = (
                 robot_i.pressure / max(robot_i.density**2, EPSILON)

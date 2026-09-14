@@ -5550,19 +5550,13 @@ physical :types .ModuleType ,
         math .sin (yaw ),
         )
 
-        return (
-        forward 
-        *adaptive .LOCAL_FORWARD_DRIVE_FORCE 
-        *ROBOT_MOTION_SPEED_SCALE 
-        *weight 
-        )
+        return pygame.Vector2()
+
+
 
     physical .compute_route_force =(
     local_route_force 
     )
-
-
-
 
 
     physical .get_base_compression_envelope =(
@@ -16069,191 +16063,6 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         force =original_compute_route_force (robot )
         setattr (robot ,"last_physical_only_route_axial",0.0 )
         if (
-        anchor_flow_uid is not None 
-        and physical .phase in {
-        physical .SimulationPhase .FORM_JUNCTION_GUARDS ,
-        physical .SimulationPhase .JUNCTION_SWITCH ,
-        physical .SimulationPhase .EXPLORE_BRANCH ,
-        }
-        and robot .role =="NORMAL"
-        and not robot .base_reserve 
-        and not is_lidar 
-        ):
-            follow_parent =getattr (robot ,"integration_anchor_follow_parent",None )
-            descriptor =physical .branch_descriptors_by_uid .get (anchor_flow_uid )
-            if follow_parent is not None and descriptor is not None :
-                tangent ,lateral =physical .descriptor_local_basis (descriptor )
-                tangent =tangent .normalize ()
-                lateral =lateral .normalize ()
-                observations =observe_local_neighbors (
-                robot ,
-                [follow_parent ],
-                tangent ,
-                lateral_axis =lateral ,
-                max_range =physical .COMM_RANGE ,
-                )
-                if observations :
-                    observation =observations [0 ]
-                    parent_vector =(
-                    tangent *float (observation .relative_axial )
-                    +lateral *float (observation .relative_lateral )
-                    )
-                    parent_distance =float (observation .relative_range )
-                    target_spacing =max (
-                    2.4 *float (physical .ROBOT_RADIUS ),
-                    0.85 *float (physical .GRID_SPACING ),
-                    )
-                    route_force_limit =float (getattr (
-                    physical ,
-                    "ROUTE_FORCE",
-                    adaptive .LOCAL_FORWARD_DRIVE_FORCE ,
-                    ))
-
-
-                    follow_force =pygame .Vector2 ()
-
-                    if (
-                    parent_distance >target_spacing 
-                    and parent_vector .length_squared ()
-                    >physical .EPSILON 
-                    ):
-                        pull_force =(
-                        parent_vector .normalize ()
-                        *min (
-                        1.05 *route_force_limit ,
-                        14.0 
-                        *(
-                        parent_distance 
-                        -target_spacing 
-                        ),
-                        )
-                        )
-                        follow_force +=pull_force 
-
-                    parent_velocity =getattr (
-                    follow_parent ,
-                    "velocity",
-                    pygame .Vector2 (),
-                    )
-
-
-
-                    velocity_match_force =(
-                    parent_velocity 
-                    -robot .velocity 
-                    )*5.0 
-                    follow_force +=velocity_match_force 
-
-
-
-
-
-
-
-                    parent_forward_speed =float (
-                    parent_velocity .dot (tangent )
-                    )
-                    robot_forward_speed =float (
-                    robot .velocity .dot (tangent )
-                    )
-
-                    axial_speed_error =(
-                    parent_forward_speed 
-                    -robot_forward_speed 
-                    )
-
-                    follow_force +=(
-                    tangent 
-                    *float (
-                    np .clip (
-                    12.0 *axial_speed_error ,
-                    -0.75 *route_force_limit ,
-                    1.15 *route_force_limit ,
-                    )
-                    )
-                    )
-
-                    physical .limit_vector (
-                    follow_force ,
-                    1.20 *route_force_limit ,
-                    )
-
-                    force +=follow_force 
-        if (
-        anchor_flow_uid is not None 
-        and physical .phase in {
-        physical .SimulationPhase .FORM_JUNCTION_GUARDS ,
-        physical .SimulationPhase .JUNCTION_SWITCH ,
-        physical .SimulationPhase .EXPLORE_BRANCH ,
-        }
-        and robot .role =="NORMAL"
-        and not robot .base_reserve 
-        and not is_lidar 
-        ):
-            descriptor =physical .branch_descriptors_by_uid .get (anchor_flow_uid )
-            anchor =next (
-            (other for other in getattr (physical ,"integration_current_robots",())
-            if getattr (other ,"is_lidar_robot",False )
-            or other .robot_id ==LIDAR_ROBOT_ID ),
-            None ,
-            )
-            if descriptor is not None and anchor is not None :
-                tangent ,lateral =physical .descriptor_local_basis (descriptor )
-                tangent =tangent .normalize ()
-                lateral =lateral .normalize ()
-                observations =observe_local_neighbors (
-                robot ,[anchor ],tangent ,lateral_axis =lateral ,
-                max_range =physical .COMM_RANGE ,
-                )
-                if observations :
-                    observation =observations [0 ]
-                    rear_gap =float (observation .relative_axial )
-                    desired_gap =float (physical .integration_anchor_target_gap )
-                    route_force_limit =float (getattr (
-                    physical ,"ROUTE_FORCE",
-                    adaptive .LOCAL_FORWARD_DRIVE_FORCE ,
-                    ))
-                    robot_forward_speed =float (robot .velocity .dot (tangent ))
-                    anchor_forward_speed =(
-                    robot_forward_speed 
-                    +float (observation .relative_axial_velocity )
-                    )
-                    closing_speed =max (
-                    0.0 ,
-                    robot_forward_speed -anchor_forward_speed ,
-                    )
-                    braking_gap =2.5 *desired_gap 
-                    if rear_gap <braking_gap :
-                        if closing_speed >0.0 :
-                            force -=tangent *min (
-                            route_force_limit ,
-                            8.0 *closing_speed ,
-                            )
-                        if rear_gap <1.5 *desired_gap :
-                            forward_component =float (force .dot (tangent ))
-                            if forward_component >0.0 :
-                                force -=tangent *forward_component 
-                        if rear_gap <desired_gap :
-                            gap_error =desired_gap -rear_gap 
-                            force -=tangent *min (
-                            route_force_limit ,
-                            10.0 *gap_error +6.0 *closing_speed ,
-                            )
-                    allowed_half_width =(
-                    float (physical .integration_anchor_fan_base_half_width )
-                    +float (physical .integration_anchor_fan_widening_rate )
-                    *max (0.0 ,rear_gap )
-                    )
-                    lateral_excess =abs (float (observation .relative_lateral ))-allowed_half_width 
-                    if lateral_excess >0.0 :
-                        direction_to_center =(
-                        1.0 if observation .relative_lateral >0.0 else -1.0 
-                        )
-                        force +=lateral *direction_to_center *min (
-                        0.60 *route_force_limit ,
-                        5.0 *lateral_excess ,
-                        )
-        if (
         physical .phase in {
         physical .SimulationPhase .PRESSURE_PUSH ,
         physical .SimulationPhase .FLOW_BACKTRACK ,
@@ -24236,74 +24045,12 @@ robots :Sequence [Any ],
         )
 
 
-def center_initial_grid_formation (
-physical :types .ModuleType ,
-robots :Sequence [Any ],
-)->dict [str ,float |int |bool ]:
-    """Repack whole rows so the actual front row has a center robot."""
-    left =(
-    physical .center_x -physical .half_width 
-    +physical .ROBOT_RADIUS +4.0 *physical .MAP_SCALE 
-    )
-    right =(
-    physical .center_x +physical .half_width 
-    -physical .ROBOT_RADIUS -4.0 *physical .MAP_SCALE 
-    )
-    nominal_per_row =max (
-    1 ,int ((right -left )//physical .GRID_SPACING )+1 
-    )
-    full_rows ,remainder =divmod (len (robots ),nominal_per_row )
-    previous_front_count =remainder or nominal_per_row 
-    row_counts =[nominal_per_row ]*full_rows 
-    if remainder :
-        if remainder %2 ==0 and row_counts :
-            row_counts [-1 ]-=1 
-            remainder +=1 
-        row_counts .append (remainder )
-    bottom_y =(
-    physical .center_y +physical .half_width +physical .base_length 
-    -physical .ROBOT_RADIUS -7.0 *physical .MAP_SCALE 
-    )
-    cursor =0 
-    for row ,count in enumerate (row_counts ):
-        row_y =bottom_y -row *physical .GRID_ROW_SPACING 
-        for column in range (count ):
-            robot =robots [cursor ]
-            robot .position .update (
-            physical .center_x 
-            +(column -0.5 *(count -1 ))*physical .GRID_SPACING ,
-            row_y ,
-            )
-            cursor +=1 
-    if cursor !=len (robots ):
-        raise RuntimeError ("front-center deployment did not place every robot")
-    front_count =row_counts [-1 ]
-    audit ={
-    "previous_front_count":previous_front_count ,
-    "previous_center_robot":previous_front_count %2 ==1 ,
-    "front_count":front_count ,
-    "corridor_center_x":float (physical .center_x ),
-    "front_y":bottom_y -(len (row_counts )-1 )*physical .GRID_ROW_SPACING ,
-    }
-    print ("[LiDAR Initial Placement]")
-    print (
-    f"previous_front_row_robot_count={previous_front_count } "
-    f"previous_center_robot={audit ['previous_center_robot']}"
-    )
-    print (
-    f"new_front_row_robot_count={front_count } "
-    f"corridor_center_x={physical .center_x :.3f}"
-    )
-    return audit 
-
 
 def initialize_deployment_fields(
     physical: types.ModuleType,
     robots: Sequence[Any],
 )->dict[str, float | int | bool]:
-    # Keep the original single-junction grid exactly; NORMAL positions are not
-    # repacked for the Multi-Junction deployment.
-
+ 
     for robot in robots:
         robot.body_yaw = -0.5 * math.pi
         robot.propulsion_weight = adaptive.LOCAL_FOLLOWER_DRIVE_WEIGHT
@@ -24361,16 +24108,16 @@ def initialize_deployment_fields(
     if hasattr (anchor ,"observed_velocity"):
         anchor .observed_velocity .update (0.0 ,0.0 )
 
-    print (
-    "[InitialGridPreserved] "
-    f"robots={len (robots )} "
-    f"anchor_id={anchor .robot_id } "
-    f"front_row={len (front_row )} "
-    f"anchor=({anchor .position .x :.2f},"
-    f"{anchor .position .y :.2f}) "
-    f"target_gap={target_gap :.2f} "
-    "normal_repack=False"
-    )
+    print(
+    "[InitialGridSpawnOnly] "
+    f"robots={len(robots)} "
+    f"anchor_id={anchor.robot_id} "
+    f"front_row={len(front_row)} "
+    f"anchor=({anchor.position.x:.2f},"
+    f"{anchor.position.y:.2f}) "
+    f"target_gap={target_gap:.2f} "
+    "normal_position_lock=False"
+    )      
 
     return {
     "previous_front_count":len (front_row ),
@@ -29625,13 +29372,6 @@ def main (argv :Sequence [str ]|None =None )->int :
             )
 
             if not final_return_control_active :
-
-                enforce_junction_entry_anchor_lead (
-                physical ,
-                perception ,
-                robots ,
-                dt ,
-                )
 
                 maintain_anchor_breakout (
                 physical ,
