@@ -589,8 +589,8 @@ GRID_ROW_SPACING = 3.80 * MAP_SCALE
 INITIAL_GRID_SIDE_MARGIN = 8.0 * MAP_SCALE
 
 # Keep signed-pressure interaction active through the communication-safe span.
-SMOOTHING_LENGTH = 40.0 * MAP_SCALE
-PRESSURE_GAIN = 2800.0
+SMOOTHING_LENGTH = 46.0 * MAP_SCALE
+PRESSURE_GAIN = 3100.0
 # Preserve a meaningful signed-pressure response below reference density.
 STIFFNESS_EXPONENT = 0.5
 VISCOSITY_XI1 = 0.9
@@ -1265,11 +1265,11 @@ def _point_to_wall_segment_distance_squared(
 
 
 def is_walkable(position: pygame.Vector2, radius: float) -> bool:
-    """Require the whole circular robot body to remain inside the physical map."""
+    """Allow exact wall contact; reject only circular-body penetration."""
     if not is_region_allowed(position):
         return False
 
-    clearance = float(radius) + 0.50
+    clearance = float(radius)
     clearance_sq = clearance * clearance
     point = pygame.Vector2(position)
 
@@ -1278,10 +1278,12 @@ def is_walkable(position: pygame.Vector2, radius: float) -> bool:
         end = pygame.Vector2(
             cross_points[(index + 1) % len(cross_points)]
         )
-        if (
-            _point_to_wall_segment_distance_squared(point, start, end)
-            <= clearance_sq
-        ):
+        wall_distance_sq = _point_to_wall_segment_distance_squared(
+            point,
+            start,
+            end,
+        )
+        if wall_distance_sq < clearance_sq:
             return False
 
     return True
@@ -1320,16 +1322,10 @@ def constrain_final_return_gate_crossing(
 
 
 def wall_collision_velocity(component: float) -> float:
-    """Apply a small, damped rebound during pressure-driven forward flow."""
-    if (
-        phase in {
-            SimulationPhase.MOVE_TO_JUNCTION,
-            SimulationPhase.EXPLORE_BRANCH,
-        }
-        and simulation_time >= BASE_COMPRESSION_DURATION
-    ):
-        return -component * INITIAL_WALL_RESTITUTION
-    return 0.0
+    """Reflect the wall-normal velocity component in every phase."""
+    if abs(component) <= EPSILON:
+        return 0.0
+    return -component * INITIAL_WALL_RESTITUTION
 
 
 def is_mask_clear_at(position: pygame.Vector2, clearance: float = 0.0) -> bool:
@@ -12283,14 +12279,28 @@ def compute_sph_forces(
             robot_i,
             route_force,
         )
-        absolute_damping = (
-            DAMPING
-            + (
-                INITIAL_SAFETY_EXTRA_DAMPING
-                if release_active
-                else 0.0
+        junction_ingress_normal = (
+            robot_i.role == "NORMAL"
+            and bool(
+                globals().get(
+                    "integration_junction_ingress_active",
+                    False,
+                )
             )
         )
+        if junction_ingress_normal:
+            # Preserve the common translation injected by the multi-Junction
+            # ingress controller while retaining SPH-relative forces.
+            absolute_damping = 0.0
+        else:
+            absolute_damping = (
+                DAMPING
+                + (
+                    INITIAL_SAFETY_EXTRA_DAMPING
+                    if release_active
+                    else 0.0
+                )
+            )
         total = (
             sph_force
             + goal_force

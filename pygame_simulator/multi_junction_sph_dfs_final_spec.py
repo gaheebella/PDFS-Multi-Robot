@@ -34,9 +34,10 @@ from pygame_simulator import (
 
 WINDOW_SIZE = (1440, 900)
 ROBOT_MOTION_SPEED_SCALE = 20.0
-JUNCTION_INGRESS_TARGET_SPEED = (
-    20.0 * ROBOT_MOTION_SPEED_SCALE
-)
+JUNCTION_INGRESS_TARGET_SPEED = 30.0
+JUNCTION_INGRESS_COMMON_ACCEL_GAIN = 8.0
+JUNCTION_INGRESS_COMMON_ACCEL_MAX_RATIO = 0.35
+JUNCTION_INGRESS_FORWARD_SPEED_LIMIT = 34.0
 JUNCTION_FRONT_RAY_HALF_ANGLE_DEG = 30.0
 JUNCTION_FRONT_OCCUPANCY_DWELL_FRAMES = 3
 MAIN_RECT = pygame.Rect(16, 54, 824, 830)
@@ -109,6 +110,7 @@ GUARD_CAPTURE_LATERAL_MARGIN_RATIO =0.10
 GUARD_ASSIGN_MAX_AXIAL_WIDTH_RATIO =1.20 
 GUARD_ASSIGN_MAX_LATERAL_WIDTH_RATIO =1.20 
 GUARD_ASSIGN_MAX_PATH_WIDTH_RATIO =1.50 
+GUARD_SELECTION_MAX_DISTANCE_RATIO =1.50 
 GUARD_LATERAL_COVERAGE_BINS =9 
 GUARD_READINESS_LOG_PERIOD =10 
 GUARD_EDGE_SEAL_MARGIN_RATIO =0.25 
@@ -3326,6 +3328,15 @@ robots :Sequence [Any ],
         return 
 
     if (
+    getattr (
+    physical ,
+    "integration_junction_all_arrived_uid",
+    None ,
+    )!=junction .junction_uid
+    ):
+        return 
+
+    if (
     junction .parent_junction_uid is None 
     and not perception .handoff_complete
     ):
@@ -3347,7 +3358,7 @@ robots :Sequence [Any ],
         print (
         "[JunctionIngressStop] "
         f"junction={junction .junction_uid } "
-        "reason=GUARDS_READY_AND_FRONT_NORMAL_RAYS_FULL"
+        "reason=GUARDS_READY_FRONT_NORMAL_RAYS_FULL_AND_ALL_ARRIVED"
         )
 
 
@@ -11312,6 +11323,34 @@ radius :float ,
     return True 
 
 
+def collect_guard_slot_candidates_with_localization(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+    geometry: ProvisionalGuardGeometry,
+) -> list[Any]:
+    """Return nearby, walkable NORMALs for one localized Guard wall."""
+    center = (
+        geometry.mouth_center_world
+        or geometry.descriptor.observed_mouth_position
+    )
+    max_distance = (
+        GUARD_SELECTION_MAX_DISTANCE_RATIO
+        * float(geometry.mouth_span)
+    )
+    return [
+        robot
+        for robot in robots
+        if (
+            robot is not perception.leader
+            and robot.role == "NORMAL"
+            and not robot.base_reserve
+            and physical.is_walkable(robot.position, robot.radius)
+            and robot.position.distance_to(center) <= max_distance
+        )
+    ]
+
+
 def compute_full_guard_slot_assignment (
 physical :types .ModuleType ,
 geometry :ProvisionalGuardGeometry ,
@@ -11335,54 +11374,10 @@ candidates :Sequence [Any ],
         candidate_axials .append (float (axial ))
         candidate_laterals .append (float (lateral ))
     for slot_index ,slot in enumerate (geometry .slots ):
-        slot_axial ,slot_lateral =mouth_coords (slot )
         ranked =[]
         for robot in candidates :
-            axial ,lateral =mouth_coords (robot .position )
-            axial_delta =abs (axial -slot_axial )
-            lateral_delta =abs (lateral -slot_lateral )
             path_distance =robot .position .distance_to (slot )
-            if (
-            axial_delta >GUARD_ASSIGN_MAX_AXIAL_WIDTH_RATIO *width 
-            or lateral_delta 
-            >GUARD_ASSIGN_MAX_LATERAL_WIDTH_RATIO *width 
-            or path_distance >GUARD_ASSIGN_MAX_PATH_WIDTH_RATIO *width 
-            ):
-                continue 
-            opposite_side_penalty =float (
-            lateral 
-            *slot_lateral 
-            <0.0 
-            and min (
-            abs (lateral ),
-            abs (slot_lateral ),
-            )
-            >2.0 
-            *physical .ROBOT_RADIUS 
-            )
-
-            cost =(
-            4.0 *opposite_side_penalty 
-            +GUARD_WHO_AXIAL_WEIGHT 
-            *axial_delta 
-            /max (
-            width ,
-            physical .EPSILON ,
-            )
-            +3.0 
-            *GUARD_WHO_LATERAL_WEIGHT 
-            *lateral_delta 
-            /max (
-            width ,
-            physical .EPSILON ,
-            )
-            +GUARD_WHO_PATH_WEIGHT 
-            *path_distance 
-            /max (
-            width ,
-            physical .EPSILON ,
-            )
-            )
+            cost =path_distance 
             ranked .append ((cost ,robot ))
         options [slot_index ]=sorted (
         ranked ,key =lambda item :(item [0 ],item [1 ].robot_id )
@@ -11415,6 +11410,70 @@ candidates :Sequence [Any ],
     for index in range (required )
     if index in robot_for_slot 
     ]
+
+    blocked_pairs: set[tuple[int, int]] = set()
+    path_cache: dict[tuple[int, int], bool] = {}
+
+    def rematch() -> list[tuple[Any, pygame.Vector2, int]]:
+        """Rebuild a one-to-one distance assignment after blocked paths."""
+        slot_for_robot: dict[int, int] = {}
+        robot_for_slot: dict[int, Any] = {}
+
+        def augment(slot_index: int, seen: set[int]) -> bool:
+            for _, robot in options[slot_index]:
+                pair_key = (slot_index, robot.robot_id)
+                if pair_key in blocked_pairs or robot.robot_id in seen:
+                    continue
+                seen.add(robot.robot_id)
+                previous_slot = slot_for_robot.get(robot.robot_id)
+                if previous_slot is None or augment(previous_slot, seen):
+                    slot_for_robot[robot.robot_id] = slot_index
+                    robot_for_slot[slot_index] = robot
+                    return True
+            return False
+
+        for slot_index in slot_order:
+            augment(slot_index, set())
+        return [
+            (robot_for_slot[index], geometry.slots[index].copy(), index)
+            for index in range(required)
+            if index in robot_for_slot
+        ]
+
+    # Path sampling is deliberately deferred until after the cheap distance
+    # matching.  Only selected pairs (and replacements) pay this cost.
+    for _repair_round in range(min(max(required, 1), 32)):
+        if len(assignment) < required:
+            break
+        invalid_pairs: list[tuple[int, int]] = []
+        for robot, slot, slot_index in assignment:
+            pair_key = (slot_index, robot.robot_id)
+            walkable = path_cache.get(pair_key)
+            if walkable is None:
+                try:
+                    waypoints = build_guard_entry_waypoints(
+                        physical,
+                        geometry,
+                        slot,
+                        slot_index,
+                        start_position=robot.position.copy(),
+                    )
+                    walkable = guard_entry_path_is_walkable(
+                        physical,
+                        robot.position,
+                        waypoints,
+                        robot.radius,
+                    )
+                except RuntimeError:
+                    walkable = False
+                path_cache[pair_key] = walkable
+            if not walkable:
+                invalid_pairs.append(pair_key)
+        if not invalid_pairs:
+            break
+        blocked_pairs.update(invalid_pairs)
+        assignment = rematch()
+
     distances =[
     robot .position .distance_to (slot )
     for robot ,slot ,_ in assignment 
@@ -11484,6 +11543,8 @@ candidates :Sequence [Any ],
     abs (geometry .sealing_lateral_max -max (assigned_laterals )))
     if assigned_laterals else 0.0 
     ),
+    "path_pairs_tested":len (path_cache ),
+    "blocked_pair_count":len (blocked_pairs ),
     }
     return assignment ,diagnostics 
 
@@ -11522,6 +11583,18 @@ diagnostics :dict [str ,Any ],
     for robot ,slot ,slot_index in selected :
         before =robot .position .copy ()
         robot .role ="JUNCTION_GUARD"
+        ingress_direction =getattr (
+        physical ,
+        "integration_junction_ingress_direction",
+        pygame .Vector2 (),
+        )
+        if ingress_direction .length_squared ()>physical .EPSILON :
+            ingress_direction =ingress_direction .normalize ()
+            forward_speed =float (robot .velocity .dot (ingress_direction ))
+            if forward_speed >0.0 :
+                robot .velocity -=ingress_direction *forward_speed 
+        robot .acceleration .update (0.0 ,0.0 )
+        robot .filtered_acceleration .update (0.0 ,0.0 )
         robot .integration_guard_waypoints =build_guard_entry_waypoints (
         physical ,
         geometry ,
@@ -11661,8 +11734,6 @@ robots :Sequence [Any ],
 
         physical .integration_guard_who_localization_enabled =True 
         physical .integration_placement_localization_enabled =True 
-
-
 
         candidates =collect_shallow_guard_candidates_with_localization (
         physical ,
@@ -12137,6 +12208,7 @@ robots :Sequence [Any ],
         settled_ratio =settled /max (len (guards ),1 )
         structurally_sealed =(
         len (guards )==len (geometry .slots )
+        and settled_ratio >=PROVISIONAL_WALL_SETTLED_RATIO
         and complete_rows ==geometry .layers 
         and minimum_span_ratio 
         >=physical .FRONTIER_LINE_MIN_SPAN_RATIO 
@@ -12168,6 +12240,7 @@ robots :Sequence [Any ],
         "ready":ready ,
         })
         reasons =[]
+        if settled_ratio <PROVISIONAL_WALL_SETTLED_RATIO :reasons .append ("settled_ratio")
         if complete_rows !=geometry .layers :reasons .append ("complete_rows")
         if minimum_span_ratio <physical .FRONTIER_LINE_MIN_SPAN_RATIO :reasons .append ("span_ratio")
         if maximum_edge_gap >physical .FRONTIER_LINE_MAX_EDGE_GAP :reasons .append ("edge_gap")
@@ -12338,6 +12411,8 @@ def install_thick_wall_readiness_audit (physical :types .ModuleType )->None :
             rows >=physical .THICK_MOUTH_GUARD_MIN_LAYERS 
             and columns >=physical .JUNCTION_GUARD_MIN_COUNT 
             and len (guards )>=rows *columns 
+            and branch_stats ["settled_ratio"]
+            >=PROVISIONAL_WALL_SETTLED_RATIO
             and complete_rows ==rows 
             and minimum_span_ratio 
             >=physical .FRONTIER_LINE_MIN_SPAN_RATIO 
@@ -19190,6 +19265,31 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
         )
 
 
+    def enforce_physical_wall_nonpenetration(
+    robot :Any ,
+    old_position :pygame .Vector2 ,
+    candidate_position :pygame .Vector2 ,
+    )->pygame .Vector2 :
+        """Prevent penetration only; never add wall-steering behavior."""
+        if physical .is_walkable (candidate_position ,robot .radius ):
+            return candidate_position .copy ()
+        if not physical .is_walkable (old_position ,robot .radius ):
+            return old_position .copy ()
+        displacement =candidate_position -old_position 
+        if displacement .length_squared ()<=physical .EPSILON :
+            return old_position .copy ()
+        low =0.0 
+        high =1.0 
+        for _ in range (14 ):
+            middle =0.5 *(low +high )
+            test_position =old_position +displacement *middle 
+            if physical .is_walkable (test_position ,robot .radius ):
+                low =middle 
+            else :
+                high =middle 
+        return old_position +displacement *low 
+
+
     def universal_robot_motion_limit (
     robot :Any ,
     old_position :pygame .Vector2 ,
@@ -19551,7 +19651,11 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
                     )
                     )
 
-        return current 
+        return enforce_physical_wall_nonpenetration (
+        robot ,
+        old_position ,
+        current ,
+        )
 
 
     def integrate_boundary_velocity (
@@ -22547,6 +22651,14 @@ robots :Sequence [Any ],
     None ,
     )==junction .junction_uid
     )
+    all_ingress_participants_arrived =(
+    junction is not None
+    and getattr (
+    physical ,
+    "integration_junction_all_arrived_uid",
+    None ,
+    )==junction .junction_uid
+    )
     eligible =[r for r in robots if r .role =="NORMAL"and not r .base_reserve ]
     scale =float (np .median ([g .mouth_span for g in perception .provisional_guards if g .mouth_span >0.0 ])if perception .provisional_guards else 1.0 )
 
@@ -22608,6 +22720,7 @@ robots :Sequence [Any ],
     and all_provisional_walls_ready 
     ),
     "front_normal_rays_ready":front_normal_rays_ready ,
+    "all_ingress_participants_arrived":all_ingress_participants_arrived ,
     }
 
     if perception .handoff_complete or perception .anchor_position is None or not perception .provisional_guard_started or not perception .provisional_guards :
@@ -22627,6 +22740,7 @@ robots :Sequence [Any ],
     f"eligible_count={len (eligible )} "
     f"junction_arrival_ratio={arrival_ratio :.3f} "
     f"junction_arrived={junction_arrived } "
+    f"all_ingress_participants_arrived={all_ingress_participants_arrived } "
     f"blocking_reasons="
     f"{[name for name ,ok in gate_checks .items ()if not ok ]} "
     f"allowed={allowed }"
@@ -22637,7 +22751,7 @@ robots :Sequence [Any ],
     print (
     "[JunctionIngressStop] "
     f"junction={junction .junction_uid if junction is not None else 'UNKNOWN'} "
-    "reason=GUARDS_READY_AND_FRONT_NORMAL_RAYS_FULL"
+    "reason=GUARDS_READY_FRONT_NORMAL_RAYS_FULL_AND_ALL_ARRIVED"
     )
     refine_guard_geometry_from_persistent_lidar (
     physical ,perception ,robots 
@@ -24209,6 +24323,9 @@ def initialize_deployment_fields(
     physical .integration_junction_ingress_started_uids =set ()
     physical .integration_junction_front_ready_uid =None 
     physical .integration_junction_front_full_streak =0 
+    physical .integration_junction_ingress_participant_ids =set ()
+    physical .integration_junction_ingress_arrived_ids =set ()
+    physical .integration_junction_all_arrived_uid =None 
 
     print(
     "[InitialGridSpawnOnly] "
@@ -24293,19 +24410,26 @@ def start_current_junction_ingress_if_ready(
     physical.integration_junction_ingress_direction = forward.copy()
     physical.integration_junction_front_ready_uid = None
     physical.integration_junction_front_full_streak = 0
+    participant_ids = {
+        robot.robot_id
+        for robot in robots
+        if (
+            robot is not perception.leader
+            and robot.role == "NORMAL"
+            and not robot.base_reserve
+        )
+    }
+    physical.integration_junction_ingress_participant_ids = participant_ids
+    physical.integration_junction_ingress_arrived_ids = set()
+    physical.integration_junction_all_arrived_uid = None
     started_uids.add(junction.junction_uid)
     physical.integration_junction_ingress_started_uids = started_uids
 
-    movable_normals = [
-        robot
-        for robot in robots
-        if robot is not perception.leader and robot.role == "NORMAL"
-    ]
     print(
         "[JunctionIngressStart] "
         f"junction={junction.junction_uid} "
         f"depth={multi_dfs.depth} "
-        f"normal_count={len(movable_normals)} "
+        f"normal_count={len(participant_ids)} "
         f"direction=({forward.x:.3f},{forward.y:.3f}) "
         "trigger=STATIONARY_JUNCTION_CONFIRMED"
     )
@@ -24334,35 +24458,187 @@ def apply_current_junction_normal_ingress_drive(
     if forward.length_squared() <= physical.EPSILON:
         return
     forward = forward.normalize()
-    for robot in robots:
-        if robot is perception.leader or robot.role != "NORMAL":
-            continue
-        current_forward_speed = float(
-            robot.velocity.dot(forward)
+    participant_ids = set(
+        getattr(
+            physical,
+            "integration_junction_ingress_participant_ids",
+            set(),
         )
-        if current_forward_speed < JUNCTION_INGRESS_TARGET_SPEED:
-            forward_deficit = (
-                JUNCTION_INGRESS_TARGET_SPEED
-                - current_forward_speed
-            )
-            robot.velocity += forward * forward_deficit
-    forward_speeds = [
-        float(robot.velocity.dot(forward))
+    )
+    normals = [
+        robot
         for robot in robots
         if (
-            robot is not perception.leader
+            robot.robot_id in participant_ids
+            and robot.role == "NORMAL"
+            and not robot.base_reserve
+        )
+    ]
+    if not normals:
+        return
+
+    # Drive the remaining NORMAL robots as one translating swarm body.
+    # Adding the same acceleration preserves their SPH-relative dynamics.
+    forward_speeds = [
+        float(robot.velocity.dot(forward))
+        for robot in normals
+    ]
+    min_forward_speed = float(min(forward_speeds))
+    mean_forward_speed = float(np.mean(forward_speeds))
+    speed_error = JUNCTION_INGRESS_TARGET_SPEED - min_forward_speed
+    common_forward_acceleration = (
+        min(
+            JUNCTION_INGRESS_COMMON_ACCEL_GAIN * speed_error,
+            JUNCTION_INGRESS_COMMON_ACCEL_MAX_RATIO
+            * physical.MAX_ACCELERATION,
+        )
+        if speed_error > 0.0
+        else 0.0
+    )
+    common_drive = forward * common_forward_acceleration
+    for robot in normals:
+        robot.acceleration += common_drive
+
+    if physical.integration_frame % 10 == 0:
+        print(
+            "[JunctionSwarmIngress] "
+            f"junction={junction.junction_uid} "
+            f"normal_count={len(normals)} "
+            f"forward_min={min_forward_speed:.2f} "
+            f"forward_mean={mean_forward_speed:.2f} "
+            f"forward_max={max(forward_speeds):.2f} "
+            f"common_acc={common_forward_acceleration:.2f} "
+            f"target={JUNCTION_INGRESS_TARGET_SPEED:.2f}"
+        )
+
+
+def clamp_current_junction_ingress_forward_speed(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robot: Any,
+    before_position: pygame.Vector2,
+    dt: float,
+) -> None:
+    """Cap same-frame ingress displacement and the next-frame speed."""
+    if not getattr(physical, "integration_junction_ingress_active", False):
+        return
+    forward = getattr(
+        physical,
+        "integration_junction_ingress_direction",
+        pygame.Vector2(),
+    )
+    if forward.length_squared() <= physical.EPSILON:
+        return
+    forward = forward.normalize()
+    participant_ids = set(
+        getattr(
+            physical,
+            "integration_junction_ingress_participant_ids",
+            set(),
+        )
+    )
+    if (
+        robot.robot_id not in participant_ids
+        or robot.role != "NORMAL"
+        or robot.base_reserve
+    ):
+        return
+
+    displacement = robot.position - before_position
+    forward_step = float(displacement.dot(forward))
+    max_forward_step = JUNCTION_INGRESS_FORWARD_SPEED_LIMIT * dt
+    if forward_step > max_forward_step:
+        robot.position -= forward * (forward_step - max_forward_step)
+
+    forward_speed = float(robot.velocity.dot(forward))
+    if forward_speed > JUNCTION_INGRESS_FORWARD_SPEED_LIMIT:
+        robot.velocity -= forward * (
+            forward_speed - JUNCTION_INGRESS_FORWARD_SPEED_LIMIT
+        )
+
+    if hasattr(robot, "commanded_velocity"):
+        robot.commanded_velocity = robot.velocity.copy()
+    if hasattr(robot, "observed_velocity"):
+        robot.observed_velocity = (
+            robot.position - before_position
+        ) / max(dt, physical.EPSILON)
+
+
+def update_current_junction_ingress_arrival(
+    physical: types.ModuleType,
+    perception: AdaptivePerception,
+    robots: Sequence[Any],
+) -> None:
+    """Latch ingress participants after they cross the fixed Anchor plane."""
+    if not getattr(physical, "integration_junction_ingress_active", False):
+        return
+    junction = multi_dfs.current
+    if (
+        junction is None
+        or getattr(physical, "integration_junction_ingress_uid", None)
+        != junction.junction_uid
+    ):
+        return
+    participants = set(
+        getattr(
+            physical,
+            "integration_junction_ingress_participant_ids",
+            set(),
+        )
+    )
+    if not participants:
+        return
+    forward = getattr(
+        physical,
+        "integration_junction_ingress_direction",
+        pygame.Vector2(),
+    )
+    if forward.length_squared() <= physical.EPSILON:
+        return
+    forward = forward.normalize()
+    arrived = set(
+        getattr(
+            physical,
+            "integration_junction_ingress_arrived_ids",
+            set(),
+        )
+    )
+    participant_normals = [
+        robot
+        for robot in robots
+        if (
+            robot.robot_id in participants
             and robot.role == "NORMAL"
         )
     ]
-    if physical.integration_frame % 10 == 0 and forward_speeds:
+    observations = observe_local_neighbors(
+        perception.leader,
+        participant_normals,
+        forward,
+        max_range=physical.COMM_RANGE,
+    )
+    for observation in observations:
+        if observation.relative_axial >= 0.0:
+            arrived.add(observation.robot.robot_id)
+    for robot in robots:
+        if (
+            robot.robot_id in participants
+            and robot.role == "JUNCTION_GUARD"
+        ):
+            arrived.add(robot.robot_id)
+
+    physical.integration_junction_ingress_arrived_ids = arrived
+    all_arrived = participants.issubset(arrived)
+    if all_arrived:
+        physical.integration_junction_all_arrived_uid = junction.junction_uid
+
+    if physical.integration_frame % 10 == 0:
         print(
-            "[JunctionIngressDrive] "
+            "[JunctionSwarmArrival] "
             f"junction={junction.junction_uid} "
-            f"normal_count={len(forward_speeds)} "
-            f"forward_min={min(forward_speeds):.2f} "
-            f"forward_mean={float(np.mean(forward_speeds)):.2f} "
-            f"forward_max={max(forward_speeds):.2f} "
-            f"target={JUNCTION_INGRESS_TARGET_SPEED:.2f}"
+            f"arrived={len(arrived)}/{len(participants)} "
+            f"remaining={len(participants - arrived)} "
+            f"all_arrived={all_arrived}"
         )
 
 
@@ -29833,6 +30109,14 @@ def main (argv :Sequence [str ]|None =None )->int :
                 dt 
                 )
 
+                clamp_current_junction_ingress_forward_speed(
+                    physical,
+                    perception,
+                    robot,
+                    before_update,
+                    dt,
+                )
+
                 proposed_position =(
                 robot .position .copy ()
                 )
@@ -30240,6 +30524,12 @@ def main (argv :Sequence [str ]|None =None )->int :
                 physical ,
                 perception ,
                 robots ,
+                )
+
+                update_current_junction_ingress_arrival(
+                    physical,
+                    perception,
+                    robots,
                 )
 
                 update_provisional_wall_settling_audit (
