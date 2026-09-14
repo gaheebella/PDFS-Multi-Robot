@@ -94,6 +94,7 @@ float (adaptive .FROZEN_PARAMETERS ["min_opening_width_deg"]),
 )
 
 LOCAL_SATURATION_PRESSURE_RATIO =1.02 
+SATURATION_PACKED_LATERAL_COVERAGE_RATIO =0.70 
 
 
 PROVISIONAL_MOUTH_WIDTH_W_RATIO =0.75 
@@ -162,8 +163,6 @@ class BranchPhase (Enum ):
     IDLE =auto ()
 
     ANCHOR_PREP =auto ()
-
-    FRONTIER_BOOTSTRAP =auto ()
 
     EXPLORE =auto ()
 
@@ -6919,10 +6918,7 @@ def update_anchor_follow_tree(
     junction = multi_dfs.current
     if (
         junction is None
-        or junction.branch_phase not in {
-            BranchPhase.FRONTIER_BOOTSTRAP,
-            BranchPhase.EXPLORE,
-        }
+        or junction.branch_phase != BranchPhase.EXPLORE
         or getattr(physical, "integration_anchor_breakout_active", False)
     ):
         return
@@ -13406,22 +13402,18 @@ dt :float ,
     lifecycle .get ("rigid_wall_blocked",False )
     ) if lifecycle is not None else False
 
-    # LiDAR is the dead-end decision authority.  Transport and velocity
-    # measurements remain diagnostics only.
+    # LiDAR is the dead-end decision authority.
+    #
+    # No additional temporal confirmation is required here.  Once the
+    # Frontier reaches the terminal wall, forward LiDAR blockage with no
+    # Child-Junction evidence immediately means terminal dead-end.
     evidence =(
     diagnostics .lidar_blocked
     and diagnostics .no_junction_evidence
     )
 
-    diagnostics .dwell =(
-    diagnostics .dwell +dt 
-    if evidence 
-    else 0.0 
-    )
-
-    diagnostics .confirmed =(
-    diagnostics .dwell >=0.12
-    )
+    diagnostics .dwell =0.0 
+    diagnostics .confirmed =bool (evidence )
 
     if (
     physical .simulation_time 
@@ -13450,8 +13442,8 @@ dt :float ,
         f"{diagnostics .rigid_wall_blocker_requirement } "
         f"no_junction="
         f"{diagnostics .no_junction_evidence } "
-        f"dwell={diagnostics .dwell :.3f}/0.120 "
-        f"confirmed={diagnostics .confirmed }"
+        "decision=IMMEDIATE_LIDAR "
+        f"dead_end={diagnostics .confirmed }"
         )
 
     return diagnostics 
@@ -13761,6 +13753,10 @@ class LocalSaturationDiagnostics :
 
 def install_local_physical_saturation_bridge (physical :types .ModuleType )->None :
     """Connect local stall/packing evidence to the existing return phases."""
+    physical .SATURATION_PACKED_LATERAL_COVERAGE_RATIO =(
+    SATURATION_PACKED_LATERAL_COVERAGE_RATIO
+    )
+
     original_update_state =physical .update_simulation_state 
     original_transfer_control =physical .update_transfer_continuity_control 
     original_prepare_scores =physical .prepare_branch_candidate_scores 
@@ -17081,421 +17077,17 @@ def install_local_physical_saturation_bridge (physical :types .ModuleType )->Non
             update_root_shepherd_formation (robots ,dt )
             return 
 
-
-
-
-
-
         if (
-        physical .phase ==physical .SimulationPhase .FORM_JUNCTION_GUARDS 
-        and getattr (physical ,"integration_ready_guard_handoff",False )
-        and physical .pending_branch_start is None 
+        physical .phase
+        ==physical .SimulationPhase .FORM_JUNCTION_GUARDS
+        and getattr (
+        physical ,
+        "integration_ready_guard_handoff",
+        False ,
+        )
         ):
-            current_junction =(
-            multi_dfs .current 
-            )
-
-            if current_junction is None :
-                raise RuntimeError (
-                "Initial DFS branch selection has no current Junction"
-                )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            _ ,_ ,legacy_remaining_uids =(
-            remaining_dfs_branch_uids (
-            robots 
-            )
-            )
-
-            selected_branch_uid =(
-            select_next_current_branch_uid (
-            current_junction 
-            )
-            )
-
-            if selected_branch_uid is None :
-
-                multi_dfs .refresh_subtree_complete (
-                current_junction 
-                )
-
-                if current_junction .subtree_complete :
-
-                    if legacy_remaining_uids :
-                        raise RuntimeError (
-                        "Initial DFS completion disagreement: "
-                        f"junction={current_junction .junction_uid } "
-                        "MultiDFS says complete but legacy "
-                        f"remaining={legacy_remaining_uids }"
-                        )
-
-                    start_final_return_pipeline (
-                    robots ,
-                    "INITIAL_GATE_CURRENT_DFS_COMPLETE",
-                    )
-                    return 
-
-                raise RuntimeError (
-                "Initial DFS selector returned no branch "
-                "before subtree completion: "
-                f"junction={current_junction .junction_uid } "
-                f"states={current_junction .branch_states } "
-                f"active={current_junction .active_branch_uid }"
-                )
-
-
-
-
-
-
-
-
-
-            if (
-            selected_branch_uid 
-            not in legacy_remaining_uids 
-            ):
-                raise RuntimeError (
-                "Initial DFS selector disagreement: "
-                f"junction={current_junction .junction_uid } "
-                f"selected={selected_branch_uid } "
-                f"legacy_remaining={legacy_remaining_uids }"
-                )
-
-            requested_fixture =(
-            physical .branch_fixture_for_uid (
-            selected_branch_uid 
-            )
-            )
-
-            if requested_fixture is None :
-                raise RuntimeError (
-                "missing fixture for "
-                f"{selected_branch_uid }"
-                )
-
-            physical .integration_pending_branch_uid =(
-            selected_branch_uid 
-            )
-
-
-
-
-
-            physical .pending_branch_start =(
-            requested_fixture 
-            )
-
-            physical .integration_pending_frontier_committed =(
-            False 
-            )
-
-            request_anchor_prep (
-            physical ,
-            selected_branch_uid ,
-            )
-
-            print (
-            "[DFSBranchSelected] "
-            f"junction={current_junction .junction_uid } "
-            f"uid={selected_branch_uid } "
-            f"fixture={requested_fixture } "
-            "selector=CURRENT_JUNCTION_DFS "
-            "frontier_promoted=False "
-            "launch_order="
-            "ANCHOR_BEHIND_GUARD_THEN_FRONTIER_THEN_EXPLORE"
-            )
-
+            # update_current_branch_cycle() is the only Branch launch owner.
             return 
-
-        if (
-        physical .phase ==physical .SimulationPhase .FORM_JUNCTION_GUARDS 
-        and getattr (physical ,"integration_ready_guard_handoff",False )
-        and physical .pending_branch_start is not None 
-        ):
-
-
-
-
-
-
-
-
-            pending_uid =getattr (
-            physical ,"integration_pending_branch_uid",None 
-            )
-            if pending_uid is None :
-                raise RuntimeError (
-                "initial Anchor prep has a fixture but no pending branch UID"
-                )
-            frontier_committed =bool (
-            getattr (
-            physical ,
-            "integration_pending_frontier_committed",
-            False ,
-            )
-            )
-            selected =physical .pending_branch_start 
-            if selected is None :
-                raise RuntimeError (
-                "initial Anchor prep has no selected fixture"
-                )
-            lifecycle =getattr (physical ,"integration_wall_lifecycle",{})
-            selected_lifecycle =lifecycle .get (selected ,{})
-            prep_ready =(
-            getattr (
-            physical ,
-            "integration_anchor_prep_ready_uid",
-            None ,
-            )
-            ==pending_uid 
-            )
-            if not prep_ready :
-                return 
-
-            if getattr (physical ,"integration_leading_anchor_uid",None )!=pending_uid :
-                promote_anchor_prep_to_leading (physical ,pending_uid )
-
-            if not frontier_committed :
-                selected =commit_branch_uid_to_frontier (
-                robots ,
-                reference_density ,
-                pending_uid ,
-                context ="INITIAL_DFS_AFTER_ANCHOR_BEHIND_GUARD",
-                )
-                physical .pending_branch_start =selected 
-                physical .integration_pending_frontier_committed =True 
-                physical .integration_handoff_dwell =0.0 
-                print (
-                "[AnchorCenterGatePassed] "
-                f"uid={pending_uid } fixture={selected } "
-                "guard_to_frontier=True "
-                "anchor_behind_guard=True"
-                )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            visited_uids =(
-            physical .observed_visited_branch_uids (
-            robots 
-            )
-            )
-
-            unvisited_branches =[
-            branch 
-            for branch 
-            in physical .detected_branch_candidates 
-            if physical .branch_uid_for_fixture (
-            branch 
-            )
-            not in visited_uids 
-            ]
-
-            selected_lifecycle =getattr (
-            physical ,
-            "integration_wall_lifecycle",
-            {},
-            ).get (
-            selected ,
-            {},
-            )
-
-            expected_frontier_count =(
-            int (
-            selected_lifecycle .get (
-            "rows",
-            0 ,
-            )
-            )
-            *int (
-            selected_lifecycle .get (
-            "cols",
-            0 ,
-            )
-            )
-            )
-
-            selected_frontiers =[
-            robot 
-            for robot 
-            in robots 
-            if (
-            robot .role 
-            =="FRONTIER_SHEPHERD"
-            and robot .shepherd_branch 
-            ==selected 
-            )
-            ]
-
-            selected_ready =(
-            expected_frontier_count 
-            >0 
-            and len (
-            selected_frontiers 
-            )
-            ==expected_frontier_count 
-            )
-
-            remaining_guard_walls_ready =True 
-
-            for branch in unvisited_branches :
-                if branch ==selected :
-                    continue 
-
-                item =getattr (
-                physical ,
-                "integration_wall_lifecycle",
-                {},
-                ).get (
-                branch ,
-                {},
-                )
-
-                expected_count =(
-                int (
-                item .get (
-                "rows",
-                0 ,
-                )
-                )
-                *int (
-                item .get (
-                "cols",
-                0 ,
-                )
-                )
-                )
-
-                live_count =sum (
-                (
-                robot .role 
-                =="JUNCTION_GUARD"
-                and robot .junction_guard_branch 
-                ==branch 
-                )
-                for robot in robots 
-                )
-
-                if (
-                expected_count <=0 
-                or live_count 
-                !=expected_count 
-                ):
-                    remaining_guard_walls_ready =False 
-                    break 
-
-            if (
-            not selected_ready 
-            or not remaining_guard_walls_ready 
-            ):
-                if (
-                getattr (
-                physical ,
-                "integration_frame",
-                0 ,
-                )
-                %10 
-                ==0 
-                ):
-                    print (
-                    "[FrontierLaunchWait] "
-                    f"branch={selected } "
-                    f"frontiers="
-                    f"{len (selected_frontiers )}/"
-                    f"{expected_frontier_count } "
-                    f"other_guards_ready="
-                    f"{remaining_guard_walls_ready }"
-                    )
-
-                return 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            physical .pending_branch_start =None 
-            physical .integration_pending_branch_uid =None 
-            physical .integration_pending_frontier_committed =False 
-
-            physical .junction_guard_status =(
-            f"FRONTIER={selected };"
-            "OTHERS=THICK_KHOP_WALLS_READY"
-            )
-
-            physical .phase =(
-            physical .SimulationPhase .EXPLORE_BRANCH 
-            )
-
-            physical .integration_ready_guard_handoff =False 
-            physical .integration_handoff_dwell =0.0 
-
-            print (
-            "[EXPLORE_BRANCH] "
-            f"selected={selected } "
-            f"frontier="
-            f"{len (selected_frontiers )}/"
-            f"{expected_frontier_count } "
-            "frontier_shape=HARD_RIGID_3xN "
-            "headstart_gate_removed=True "
-            "dead_end_saturation_enabled=True"
-            )
-
-            return 
-
-
-
-
-
-
-
-
-
-
 
         if physical .phase ==physical .SimulationPhase .FLOW_BACKTRACK :
             branch =physical .active_branch 
@@ -24089,56 +23681,68 @@ robots :Sequence [Any ],
         )
         )
 
-        if gap is None :
+        direct_followers =[
+        robot 
+        for robot in robots 
+        if (
+        robot .role =="NORMAL"
+        and not robot .base_reserve 
+        and getattr (
+        robot ,
+        "integration_anchor_follow_parent",
+        None ,
+        )is anchor
+        )
+        ]
 
-
-            target_speed =0.35 *cruise_speed 
-
-        elif gap >=max_follow_gap :
-
-
+        if not direct_followers :
             target_speed =0.0 
-
+        elif gap is None or gap >=max_follow_gap :
+            target_speed =0.0 
         else :
+            gap_error =(
+            target_gap -gap 
+            )
 
+            # Existing local follower-speed coupling.
+            coupled_speed =(
+            front_speed +3.0 *gap_error 
+            )
 
+            # Keep a minimum exploration drive while direct NORMAL followers
+            # remain locally supported.  The floor fades continuously as the
+            # follower gap grows, so the Anchor cannot run away from the SPH
+            # body.
+            minimum_supported_speed =(
+            0.35 *float (physical .MAX_SPEED )
+            )
 
+            soft_stop_gap =min (
+            max_follow_gap ,
+            0.80 *float (physical .COMM_RANGE ),
+            )
 
-            support_ratio =float (
+            if soft_stop_gap >target_gap :
+                support_ratio =float (
+                np .clip (
+                (soft_stop_gap -gap )/(soft_stop_gap -target_gap ),
+                0.0 ,
+                1.0 ,
+                )
+                )
+            else :
+                support_ratio =0.0 
+
+            supported_speed_floor =(
+            minimum_supported_speed *support_ratio 
+            )
+
+            target_speed =float (
             np .clip (
-            (
-            max_follow_gap 
-            -gap 
-            )
-            /max (
-            max_follow_gap 
-            -target_gap ,
-            physical .EPSILON ,
-            ),
+            max (coupled_speed ,supported_speed_floor ),
             0.0 ,
-            1.0 ,
-            )
-            )
-
-            target_speed =(
-            cruise_speed 
-            *(
-            0.40 
-            +0.60 
-            *support_ratio 
-            )
-            )
-
-
-
-
-
-            target_speed =max (
-            target_speed ,
-            min (
             cruise_speed ,
-            front_speed +6.0 ,
-            ),
+            )
             )
         if frontier_gap is not None :
             frontier_standoff =max (
@@ -25064,10 +24668,7 @@ physical :types .ModuleType ,
 
         if (
         junction is not None 
-        and junction .branch_phase in {
-        BranchPhase .FRONTIER_BOOTSTRAP ,
-        BranchPhase .EXPLORE ,
-        }
+        and junction .branch_phase ==BranchPhase .EXPLORE
         ):
             maximum_step =(
             float (
@@ -25234,9 +24835,17 @@ physical :types .ModuleType ,
                     return False 
 
                 # Return-phase NORMAL robots, including the movable LiDAR
-                # Anchor, are the piston body.  They are driven by Shepherd
-                # contact forces and pack-coupled rear-surface control, not
-                # used as per-disc rigid-wall feasibility blockers here.
+                # Anchor, are the piston body.  They remain movable under
+                # Shepherd contact force, but the rigid wall may never pass
+                # through their physical discs.
+                for other in pushable_return_normals :
+                    if not pair_step_is_safe (
+                    member ,
+                    delta ,
+                    other ,
+                    fraction ,
+                    ):
+                        return False 
 
                 for other in hard_external_robots :
                     if not pair_step_is_safe (
@@ -25891,38 +25500,64 @@ physical :types .ModuleType ,
         if obs.relative_axial <= 0.0:
             return pygame.Vector2()
 
-        follow_start = max(
-            1.5 * float(physical.REFERENCE_EQUILIBRIUM_SPACING),
-            0.35 * float(physical.COMM_RANGE),
+        desired_parent_gap = max(
+            2.4 * float(physical.ROBOT_RADIUS),
+            float(physical.integration_anchor_target_gap),
         )
+        follow_start = desired_parent_gap
         follow_full = max(
             follow_start + physical.EPSILON,
-            0.80 * float(physical.COMM_RANGE),
+            min(
+                0.60 * float(physical.COMM_RANGE),
+                2.0 * follow_start,
+            ),
         )
+        axial_gap = float(obs.relative_axial)
         stretch_ratio = float(
             np.clip(
-                (obs.relative_range - follow_start)
+                (axial_gap - follow_start)
                 / max(follow_full - follow_start, physical.EPSILON),
                 0.0,
                 1.0,
             )
         )
-        if stretch_ratio <= 0.0:
-            return pygame.Vector2()
-
-        force_limit = float(
-            getattr(
-                physical,
-                "ROUTE_FORCE",
-                adaptive.LOCAL_FORWARD_DRIVE_FORCE,
+        # Parent-relative velocity error.  The observation is parent minus
+        # child, so it is positive only while the parent pulls away.
+        parent_speed_advantage = max(
+            0.0,
+            float(obs.relative_axial_velocity),
+        )
+        velocity_error_full = 20.0
+        velocity_ratio = float(
+            np.clip(
+                parent_speed_advantage / velocity_error_full,
+                0.0,
+                1.0,
             )
         )
-        forward_force = force_limit * stretch_ratio
+
+        # Position error plus local velocity matching; this is not a global
+        # Branch target force.
+        drive_ratio = max(stretch_ratio, 0.65 * velocity_ratio)
+        if drive_ratio <= 0.0:
+            return pygame.Vector2()
+
+        force_limit = max(
+            float(
+                getattr(
+                    physical,
+                    "ROUTE_FORCE",
+                    adaptive.LOCAL_FORWARD_DRIVE_FORCE,
+                )
+            ),
+            0.30 * float(physical.MAX_ACCELERATION),
+        )
+        forward_force = force_limit * drive_ratio
         lateral_force = float(
             np.clip(
                 0.20
                 * force_limit
-                * stretch_ratio
+                * drive_ratio
                 * (
                     obs.relative_lateral
                     / max(obs.relative_range, physical.EPSILON)
@@ -25932,6 +25567,41 @@ physical :types .ModuleType ,
             )
         )
         return forward * forward_force + lateral * lateral_force
+
+    def current_fill_forward_force(
+        robot: Any,
+        descriptor: Any,
+    ) -> pygame.Vector2:
+        """Drive the released Anchor/NORMAL SPH body forward only in FILL.
+
+        The force uses only the frozen branch-local direction and this
+        robot's forward velocity; it has no world or Shepherd position target.
+        """
+
+        junction = multi_dfs.current
+        if junction is None or junction.branch_phase != BranchPhase.FILL:
+            return pygame.Vector2()
+
+        forward, _ = physical.descriptor_local_basis(descriptor)
+        if forward.length_squared() <= physical.EPSILON:
+            return pygame.Vector2()
+        forward = forward.normalize()
+
+        current_forward_speed = float(robot.velocity.dot(forward))
+        target_speed = float(physical.integration_fill_forward_target_speed)
+        gain = float(physical.integration_fill_forward_gain)
+        acceleration_limit = float(
+            physical.integration_fill_forward_accel_limit
+        )
+
+        forward_acceleration = float(
+            np.clip(
+                gain * (target_speed - current_forward_speed),
+                0.0,
+                acceleration_limit,
+            )
+        )
+        return forward * forward_acceleration
 
     def current_branch_route_force (
     robot :Any ,
@@ -26040,10 +25710,7 @@ physical :types .ModuleType ,
         tangent =tangent .normalize ()
         normal =normal .normalize ()
 
-        if branch_phase in {
-            BranchPhase.FRONTIER_BOOTSTRAP,
-            BranchPhase.EXPLORE,
-        }:
+        if branch_phase == BranchPhase.EXPLORE:
             # The LiDAR Anchor is the tree root, not a follower.
             if (
                 getattr(robot, "is_lidar_robot", False)
@@ -26052,10 +25719,14 @@ physical :types .ModuleType ,
                 return pygame.Vector2()
             return anchor_tree_follow_force(robot, tangent, normal)
 
-        # Once a dead end is reached, release the follower tree and let the
-        # NORMAL body evolve through SPH alone.
+        # Dead-end is already known.  Leader-Follower control remains
+        # released, but the Anchor/NORMAL SPH body keeps flowing locally
+        # toward the stationary Shepherd until the rear pack saturates.
         if branch_phase == BranchPhase.FILL:
-            return pygame.Vector2()
+            return current_fill_forward_force(
+                robot,
+                descriptor,
+            )
 
         # Backtracking has no branch-wide forward/lateral guidance: only the
         # physical Shepherd contact force is added to the SPH body.
@@ -26080,7 +25751,10 @@ physical :types .ModuleType ,
 perception :AdaptivePerception ,
 robots :Sequence [Any ],
 )->None :
-    """Promote the selected Child Guard wall to same-ID Frontier."""
+    """Promote the selected current-Junction Guard wall to same-ID Frontier.
+
+    Used identically for every DFS Branch at every Junction depth.
+    """
 
     child =(
     multi_dfs .current 
@@ -26354,41 +26028,9 @@ robots :Sequence [Any ],
 
 
 
-    axial_offsets =[
-    float (value [0 ])
-    for value 
-    in relative_offsets .values ()
-    ]
-
-    if axial_offsets :
-        wall_axial_span =(
-        max (axial_offsets )
-        -min (axial_offsets )
-        )
-    else :
-        wall_axial_span =0.0 
-
-    bootstrap_distance =max (
-    float (
-    physical .FRONTIER_LINE_LEAD_GAP 
-    ),
-    wall_axial_span 
-    +2.0 
-    *float (
-    physical .ROBOT_RADIUS 
-    ),
-    )
-
-    requested_target_depth =(
-    centroid_axial 
-    +bootstrap_distance 
-    )
-
-
-
-
-
-    target_depth =max (centroid_axial ,requested_target_depth )
+    # No Frontier bootstrap/head-start.
+    # Exploration starts from the original Guard wall position.
+    target_depth =centroid_axial 
 
 
 
@@ -26436,13 +26078,11 @@ robots :Sequence [Any ],
     lifecycle ["rigid_safe_fraction"]=1.0 
     lifecycle ["rigid_contact"]=False 
 
-    physical .integration_frontier_bootstrap_complete =(
-    False 
-    )
+    physical .integration_frontier_bootstrap_complete =True 
+    physical .integration_frontier_ready_logged =True 
 
-    physical .integration_frontier_ready_logged =(
-    False 
-    )
+    # Same policy as the original first Branch:
+    # Guard -> Frontier -> Explore immediately.
 
 
 
@@ -26450,9 +26090,7 @@ robots :Sequence [Any ],
 
 
 
-    child .branch_phase =(
-    BranchPhase .FRONTIER_BOOTSTRAP 
-    )
+    child .branch_phase =BranchPhase .EXPLORE
 
 
 
@@ -26537,6 +26175,16 @@ robots :Sequence [Any ],
     )
     if selected_fixture is not None :
         physical .active_branch =selected_fixture 
+
+    # Common launch cleanup.
+    child .pending_branch_uid =None 
+
+    physical .pending_branch_start =None 
+    physical .integration_pending_branch_uid =None 
+    physical .integration_pending_frontier_committed =False 
+
+    physical .integration_ready_guard_handoff =False 
+    physical .integration_handoff_dwell =0.0 
 
     physical .phase =(
     physical .SimulationPhase .EXPLORE_BRANCH 
@@ -26863,11 +26511,7 @@ branch_uid :str ,
     ]
 
     low_speed_threshold =float (
-    getattr (
-    physical ,
-    "DEAD_END_FORWARD_SPEED_THRESHOLD",
-    8.0 ,
-    )
+    physical .SATURATION_LOW_SPEED_THRESHOLD
     )
 
     low_speed_ratio =(
@@ -26899,6 +26543,131 @@ branch_uid :str ,
     low_speed_ratio 
     ),
     }
+
+
+def update_current_fill_gate(
+    physical: types.ModuleType,
+    robots: Sequence[Any],
+    dt: float,
+) -> None:
+    """Authorize pressure push only after the rear SPH pack is saturated.
+
+    This never decides whether a Branch is a dead-end; LiDAR already made
+    that decision before the same-ID Frontier was promoted to Shepherd.
+    """
+
+    junction = multi_dfs.current
+    if junction is None or junction.branch_phase != BranchPhase.FILL:
+        return
+
+    branch_uid = junction.active_branch_uid
+    if branch_uid is None:
+        return
+
+    lifecycle = current_junction_branch_lifecycle(
+        physical,
+        junction,
+        branch_uid,
+    )
+    if lifecycle is None:
+        return
+
+    pack = current_branch_pack_metrics(physical, robots, branch_uid)
+    count = int(pack["count"])
+    coverage = float(pack["coverage"])
+    density = float(pack["mean_density"])
+    pressure = float(pack["mean_pressure"])
+    low_speed_ratio = float(pack["low_speed_ratio"])
+
+    baseline_density = getattr(
+        physical,
+        "integration_child_fill_baseline_density",
+        None,
+    )
+    baseline_pressure = getattr(
+        physical,
+        "integration_child_fill_baseline_pressure",
+        None,
+    )
+
+    # Establish the FILL baselines from the first observed rear pack.
+    if baseline_density is None and density > physical.EPSILON:
+        baseline_density = density
+        physical.integration_child_fill_baseline_density = density
+
+    if baseline_pressure is None and pressure > physical.EPSILON:
+        baseline_pressure = pressure
+        physical.integration_child_fill_baseline_pressure = pressure
+
+    count_ready = count >= int(physical.SATURATION_MIN_TIP_ROBOTS)
+    coverage_ready = (
+        coverage
+        >= float(physical.SATURATION_PACKED_LATERAL_COVERAGE_RATIO)
+    )
+    density_ready = (
+        baseline_density is not None
+        and density
+        >= baseline_density * float(physical.SATURATION_DENSITY_RATIO)
+    )
+    pressure_ready = (
+        baseline_pressure is not None
+        and pressure
+        >= baseline_pressure * float(LOCAL_SATURATION_PRESSURE_RATIO)
+    )
+    slow_ready = (
+        low_speed_ratio >= float(physical.SATURATION_LOW_SPEED_RATIO)
+    )
+    packed_ready = (
+        count_ready
+        and coverage_ready
+        and density_ready
+        and pressure_ready
+        and slow_ready
+    )
+
+    if packed_ready:
+        physical.integration_child_fill_dwell += dt
+    else:
+        physical.integration_child_fill_dwell = 0.0
+
+    required_dwell = float(
+        physical.integration_shepherd_pack_ready_required_dwell
+    )
+
+    if physical.integration_frame % 10 == 0:
+        print(
+            "[ShepherdFillGate] "
+            f"junction={junction.junction_uid} "
+            f"branch={branch_uid} "
+            f"count={count} "
+            f"coverage={coverage:.3f} "
+            f"density={density:.6f} "
+            f"pressure={pressure:.3f} "
+            f"low_speed_ratio={low_speed_ratio:.3f} "
+            f"packed_ready={packed_ready} "
+            f"dwell={physical.integration_child_fill_dwell:.3f}/"
+            f"{required_dwell:.3f} "
+            "dead_end_check=False"
+        )
+
+    if physical.integration_child_fill_dwell < required_dwell:
+        return
+
+    # FILL saturation authorizes pressure push; it does not confirm a dead-end.
+    lifecycle["state"] = "PRESSURE_PUSH"
+    junction.branch_phase = BranchPhase.PRESSURE_PUSH
+    physical.phase = physical.SimulationPhase.PRESSURE_PUSH
+    physical.integration_child_dfs_phase = "PRESSURE_PUSH"
+    physical.integration_child_flow_dwell = 0.0
+    lifecycle["rigid_cache_frame"] = -1
+
+    print(
+        "[ShepherdPackReady] "
+        f"junction={junction.junction_uid} "
+        f"branch={branch_uid} "
+        "FILL->PRESSURE_PUSH "
+        "dead_end_already_known=True"
+    )
 
 
 def promote_current_frontier_to_shepherd (
@@ -27047,26 +26816,26 @@ branch_uid :str ,
     lifecycle ["backtrack_mode"]="START"
 
 
-    # Dead-end was confirmed by persistent forward LiDAR blockage.  Start
-    # the physical piston immediately; this Multi-Junction path has no
-    # saturation/FILL gate.
-    lifecycle ["state"]="PRESSURE_PUSH"
+    # Dead-end has already been determined by LiDAR.
+    #
+    # FILL does NOT determine whether this is a dead-end.  It only waits
+    # until the SPH body behind the Shepherd is physically packed enough to
+    # begin backtracking.
+    lifecycle ["state"]="FILL"
 
-    junction .branch_phase =(
-    BranchPhase .PRESSURE_PUSH
-    )
+    junction .branch_phase =BranchPhase .FILL
 
-    # Keep the legacy physical authority synchronized with Multi-DFS while
-    # the same-ID Frontier wall is acting as the return piston.
     physical .phase =(
-    physical .SimulationPhase .PRESSURE_PUSH
+    physical .SimulationPhase .FILL_BEHIND_SHEPHERD
     )
 
-    physical .integration_child_dfs_phase =(
-    "PRESSURE_PUSH"
-    )
+    physical .integration_child_dfs_phase ="FILL"
 
+    physical .integration_child_fill_dwell =0.0
     physical .integration_child_flow_dwell =0.0
+
+    physical .integration_child_fill_baseline_density =None
+    physical .integration_child_fill_baseline_pressure =None
 
     disable_leading_anchor (physical )
 
@@ -27088,13 +26857,16 @@ branch_uid :str ,
         }:
             anchor .role ="NORMAL"
 
-    # Re-evaluate rigid Shepherd transport under PRESSURE_PUSH next frame.
+    # Re-evaluate rigid Shepherd transport under FILL next frame.
     lifecycle ["rigid_cache_frame"]=-1
 
     print (
-    "[ChildPressurePushImmediate] "
+    "[ShepherdFillStart] "
+    f"junction={junction .junction_uid } "
     f"branch={branch_uid } "
-    "reason=LIDAR_DEAD_END_CONFIRMED"
+    "dead_end_source=LIDAR "
+    "pressure_push=False "
+    "waiting_for=SPH_PACK_SATURATION"
     )
 
 
@@ -28339,9 +28111,11 @@ dt :float ,
     hard_contact_floor =None
 
     if broad_support and rear_depth is not None :
+        # Physical disc non-penetration: Shepherd and NORMAL centers must
+        # remain at least approximately 2R apart.
         active_min_center_gap =max (
-        1.05 *physical .ROBOT_RADIUS ,
-        physical .ROBOT_RADIUS *float (
+        2.05 *float (physical .ROBOT_RADIUS ),
+        float (physical .ROBOT_RADIUS )*float (
         getattr (
         physical ,
         "integration_child_active_min_center_gap_ratio",
@@ -28378,10 +28152,21 @@ dt :float ,
                 "ACTIVE_FULL_WIDTH_FLOW_BACKTRACK"
                 )
 
-            active_step =max_forward_step *active_scale 
+            active_step =(
+            max_forward_step *active_scale 
+            )
+
+            # Never command the Shepherd through the measured rear surface
+            # of the NORMAL pack.  If the pack does not move, the Shepherd
+            # waits; when contact force and SPH move it, this floor follows.
+            contact_limited_floor =min (
+            current_depth ,
+            hard_contact_floor ,
+            )
             next_depth =max (
             original_guard_depth ,
             current_depth -active_step ,
+            contact_limited_floor ,
             )
     elif rear_depth is not None :
         # A narrow set of contacted lanes must not freeze the complete 3xN
@@ -28809,8 +28594,14 @@ iterations :int =8,
     _,lateral_axis =physical .descriptor_local_basis (descriptor )
     lateral_axis =lateral_axis .normalize ()
     radius =float (physical .ROBOT_RADIUS )
-    piston_center_gap =1.95 *radius 
+
+    # Emergency one-sided non-penetration seal.  Keep NORMAL centers just
+    # beyond physical Shepherd contact; primary prevention happens before
+    # the rigid Shepherd wall is moved.
+    piston_center_gap =2.05 *radius 
     recovery_back_band =4.0 *radius 
+
+    # This is only an emergency numerical correction.
     maximum_projection_step =0.35 *radius 
     frame_start_by_id =getattr (
     physical ,"integration_collision_frame_start_by_id",{}
@@ -29101,261 +28892,51 @@ dt :float ,
     )
 
 
-def update_current_branch_transport (
-physical :types .ModuleType ,
-robots :Sequence [Any ],
-dt :float ,
-)->None :
-    """Advance the active Child Frontier centroid until bootstrap is complete."""
+def update_current_branch_transport(
+    physical: types.ModuleType,
+    robots: Sequence[Any],
+    dt: float,
+) -> None:
+    """Advance the active current-Junction Branch."""
 
-    junction =multi_dfs .current 
+    junction = multi_dfs.current
 
-    if junction is None :
-        return 
+    if junction is None:
+        return
 
-    uid =junction .active_branch_uid 
+    uid = junction.active_branch_uid
 
-    if uid is None :
-        return 
+    if uid is None:
+        return
 
-    branch_phase =junction .branch_phase 
+    branch_phase = junction.branch_phase
+
+    if branch_phase == BranchPhase.EXPLORE:
+        update_current_frontier_exploration(
+            physical,
+            robots,
+            dt,
+        )
+        return
+
+    if branch_phase == BranchPhase.FILL:
+        update_current_fill_gate(
+            physical,
+            robots,
+            dt,
+        )
+        return
 
     if branch_phase in {
-    BranchPhase .PRESSURE_PUSH ,
-    BranchPhase .FLOW_BACKTRACK ,
+        BranchPhase.PRESSURE_PUSH,
+        BranchPhase.FLOW_BACKTRACK,
     }:
-        update_current_shepherd_cycle (
-        physical ,
-        robots ,
-        dt ,
+        update_current_shepherd_cycle(
+            physical,
+            robots,
+            dt,
         )
-        return 
-
-    if branch_phase ==BranchPhase .EXPLORE :
-        update_current_frontier_exploration (
-        physical ,
-        robots ,
-        dt ,
-        )
-        return 
-
-    if branch_phase !=BranchPhase .FRONTIER_BOOTSTRAP :
-        return 
-
-    lifecycle =current_junction_branch_lifecycle (
-    physical ,
-    junction ,
-    uid ,
-    )
-    if lifecycle is None :
-        raise RuntimeError (
-        "Current Frontier lifecycle disappeared: "
-        f"junction={junction .junction_uid } "
-        f"uid={uid }"
-        )
-
-    current_depth =float (
-    physical .integration_frontier_depth 
-    )
-
-    target_depth =float (
-    physical .integration_frontier_target_depth 
-    )
-
-    next_depth =min (
-    target_depth ,
-    current_depth 
-    +float (
-    physical .integration_frontier_cruise_speed 
-    )
-    *dt ,
-    )
-
-    physical .integration_frontier_depth =(
-    next_depth 
-    )
-
-
-
-    if (
-    next_depth 
-    +1.0e-6 
-    <target_depth 
-    ):
-        return 
-
-    actual_depth =float (
-    lifecycle .get (
-    "rigid_applied_depth",
-    current_depth ,
-    )
-    )
-    actual_depth_tolerance =max (
-    0.25 *float (physical .ROBOT_RADIUS ),
-    1.0e-3 ,
-    )
-    if (
-    actual_depth 
-    +actual_depth_tolerance 
-    <target_depth 
-    ):
-        if (
-        getattr (physical ,"integration_frame",0 )%10 ==0 
-        ):
-            print (
-            "[FrontierBootstrapPhysicalWait] "
-            f"branch={uid } "
-            f"command_depth={next_depth :.3f} "
-            f"actual_depth={actual_depth :.3f} "
-            f"target_depth={target_depth :.3f}"
-            )
-        return 
-
-    descriptor =(
-    physical .branch_descriptors_by_uid .get (
-    uid 
-    )
-    )
-
-    if descriptor is None :
-        raise RuntimeError (
-        "Child Frontier descriptor disappeared: "
-        f"uid={uid }"
-        )
-
-    expected_ids =set (
-    physical .integration_frontier_ids 
-    )
-
-    frontier_members =[
-    robot 
-    for robot in robots 
-    if (
-    robot .robot_id 
-    in expected_ids 
-    and robot .role 
-    =="FRONTIER_SHEPHERD"
-    and robot .shepherd_branch 
-    ==uid 
-    )
-    ]
-
-    live_ids ={
-    robot .robot_id 
-    for robot in frontier_members 
-    }
-
-    if live_ids !=expected_ids :
-        raise RuntimeError (
-        "Child Frontier bootstrap lost lineage: "
-        f"branch={uid } "
-        f"expected={len (expected_ids )} "
-        f"live={len (live_ids )}"
-        )
-
-    tangent ,normal =(
-    physical .descriptor_local_basis (
-    descriptor 
-    )
-    )
-
-    offsets =(
-    physical .integration_frontier_offsets 
-    )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    reference =frontier_members [0 ]
-
-    reference_offset =offsets .get (
-    reference .robot_id ,
-    (0.0 ,0.0 ),
-    )
-
-    relative_observations =observe_local_neighbors (
-    reference ,
-    frontier_members ,
-    tangent ,
-    lateral_axis =normal ,
-    )
-
-    max_error =0.0 
-
-    for observation in relative_observations :
-
-        member_offset =offsets .get (
-        observation .robot .robot_id ,
-        (0.0 ,0.0 ),
-        )
-
-        expected_axial =(
-        float (member_offset [0 ])
-        -float (reference_offset [0 ])
-        )
-
-        expected_lateral =(
-        float (member_offset [1 ])
-        -float (reference_offset [1 ])
-        )
-
-        error =math .hypot (
-        observation .relative_axial 
-        -expected_axial ,
-        observation .relative_lateral 
-        -expected_lateral ,
-        )
-
-        max_error =max (
-        max_error ,
-        error ,
-        )
-
-    if (
-    max_error 
-    >physical .JUNCTION_GUARD_POSITION_TOLERANCE 
-    ):
-        return 
-
-    physical .integration_frontier_bootstrap_complete =(
-    True 
-    )
-
-    junction .branch_phase =BranchPhase .EXPLORE 
-
-    if not getattr (
-    physical ,
-    "integration_frontier_ready_logged",
-    False ,
-    ):
-
-        physical .integration_frontier_ready_logged =(
-        True 
-        )
-
-        child =multi_dfs .current 
-
-        print (
-        "[ChildFrontierBootstrapReady] "
-        f"junction="
-        f"{child .junction_uid if child is not None else '?'} "
-        f"branch={uid } "
-        f"robots={len (expected_ids )} "
-        "same_ids=True "
-        f"max_error={max_error :.3f}"
-        )
-
+        return
 def update_current_junction_frontier_transport (
 physical :types .ModuleType ,
 robots :Sequence [Any ],
@@ -29729,6 +29310,17 @@ def main (argv :Sequence [str ]|None =None )->int :
     physical .integration_anchor_explore_max_follow_gap =max (
     8.0 *float (physical .ROBOT_RADIUS ),
     6.0 *float (physical .integration_anchor_target_gap ),
+    )
+
+    # FILL phase: while the Shepherd is stationary, the released Anchor and
+    # NORMAL SPH body keep moving branch-locally toward the rear pack.  This
+    # is not a world-coordinate or Shepherd-position target.
+    physical .integration_fill_forward_target_speed =(
+    0.30 *float (physical .MAX_SPEED )
+    )
+    physical .integration_fill_forward_gain =6.0 
+    physical .integration_fill_forward_accel_limit =(
+    0.30 *float (physical .MAX_ACCELERATION )
     )
 
 
