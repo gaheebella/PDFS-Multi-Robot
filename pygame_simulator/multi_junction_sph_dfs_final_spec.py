@@ -24569,7 +24569,7 @@ def update_current_junction_ingress_arrival(
     perception: AdaptivePerception,
     robots: Sequence[Any],
 ) -> None:
-    """Latch ingress participants after they cross the fixed Anchor plane."""
+    """Latch each full ingress body after crossing the fixed Anchor plane."""
     if not getattr(physical, "integration_junction_ingress_active", False):
         return
     junction = multi_dfs.current
@@ -24579,6 +24579,10 @@ def update_current_junction_ingress_arrival(
         != junction.junction_uid
     ):
         return
+    if not perception.anchor_fixed:
+        raise RuntimeError(
+            "Junction ingress crossing gate requires the Anchor to remain fixed"
+        )
     participants = set(
         getattr(
             physical,
@@ -24587,58 +24591,58 @@ def update_current_junction_ingress_arrival(
         )
     )
     if not participants:
+        physical.integration_junction_all_arrived_uid = junction.junction_uid
         return
-    forward = getattr(
-        physical,
-        "integration_junction_ingress_direction",
-        pygame.Vector2(),
+    forward = pygame.Vector2(
+        getattr(
+            physical,
+            "integration_junction_ingress_direction",
+            pygame.Vector2(),
+        )
     )
     if forward.length_squared() <= physical.EPSILON:
-        return
+        raise RuntimeError(
+            "Junction ingress crossing gate has no valid local forward axis"
+        )
     forward = forward.normalize()
-    arrived = set(
+    crossed = set(
         getattr(
             physical,
             "integration_junction_ingress_arrived_ids",
             set(),
         )
     )
-    participant_normals = [
+    participant_robots = [
         robot
         for robot in robots
-        if (
-            robot.robot_id in participants
-            and robot.role == "NORMAL"
-        )
+        if robot.robot_id in participants
     ]
     observations = observe_local_neighbors(
         perception.leader,
-        participant_normals,
+        participant_robots,
         forward,
-        max_range=physical.COMM_RANGE,
+        max_range=MAX_RANGE,
     )
     for observation in observations:
-        if observation.relative_axial >= 0.0:
-            arrived.add(observation.robot.robot_id)
-    for robot in robots:
-        if (
-            robot.robot_id in participants
-            and robot.role == "JUNCTION_GUARD"
-        ):
-            arrived.add(robot.robot_id)
+        robot = observation.robot
+        full_body_margin = float(
+            getattr(robot, "radius", physical.ROBOT_RADIUS)
+        )
+        if observation.relative_axial >= full_body_margin:
+            crossed.add(robot.robot_id)
 
-    physical.integration_junction_ingress_arrived_ids = arrived
-    all_arrived = participants.issubset(arrived)
-    if all_arrived:
+    physical.integration_junction_ingress_arrived_ids = crossed
+    all_crossed = participants.issubset(crossed)
+    if all_crossed:
         physical.integration_junction_all_arrived_uid = junction.junction_uid
 
     if physical.integration_frame % 10 == 0:
         print(
-            "[JunctionSwarmArrival] "
+            "[JunctionPlaneCrossing] "
             f"junction={junction.junction_uid} "
-            f"arrived={len(arrived)}/{len(participants)} "
-            f"remaining={len(participants - arrived)} "
-            f"all_arrived={all_arrived}"
+            f"crossed={len(crossed)}/{len(participants)} "
+            f"remaining={len(participants - crossed)} "
+            f"all_crossed={all_crossed}"
         )
 
 
