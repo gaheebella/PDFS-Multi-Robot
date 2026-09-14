@@ -601,6 +601,7 @@ SAFE_RADIUS = 7.5 * MAP_SCALE
 REPULSION_GAIN = 260.0
 NORMAL_EQUILIBRIUM_SCALE = 1.48
 
+# 기준 평형 로봇 간격
 REFERENCE_EQUILIBRIUM_SPACING = max(
     GRID_SPACING,
     SAFE_RADIUS * NORMAL_EQUILIBRIUM_SCALE,
@@ -4790,11 +4791,14 @@ def create_grid_robots(robot_count: int):
         - ROBOT_RADIUS
         - INITIAL_GRID_SIDE_MARGIN
     )
+    # 초기 시작 위치 결정
+    # grid 가 차지할 수 있는 위쪽 한계
     top = (
         center_y
         + half_width
         + 12 * MAP_SCALE
     )
+    # Base 아래쪽 시작 위치
     bottom = (
         center_y
         + half_width
@@ -4802,11 +4806,12 @@ def create_grid_robots(robot_count: int):
         - ROBOT_RADIUS
         - 7 * MAP_SCALE
     )
+    # 현재 corridor 폭과 GRID_SPACING을 이용해서 한 row에 최대 몇 대를 놓을지 계산
     per_row = max(
         1,
         int((usable_right - usable_left) // GRID_SPACING) + 1,
     )
-
+    # Robot ID를 (몇 번째 row, 그 row의 몇 번째 column)으로 변환
     for robot_id in range(robot_count):
         row, column = divmod(
             robot_id,
@@ -13566,7 +13571,10 @@ robots, reference_density, color_reference_density = initialize_simulation()
 # 18. Main loop
 # =========================================================
 
-running = True
+# ``final_pdfs.py`` imports this module to reuse the original Robot/SPH
+# implementation.  Keep the simulation loop disabled only for that library
+# use; direct execution retains the existing behavior.
+running = os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1"
 paused = False
 headless_fast = os.environ.get("SPH_DFS_HEADLESS_FAST", "0") == "1"
 headless_max_frames = int(os.environ.get("SPH_DFS_MAX_FRAMES", "0"))
@@ -14353,7 +14361,8 @@ while running:
             pygame.image.save(screen, capture_path)
             print(f"[Capture] {capture_path}")
 
-if not metrics.saved:
-    save_experiment_logs(robots, "USER_EXIT")
-pygame.quit()
-sys.exit()
+if os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1":
+    if not metrics.saved:
+        save_experiment_logs(robots, "USER_EXIT")
+    pygame.quit()
+    sys.exit()
