@@ -10,7 +10,7 @@ import pygame
 # Import the original simulator as a library.  Its own Robot class and SPH
 # update functions remain the single implementation of robot behavior.
 os.environ["SPH_DFS_LIBRARY_MODE"] = "1"
-from pygame_simulator import single_junction_sph_dfs_environment as environment
+import single_junction_sph_dfs_environment as environment
 
 
 # =========================================================
@@ -113,16 +113,17 @@ STATIONARY_ASSOCIATION_TOLERANCE_DEG = max(
 ANCHOR_TARGET_SAMPLE_TOLERANCE = 2.0
 FRONT_OPENING_MAX_ABS_ANGLE = 45.0
 
-# Map-template dimensions are known, but the controller never receives its
-# position in that map.
 KNOWN_CORRIDOR_WIDTH = (302.0 - 208.0) * MAP_SCALE
 KNOWN_JUNCTION_DEPTH = (346.0 - 253.0) * MAP_SCALE
+
+# Initial Shepherd formation
+ENTRANCE_CAPTURE_MARGIN = 2.0
+
 FRONT_EDGE_SEARCH_DEG = 60.0
 FRONT_MOUTH_WIDTH_MIN_RATIO = 0.65
 FRONT_MOUTH_WIDTH_MAX_RATIO = 1.35
 FRONT_MOUTH_LATERAL_TOLERANCE = KNOWN_CORRIDOR_WIDTH * 0.35
 
-BACKTRACK_SHEPHERD_ONE_HOP_RANGE = 18.0
 
 # This is selected from the initial deployment's row/column topology, before
 # the simulation begins.  It is not inferred from runtime world positions.
@@ -1097,78 +1098,914 @@ def angle_inside_sector(
 
     return angle >= start or angle <= end
 
+def ray_to_branch_mouth_range(
+    direction: pygame.Vector2,
+    mouth_a: pygame.Vector2,
+    mouth_b: pygame.Vector2,
+) -> float | None:
+    """
+    Anchor-local origin (0, 0)에서 direction 방향으로 ray를 쐈을 때
+    Branch mouth segment [mouth_a, mouth_b]와 만나는 range를 계산한다.
 
-def robot_is_inside_branch_from_local_scan(
-    position: pygame.Vector2, branch: dict,
-) -> bool:
-    robot_range = position.length()
-    if robot_range <= environment.EPSILON:
-        return False
-    angle = normalize_angle(math.degrees(math.atan2(position.y, position.x)))
-    if not angle_inside_sector(angle, branch["start_angle"], branch["end_angle"]):
-        return False
-    direction = position / robot_range
-    mouth_vector = branch["mouth_b"] - branch["mouth_a"]
-    denominator = direction.cross(mouth_vector)
+    절대좌표 사용 없음.
+    """
+
+    mouth_vector = mouth_b - mouth_a
+
+    denominator = direction.cross(
+        mouth_vector
+    )
+
     if abs(denominator) <= environment.EPSILON:
+        return None
+
+    ray_range = (
+        mouth_a.cross(mouth_vector)
+        / denominator
+    )
+
+    segment_ratio = (
+        mouth_a.cross(direction)
+        / denominator
+    )
+
+    if ray_range < 0.0:
+        return None
+
+    if not (
+        0.0 <= segment_ratio <= 1.0
+    ):
+        return None
+
+    return float(ray_range)
+
+
+def robot_is_at_branch_entrance(
+    local_position: pygame.Vector2,
+    branch: dict,
+) -> bool:
+    """
+    Initial Shepherd 후보 판정.
+
+    Branch entrance 폭 안에 있고,
+    entrance 직전 margin 이상 들어온 로봇은
+    Branch 안쪽으로 얼마나 깊게 이동했든
+    계속 Shepherd 후보로 유지한다.
+    """
+
+    entrance_midpoint = (
+        branch["entrance_midpoint"]
+    )
+
+    axis = (
+        branch["branch_axis"]
+    ).normalize()
+
+    tangent = (
+        branch["entrance_tangent"]
+    ).normalize()
+
+    entrance_width = (
+        branch["entrance_b"]
+        - branch["entrance_a"]
+    ).length()
+
+    half_width = (
+        0.5 * entrance_width
+    )
+
+    radius = (
+        environment.ROBOT_RADIUS
+    )
+
+    offset = (
+        local_position
+        - entrance_midpoint
+    )
+
+    depth = offset.dot(
+        axis
+    )
+
+    lateral = offset.dot(
+        tangent
+    )
+
+    # Branch 통로 폭 안에 있는가
+    inside_width = (
+        abs(lateral)
+        <= (
+            half_width
+            + radius
+            + ENTRANCE_CAPTURE_MARGIN
+        )
+    )
+
+    if not inside_width:
         return False
-    mouth_range = branch["mouth_a"].cross(mouth_vector) / denominator
-    segment_ratio = branch["mouth_a"].cross(direction) / denominator
-    return mouth_range >= 0.0 and 0.0 <= segment_ratio <= 1.0 and robot_range >= mouth_range - environment.EPSILON
+
+    # 핵심:
+    # upper depth 제한을 없앤다.
+    #
+    # entrance보다 조금 전부터 후보가 되고,
+    # Branch 안쪽으로 계속 들어가도
+    # Shepherd 후보를 유지한다.
+    return (
+        depth
+        >= -(
+            radius
+            + ENTRANCE_CAPTURE_MARGIN
+        )
+    )
 
 
-def branch_mouth_is_physically_sealed(branch: dict, positions: list[pygame.Vector2]) -> tuple[bool, float]:
-    a, b = branch["mouth_a"], branch["mouth_b"]
-    vector = b - a
-    width = vector.length()
-    if width <= environment.EPSILON:
+def branch_mouth_is_fully_covered(
+    branch: dict,
+    robot_local_positions: list[
+        pygame.Vector2
+    ],
+) -> tuple[bool, float]:
+
+    """
+    Shepherd 후보 중 entrance 주변에 존재하는 로봇들이
+    Branch 입구 전체 폭을 충분히 막았는지 검사한다.
+
+    Shepherd membership은 Branch 안쪽까지 계속 유지하지만,
+    sealing 판단에는 entrance 주변 로봇들만 사용한다.
+    """
+
+    entrance_a = (
+        branch["entrance_a"]
+    )
+
+    entrance_b = (
+        branch["entrance_b"]
+    )
+
+    entrance_midpoint = (
+        branch["entrance_midpoint"]
+    )
+
+    tangent = (
+        branch["entrance_tangent"]
+    ).normalize()
+
+    axis = (
+        branch["branch_axis"]
+    ).normalize()
+
+    entrance_width = (
+        entrance_b
+        - entrance_a
+    ).length()
+
+    if (
+        entrance_width
+        <= environment.EPSILON
+    ):
         return False, float("inf")
-    tangent = vector / width
-    midpoint = (a + b) * 0.5
-    intervals = []
-    for position in positions:
-        depth = (position - midpoint).dot(branch["branch_axis"])
-        if not 0.0 <= depth <= environment.ROBOT_RADIUS:
+
+    radius = (
+        environment.ROBOT_RADIUS
+    )
+
+    # 입구 주변 약 4열 깊이까지
+    # physical sealing 판단에 사용
+    seal_depth = (
+        4.0
+        * environment.GRID_SPACING
+    )
+
+    # Shepherd 한 대가 입구 폭을 덮는 것으로
+    # 인정할 lateral half-span
+    coverage_half_span = max(
+        radius,
+        0.5
+        * environment.GRID_SPACING,
+    )
+
+    intervals: list[
+        tuple[float, float]
+    ] = []
+
+    for position in robot_local_positions:
+
+        offset = (
+            position
+            - entrance_midpoint
+        )
+
+        depth = offset.dot(
+            axis
+        )
+
+        # entrance 직전 margin부터
+        # entrance 안쪽 seal_depth까지만
+        # 실제 입구 봉쇄 판정에 사용
+        if (
+            depth
+            < -(
+                radius
+                + ENTRANCE_CAPTURE_MARGIN
+            )
+        ):
             continue
-        lateral = (position - a).dot(tangent)
-        span = math.sqrt(max(environment.ROBOT_RADIUS**2 - depth**2, 0.0))
-        intervals.append((max(0.0, lateral - span), min(width, lateral + span)))
+
+        if depth > seal_depth:
+            continue
+
+        lateral = (
+            position
+            - entrance_a
+        ).dot(
+            tangent
+        )
+
+        left = max(
+            0.0,
+            lateral
+            - coverage_half_span,
+        )
+
+        right = min(
+            entrance_width,
+            lateral
+            + coverage_half_span,
+        )
+
+        if right >= left:
+            intervals.append(
+                (
+                    left,
+                    right,
+                )
+            )
+
     if not intervals:
-        return False, width
-    covered, gap = 0.0, 0.0
-    for left, right in sorted(intervals):
-        gap = max(gap, left - covered)
-        covered = max(covered, right)
-    gap = max(gap, width - covered)
-    return gap <= environment.EPSILON, gap
+        return (
+            False,
+            entrance_width,
+        )
+
+    intervals.sort()
+
+    covered_until = 0.0
+    max_gap = 0.0
+
+    for left, right in intervals:
+
+        if left > covered_until:
+
+            max_gap = max(
+                max_gap,
+                left - covered_until,
+            )
+
+        covered_until = max(
+            covered_until,
+            right,
+        )
+
+    if covered_until < entrance_width:
+
+        max_gap = max(
+            max_gap,
+            entrance_width
+            - covered_until,
+        )
+
+    # 네가 원하는 화면 정도에서
+    # entrance가 충분히 막혔다고 판단
+    gap_tolerance = (
+        1.5
+        * environment.GRID_SPACING
+    )
+
+    sealed = (
+        max_gap
+        <= gap_tolerance
+    )
+
+    return (
+        sealed,
+        max_gap,
+    )
+
+
+def form_initial_junction_shepherd_boundaries(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    branches: list[dict],
+    branch_states: dict,
+) -> bool:
+
+    """
+    CASE 1:
+    Base에서 SPH swarm이 Junction으로 팽창한 뒤,
+    각 Branch entrance에 도달한 robot들을
+    Initial Shepherd로 만든다.
+
+    아직 entrance 전체가 막히지 않았으면
+    Shepherd들도 SPH로 계속 움직인다.
+
+    entrance 전체가 충분히 막힌 순간,
+    그 시점에 entrance formation band 안에 있는
+    Shepherd들을 즉시 freeze한다.
+    """
+
+    local_position_by_id = {
+        robot_id: local_position
+
+        for (
+            robot_id,
+            local_position,
+        )
+
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    for branch in branches:
+
+        branch_id = (
+            branch["id"]
+        )
+
+        state = (
+            branch_states[
+                branch_id
+            ]
+        )
+
+        # 이미 완성된 wall은 다시 건드리지 않는다.
+        if state[
+            "initial_sealed"
+        ]:
+            continue
+
+        # =================================================
+        # 현재 이 순간 entrance band에 있는 robot들
+        # =================================================
+
+        current_ids: set[int] = (
+            set()
+        )
+
+        for (
+            robot_id,
+            local_position,
+        ) in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        ):
+
+            # Anchor 제외
+            if (
+                robot_id
+                == observation.lidar_robot_id
+            ):
+                continue
+
+            robot = (
+                robots_by_id[
+                    robot_id
+                ]
+            )
+
+            # NORMAL 또는
+            # 현재 Branch의 아직 freeze되지 않은
+            # Initial Shepherd만 검사
+            if (
+                robot.role
+                != "NORMAL"
+            ):
+
+                if not (
+                    robot.role
+                    == "SHEPHERD"
+                    and
+                    robot.role_branch
+                    == branch_id
+                    and
+                    not robot.role_frozen
+                ):
+                    continue
+
+            if not robot_is_at_branch_entrance(
+                local_position,
+                branch,
+            ):
+                continue
+
+            current_ids.add(
+                robot_id
+            )
+
+        # =================================================
+        # 지난 frame에는 Shepherd였지만
+        # 지금 entrance band를 벗어난 robot
+        # → 다시 NORMAL
+        # =================================================
+
+        previous_ids = set(
+            state[
+                "initial_shepherd_ids"
+            ]
+        )
+
+        # =================================================
+        # 지금 entrance band에 있는 robot
+        # → Initial Shepherd
+        # =================================================
+
+        newly_assigned = (
+            current_ids
+            - previous_ids
+        )
+
+        for robot_id in current_ids:
+
+            robot = (
+                robots_by_id[
+                    robot_id
+                ]
+            )
+
+            assign_initial_shepherd_role(
+                robot,
+                branch_id,
+            )
+
+        # 누적 X
+        # 현재 entrance band의 실제 robot 집합으로 교체
+        state[
+            "initial_shepherd_ids"
+        ].update(
+            current_ids
+        )
+
+        if newly_assigned:
+
+            print(
+                "[InitialShepherdAssigned] "
+                f"branch={branch_id} "
+                f"new="
+                f"{sorted(newly_assigned)} "
+                f"current="
+                f"{len(current_ids)}"
+            )
+
+        # =================================================
+        # 현재 Shepherd 위치
+        # =================================================
+
+        shepherd_positions = [
+            local_position_by_id[
+                robot_id
+            ]
+
+            for robot_id
+            in current_ids
+
+            if robot_id
+            in local_position_by_id
+        ]
+
+        # =================================================
+        # entrance coverage 검사
+        # =================================================
+
+        (
+            sealed,
+            max_gap,
+        ) = (
+            branch_mouth_is_fully_covered(
+                branch,
+                shepherd_positions,
+            )
+        )
+
+        role_debug(
+            f"initial-shepherd-"
+            f"{branch_id}",
+            (
+                "[InitialShepherdCoverage] "
+                f"branch={branch_id} "
+                f"shepherds="
+                f"{len(current_ids)} "
+                f"sealed={sealed} "
+                f"max_gap="
+                f"{max_gap:.3f}"
+            ),
+        )
+
+        if not sealed:
+            continue
+
+        # =================================================
+        # 지금 이 순간 entrance를 막고 있는
+        # Shepherd들만 즉시 고정
+        # =================================================
+
+        for robot_id in state["initial_shepherd_ids"]:
+            robot = robots_by_id[robot_id]
+
+            freeze_role_robot(
+                robot,
+                "SHEPHERD",
+                branch_id,
+            )
+
+        state[
+            "initial_sealed"
+        ] = True
+
+        print(
+            "[InitialShepherdBoundaryLocked] "
+            f"branch={branch_id} "
+            f"count="
+            f"{len(state['initial_shepherd_ids'])} "
+            f"max_gap="
+            f"{max_gap:.3f}"
+        )
+
+    return all(
+        branch_states[
+            branch["id"]
+        ]["initial_sealed"]
+
+        for branch
+        in branches
+    )
+
+def form_backtracking_shepherd_group(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_branch_id: str,
+) -> set[int]:
+    """
+    CASE 2
+
+    Anchor가 DEAD_END 또는 MARKER를 확인하여
+    현재 Branch 탐색 완료를 판단했을 때 호출한다.
+
+    Anchor의 1-hop sensing/communication 범위 안에 있는
+    NORMAL 로봇들을 새로운 Shepherd boundary로 만든다.
+
+    Anchor 자신은 ANCHOR 역할을 유지한다.
+    """
+
+    shepherd_ids: set[int] = set()
+
+    one_hop_range = (
+        environment.COMM_RANGE
+    )
+
+    for robot_id, local_position in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+
+        # Anchor 자신은 Shepherd로 바꾸지 않는다.
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = robots_by_id[
+            robot_id
+        ]
+
+        if robot.role != "NORMAL":
+            continue
+
+        # Anchor의 1-hop 범위
+        if (
+            local_position.length()
+            > one_hop_range
+        ):
+            continue
+
+        freeze_role_robot(
+            robot,
+            "SHEPHERD",
+            active_branch_id,
+        )
+
+        shepherd_ids.add(
+            robot_id
+        )
+
+    print(
+        "[BacktrackingShepherdFormed] "
+        f"branch={active_branch_id} "
+        f"range={one_hop_range:.2f} "
+        f"count={len(shepherd_ids)} "
+        f"ids={sorted(shepherd_ids)}"
+    )
+
+    return shepherd_ids
+
+
+def release_shepherd_group(
+    robot_ids: set[int],
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> None:
+
+    for robot_id in robot_ids:
+
+        robot = robots_by_id[
+            robot_id
+        ]
+
+        if (
+            robot.role
+            != "SHEPHERD"
+        ):
+            continue
+
+        # =============================================
+        # SHEPHERD → NORMAL
+        # =============================================
+
+        robot.role = (
+            "NORMAL"
+        )
+
+        robot.role_branch = (
+            None
+        )
+
+        robot.role_frozen = (
+            False
+        )
+
+        robot.role_frozen_position = (
+            None
+        )
+
+        # =============================================
+        # 별도의 진행 속도나 방향은 주지 않는다.
+        # 이후 운동은 다시 SPH가 결정한다.
+        # =============================================
+
+        robot.velocity.update(
+            0.0,
+            0.0,
+        )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+        robot.filtered_acceleration.update(
+            0.0,
+            0.0,
+        )
+
+        robot.commanded_velocity.update(
+            0.0,
+            0.0,
+        )
+
+        robot.observed_velocity.update(
+            0.0,
+            0.0,
+        )
+
 
 
 def register_outgoing_branches(
     lidar: AnchorLidar,
 ) -> list[dict]:
-    """Use local LiDAR openings only; the rear opening is the parent corridor."""
+
+    """
+    Anchor가 Junction 중앙에 도달한 뒤
+    LiDAR opening center angle을 이용하여
+    각 outgoing Branch의 Anchor-local entrance geometry를 생성한다.
+
+    global map position은 사용하지 않는다.
+    """
+
     if not lidar.opening_groups:
         return []
 
-    parent = min(
-        lidar.opening_groups,
-        key=lambda opening: abs(
-            normalize_angle(opening["center_angle"] - 180.0)
-        ),
+    openings = list(
+        lidar.opening_groups
     )
+
+    print(
+        "[CenterOpeningGroups] "
+        + " ".join(
+            (
+                f"center={opening['center_angle']:.1f} "
+                f"sector="
+                f"{opening['start_angle']:.1f}"
+                f"~{opening['end_angle']:.1f}"
+            )
+            for opening in openings
+        )
+    )
+
+    # =====================================================
+    # 실제 rear opening이 보일 때만 parent corridor 제외
+    # =====================================================
+
+    rear_candidates = [
+        opening
+        for opening in openings
+        if circular_error(
+            opening["center_angle"],
+            180.0,
+        ) <= 45.0
+    ]
+
+    if rear_candidates:
+
+        parent = min(
+            rear_candidates,
+            key=lambda opening:
+            circular_error(
+                opening["center_angle"],
+                180.0,
+            ),
+        )
+
+        outgoing_openings = [
+            opening
+            for opening in openings
+            if opening is not parent
+        ]
+
+        print(
+            "[ParentOpeningDetected] "
+            f"center="
+            f"{parent['center_angle']:.1f}"
+        )
+
+    else:
+
+        # Root Junction에서 Base 쪽 rear opening이
+        # threshold opening으로 보이지 않는 경우.
+        outgoing_openings = openings
+
+        print(
+            "[ParentOpeningNotVisible] "
+            "keep_all_current_openings=True"
+        )
+
+    # local bearing 순서
+    outgoing_openings.sort(
+        key=lambda opening:
+        normalize_angle(
+            opening["center_angle"]
+        )
+    )
+
     branches: list[dict] = []
 
     for index, opening in enumerate(
-        opening
-        for opening in lidar.opening_groups
-        if opening is not parent
+        outgoing_openings
     ):
-        branch = dict(opening)
-        branch["id"] = f"B{index}"
-        branches.append(branch)
+
+        branch = dict(
+            opening
+        )
+
+        branch["id"] = (
+            f"B{index}"
+        )
+
+        # =================================================
+        # Branch 중심 방향
+        #
+        # LiDAR opening의 mouth_a/mouth_b로 만든
+        # 기울어진 axis를 사용하지 않고,
+        # 검출된 center_angle을 직접 사용한다.
+        # =================================================
+
+        center_rad = math.radians(
+            branch["center_angle"]
+        )
+
+        axis = pygame.Vector2(
+            math.cos(center_rad),
+            math.sin(center_rad),
+        ).normalize()
+
+        tangent = pygame.Vector2(
+            -axis.y,
+            axis.x,
+        )
+
+        # =================================================
+        # Junction 중앙 기준 실제 Branch entrance
+        # =================================================
+
+        half_junction_depth = (
+            0.5
+            * KNOWN_JUNCTION_DEPTH
+        )
+
+        half_corridor_width = (
+            0.5
+            * KNOWN_CORRIDOR_WIDTH
+        )
+
+        entrance_midpoint = (
+            axis
+            * half_junction_depth
+        )
+
+        entrance_a = (
+            entrance_midpoint
+            - tangent
+            * half_corridor_width
+        )
+
+        entrance_b = (
+            entrance_midpoint
+            + tangent
+            * half_corridor_width
+        )
+
+        branch[
+            "branch_axis"
+        ] = axis
+
+        branch[
+            "entrance_tangent"
+        ] = tangent
+
+        branch[
+            "entrance_midpoint"
+        ] = entrance_midpoint
+
+        branch[
+            "entrance_a"
+        ] = entrance_a
+
+        branch[
+            "entrance_b"
+        ] = entrance_b
+
+        print(
+            "[TrueBranchEntrance] "
+            f"id={branch['id']} "
+            f"center_angle="
+            f"{branch['center_angle']:.1f} "
+            f"A=("
+            f"{entrance_a.x:.2f},"
+            f"{entrance_a.y:.2f}) "
+            f"B=("
+            f"{entrance_b.x:.2f},"
+            f"{entrance_b.y:.2f})"
+        )
+
+        branches.append(
+            branch
+        )
 
     return branches
 
+
+def assign_initial_shepherd_role(
+    robot: environment.Robot,
+    branch_id: str,
+) -> None:
+
+    """
+    Initial Junction formation 중의 임시 Shepherd.
+
+    역할만 SHEPHERD로 바꾼다.
+    아직 입구 전체가 막히지 않았으므로 freeze하지 않는다.
+
+    이동은 계속 SPH에 의해서만 결정된다.
+    """
+
+    robot.role = (
+        "SHEPHERD"
+    )
+
+    robot.role_branch = (
+        branch_id
+    )
+
+    robot.role_frozen = False
+
+    robot.role_frozen_position = (
+        None
+    )
 
 def freeze_role_robot(
     robot: environment.Robot,
@@ -1186,83 +2023,125 @@ def freeze_role_robot(
     robot.filtered_acceleration.update(0.0, 0.0)
     robot.commanded_velocity.update(0.0, 0.0)
     robot.observed_velocity.update(0.0, 0.0)
-def form_initial_junction_shepherd_boundaries(
+
+def create_initial_branch_markers(
     observation: LocalObservation,
-    robots_by_id: dict[int, environment.Robot],
     branches: list[dict],
     branch_states: dict,
-) -> bool:
-    """Freeze all inside-mouth robots only after a mouth is fully sealed."""
-    all_sealed = True
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> None:
+    """
+    Initial Shepherd boundary가 모두 완성된 뒤
+    각 runtime Branch B0/B1/B2에 Marker 한 대를 남긴다.
+
+    Marker는 branch 안쪽으로 가장 깊이 들어간
+    Initial Shepherd 한 대를 선택한다.
+
+    global/world branch 의미는 사용하지 않는다.
+    """
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
     for branch in branches:
-        state = branch_states[branch["id"]]
-        if state.get("initial_sealed", False):
-            continue
-        candidates = [
-            (robot_id, position)
-            for robot_id, position in zip(
-                observation.robot_ids, observation.relative_positions
-            )
-            if robot_id != observation.lidar_robot_id
-            and robots_by_id[robot_id].role == "NORMAL"
-            and robot_is_inside_branch_from_local_scan(position, branch)
+
+        branch_id = branch["id"]
+
+        state = branch_states[
+            branch_id
         ]
-        sealed, max_gap = branch_mouth_is_physically_sealed(
-            branch, [position for _, position in candidates]
-        )
-        role_debug(
-            f"mouth-{branch['id']}",
-            f"[BranchMouthCoverage] branch={branch['id']} "
-            f"candidates={len(candidates)} sealed={sealed} max_gap={max_gap:.3f}",
-        )
-        if not sealed:
-            all_sealed = False
+
+        # 이미 Marker가 있으면 다시 만들지 않는다.
+        if state["marker_id"] is not None:
             continue
-        for robot_id, _ in candidates:
-            robot = robots_by_id[robot_id]
-            freeze_role_robot(robot, "SHEPHERD", branch["id"])
-            state["initial_shepherd_ids"].add(robot_id)
-        state["initial_sealed"] = True
+
+        shepherd_ids = set(
+            state[
+                "initial_shepherd_ids"
+            ]
+        )
+
+        if not shepherd_ids:
+            raise RuntimeError(
+                f"No Initial Shepherds for "
+                f"{branch_id}"
+            )
+
+        axis = (
+            branch["branch_axis"]
+        ).normalize()
+
+        entrance_midpoint = (
+            branch[
+                "entrance_midpoint"
+            ]
+        )
+
+        # Branch 안쪽으로 가장 깊이 들어간
+        # Shepherd를 Marker로 선택한다.
+        def branch_depth(
+            robot_id: int,
+        ) -> float:
+
+            local_position = (
+                local_position_by_id[
+                    robot_id
+                ]
+            )
+
+            return (
+                local_position
+                - entrance_midpoint
+            ).dot(axis)
+
+        marker_id = max(
+            shepherd_ids,
+            key=branch_depth,
+        )
+
+        marker = robots_by_id[
+            marker_id
+        ]
+
+        freeze_role_robot(
+            marker,
+            "MARKER",
+            branch_id,
+        )
+
+        # Marker는 이제 Shepherd wall ID에서 제외
+        state[
+            "initial_shepherd_ids"
+        ].discard(
+            marker_id
+        )
+
+        state["marker_id"] = (
+            marker_id
+        )
+
+        # Marker 자체의 DFS 의미도 저장
+        state["marker_state"] = (
+            "UNVISITED"
+        )
+
         print(
-            "[BranchShepherdBoundaryLocked] "
-            f"branch={branch['id']} shepherds={len(candidates)} max_gap={max_gap:.3f}"
+            "[InitialMarkerCreated] "
+            f"branch={branch_id} "
+            f"marker_id={marker_id} "
+            f"state=UNVISITED"
         )
-    return all_sealed
 
 
-def assign_mobile_shepherd_role(robot: environment.Robot, branch_id: str) -> None:
-    """Assign a mobile backtracking Shepherd without freezing its motion."""
-    robot.role = "SHEPHERD"
-    robot.role_branch = branch_id
-    robot.role_frozen = False
-
-
-def form_backtrack_shepherd_group(
-    observation: LocalObservation,
-    robots_by_id: dict[int, environment.Robot],
-    active_branch_id: str,
-    trigger_reason: str,
-) -> set[int]:
-    """Prepare one-hop mobile Shepherds for a future backtracking phase."""
-    shepherd_ids: set[int] = set()
-    for robot_id, local_position in zip(
-        observation.robot_ids, observation.relative_positions
-    ):
-        if robot_id == observation.lidar_robot_id:
-            continue
-        robot = robots_by_id[robot_id]
-        if (
-            robot.role == "NORMAL"
-            and local_position.length() <= BACKTRACK_SHEPHERD_ONE_HOP_RANGE
-        ):
-            assign_mobile_shepherd_role(robot, active_branch_id)
-            shepherd_ids.add(robot_id)
-    print(
-        "[BacktrackShepherdFormed] "
-        f"branch={active_branch_id} reason={trigger_reason} "
-        f"count={len(shepherd_ids)} ids={sorted(shepherd_ids)}"
-    )
-    return shepherd_ids
 COLORS = {
     "background": (10, 13, 18),
     "panel": (21, 27, 35),
@@ -1600,7 +2479,9 @@ def main() -> None:
 
     pygame.init()
 
-    pygame.display.set_caption("Half-Scale Map | Original SPH Base Ingress")
+    pygame.display.set_caption(
+        "Half-Scale Map | Original SPH Base Ingress"
+    )
 
     screen = pygame.display.set_mode(
         WINDOW_SIZE
@@ -1613,357 +2494,1072 @@ def main() -> None:
         22,
     )
 
-    # Reuse the original map variables with the half-scale map's Base,
-    # Junction, and three immediate branch corridors.
+    # =====================================================
+    # Environment / map setup
+    # =====================================================
+
     environment.MAP_SCALE = MAP_SCALE
-    environment.center_x = (BASE_CORRIDOR_RECT.left + BASE_CORRIDOR_RECT.right) / 2.0
-    environment.center_y = BASE_CORRIDOR_RECT.top - BASE_CORRIDOR_RECT.width / 2.0
-    environment.corridor_width = BASE_CORRIDOR_RECT.width
-    environment.half_width = BASE_CORRIDOR_RECT.width // 2
-    environment.normal_length = scale_point((208, 253))[1] - scale_point((208, 39))[1]
-    environment.right_length = scale_point((524, 253))[0] - scale_point((302, 253))[0]
-    environment.base_length = BASE_CORRIDOR_RECT.height
-    environment.cross_points = list(OUTER_BOUNDARY)
-    environment.junction_rect = pygame.Rect(
-        scale_point((208, 253)),
-        (BASE_CORRIDOR_RECT.width, BASE_CORRIDOR_RECT.width),
+
+    environment.center_x = (
+        BASE_CORRIDOR_RECT.left
+        + BASE_CORRIDOR_RECT.right
+    ) / 2.0
+
+    environment.center_y = (
+        BASE_CORRIDOR_RECT.top
+        - BASE_CORRIDOR_RECT.width / 2.0
     )
+
+    environment.corridor_width = (
+        BASE_CORRIDOR_RECT.width
+    )
+
+    environment.half_width = (
+        BASE_CORRIDOR_RECT.width // 2
+    )
+
+    environment.normal_length = (
+        scale_point((208, 253))[1]
+        - scale_point((208, 39))[1]
+    )
+
+    environment.right_length = (
+        scale_point((524, 253))[0]
+        - scale_point((302, 253))[0]
+    )
+
+    environment.base_length = (
+        BASE_CORRIDOR_RECT.height
+    )
+
+    environment.cross_points = list(
+        OUTER_BOUNDARY
+    )
+
+    environment.junction_rect = (
+        pygame.Rect(
+            scale_point((208, 253)),
+            (
+                BASE_CORRIDOR_RECT.width,
+                BASE_CORRIDOR_RECT.width,
+            ),
+        )
+    )
+
     environment.up_rect = pygame.Rect(
         scale_point((208, 39)),
-        (BASE_CORRIDOR_RECT.width, environment.normal_length),
+        (
+            BASE_CORRIDOR_RECT.width,
+            environment.normal_length,
+        ),
     )
+
     environment.left_rect = pygame.Rect(
         scale_point((78, 253)),
-        (scale_point((208, 253))[0] - scale_point((78, 253))[0], BASE_CORRIDOR_RECT.width),
+        (
+            scale_point((208, 253))[0]
+            - scale_point((78, 253))[0],
+
+            BASE_CORRIDOR_RECT.width,
+        ),
     )
+
     environment.right_rect = pygame.Rect(
         scale_point((302, 253)),
-        (environment.right_length, BASE_CORRIDOR_RECT.width),
+        (
+            environment.right_length,
+            BASE_CORRIDOR_RECT.width,
+        ),
     )
-    environment.bottom_rect = BASE_CORRIDOR_RECT.copy()
+
+    environment.bottom_rect = (
+        BASE_CORRIDOR_RECT.copy()
+    )
+
     environment.BRANCH_LENGTHS.update(
-        UP=float(environment.normal_length),
-        LEFT=float(environment.left_rect.width),
-        RIGHT=float(environment.right_length),
+        UP=float(
+            environment.normal_length
+        ),
+        LEFT=float(
+            environment.left_rect.width
+        ),
+        RIGHT=float(
+            environment.right_length
+        ),
     )
-    environment.BASE_POSITION = BASE_POSITION.copy()
-    environment.BASE_COMPRESSION_CENTER = BASE_POSITION.copy()
-    environment.JUNCTION_STAGING_POSITION = pygame.Vector2(environment.junction_rect.center)
-    environment.INITIAL_INGRESS_TARGET_Y = environment.junction_rect.top - 18.0 * environment.MAP_SCALE
+
+    environment.BASE_POSITION = (
+        BASE_POSITION.copy()
+    )
+
+    environment.BASE_COMPRESSION_CENTER = (
+        BASE_POSITION.copy()
+    )
+
+    environment.JUNCTION_STAGING_POSITION = (
+        pygame.Vector2(
+            environment.junction_rect.center
+        )
+    )
+
+    environment.INITIAL_INGRESS_TARGET_Y = (
+        environment.junction_rect.top
+        - 18.0 * environment.MAP_SCALE
+    )
+
     environment.floor_surface = pygame.Surface(
-        (environment.SCREEN_WIDTH, environment.SCREEN_HEIGHT),
+        (
+            environment.SCREEN_WIDTH,
+            environment.SCREEN_HEIGHT,
+        ),
         pygame.SRCALPHA,
     )
-    environment.floor_surface.fill((0, 0, 0, 0))
-    pygame.draw.polygon(environment.floor_surface, (255, 255, 255, 255), environment.cross_points)
-    environment.walkable_mask = pygame.mask.from_surface(environment.floor_surface)
+
+    environment.floor_surface.fill(
+        (0, 0, 0, 0)
+    )
+
+    pygame.draw.polygon(
+        environment.floor_surface,
+        (255, 255, 255, 255),
+        environment.cross_points,
+    )
+
+    environment.walkable_mask = (
+        pygame.mask.from_surface(
+            environment.floor_surface
+        )
+    )
+
+    # =====================================================
+    # Robot / SPH parameters
+    # =====================================================
 
     environment.ROBOT_COUNT = 350
+
     environment.ROBOT_RADIUS = 1.0
+
     environment.GRID_SPACING = 2.8
-    environment.GRID_ROW_SPACING = environment.GRID_SPACING
-    environment.INITIAL_GRID_SIDE_MARGIN = 2.0
-    environment.SMOOTHING_LENGTH = 15.0
-    environment.SAFE_RADIUS = 7.5 * MAP_SCALE
-    environment.SPH_CELL_SIZE = environment.SMOOTHING_LENGTH
-    environment.REFERENCE_EQUILIBRIUM_SPACING = 5.0
-    environment.INITIAL_WALL_RESTITUTION = 0.0
-    environment.PRESSURE_GAIN = 160.0
-    environment.VISCOSITY_XI1 = 0.7
-    environment.VISCOSITY_XI2 = 0.7
-    environment.SPH_PRESSURE_FORCE_LIMIT = 35.0
-    environment.SPH_VISCOSITY_FORCE_LIMIT = 45.0
-    environment.MAX_ACCELERATION = 45.0
-    environment.INITIAL_SAFE_MAX_SPEED = 6.0
-    environment.INITIAL_JUNCTION_MAX_SPEED = 6.0
-    environment.COMM_RANGE = 18.0
-    environment.COMM_SAFE_DISTANCE = 15.0
-    environment.COMM_BARRIER_START = 15.0
-    environment.COMM_GUARD_START = 12.0
-    environment.COMM_GUARD_HARD_LIMIT = float("inf")
+
+    environment.GRID_ROW_SPACING = (
+        environment.GRID_SPACING
+    )
+
+    environment.INITIAL_GRID_SIDE_MARGIN = (
+        2.0
+    )
+
+    environment.SMOOTHING_LENGTH = (
+        15.0
+    )
+
+    environment.SAFE_RADIUS = (
+        7.5 * MAP_SCALE
+    )
+
+    environment.SPH_CELL_SIZE = (
+        environment.SMOOTHING_LENGTH
+    )
+
+    environment.REFERENCE_EQUILIBRIUM_SPACING = (
+        5.0
+    )
+
+    environment.INITIAL_WALL_RESTITUTION = (
+        0.0
+    )
+
+    environment.PRESSURE_GAIN = (
+        160.0
+    )
+
+    environment.VISCOSITY_XI1 = (
+        0.7
+    )
+
+    environment.VISCOSITY_XI2 = (
+        0.7
+    )
+
+    environment.SPH_PRESSURE_FORCE_LIMIT = (
+        35.0
+    )
+
+    environment.SPH_VISCOSITY_FORCE_LIMIT = (
+        45.0
+    )
+
+    environment.MAX_ACCELERATION = (
+        45.0
+    )
+
+    environment.INITIAL_SAFE_MAX_SPEED = (
+        6.0
+    )
+
+    environment.INITIAL_JUNCTION_MAX_SPEED = (
+        6.0
+    )
+
+    environment.COMM_RANGE = (
+        18.0
+    )
+
+    environment.COMM_SAFE_DISTANCE = (
+        15.0
+    )
+
+    environment.COMM_BARRIER_START = (
+        15.0
+    )
+
+    environment.COMM_GUARD_START = (
+        12.0
+    )
+
+    environment.COMM_GUARD_HARD_LIMIT = (
+        float("inf")
+    )
+
     environment.CELL_SIZE = max(
         environment.SMOOTHING_LENGTH,
         environment.COMM_RANGE,
     )
-    environment.create_grid_robots = create_staggered_grid_robots
-    robots, reference_density, color_reference_density = environment.initialize_simulation()
+
+    environment.create_grid_robots = (
+        create_staggered_grid_robots
+    )
+
+    (
+        robots,
+        reference_density,
+        color_reference_density,
+    ) = environment.initialize_simulation()
+
+    # =====================================================
+    # Anchor initialization
+    # =====================================================
 
     if INITIAL_ANCHOR_ID is None:
-        raise RuntimeError("Initial Anchor was not assigned.")
+
+        raise RuntimeError(
+            "Initial Anchor was not assigned."
+        )
 
     robots_by_id = {
         robot.robot_id: robot
         for robot in robots
     }
-    anchor = robots_by_id[INITIAL_ANCHOR_ID]
-    swarm_robots = [robot for robot in robots if robot is not anchor]
-    anchor_lidar = AnchorLidar()
+
+    anchor = robots_by_id[
+        INITIAL_ANCHOR_ID
+    ]
+
+    swarm_robots = [
+        robot
+        for robot in robots
+        if robot is not anchor
+    ]
+
+    anchor_lidar = (
+        AnchorLidar()
+    )
+
+    # =====================================================
+    # Runtime state
+    # =====================================================
+
     junction_detected = False
-    junction_entrance_stopped = False
-    anchor_locally_centered = False
-    anchor_center_stable_count = 0
-    entrance_target_samples: list[pygame.Vector2] = []
-    locked_center_target_local: pygame.Vector2 | None = None
-    anchor_center_traveled_local = pygame.Vector2()
-    base_entrance_corners_local: (
-        tuple[pygame.Vector2, pygame.Vector2] | None
+
+    junction_entrance_stopped = (
+        False
+    )
+
+    anchor_locally_centered = (
+        False
+    )
+
+    anchor_center_stable_count = (
+        0
+    )
+
+    entrance_target_samples: list[
+        pygame.Vector2
+    ] = []
+
+    locked_center_target_local: (
+        pygame.Vector2 | None
     ) = None
 
-    confirmed_branches: list[dict] = []
-    branch_states: dict = {}
-    branch_roles_assigned = False
+    anchor_center_traveled_local = (
+        pygame.Vector2()
+    )
 
-    anchor_lidar.scan(anchor.position, ANCHOR_YAW_DEG)
+    base_entrance_corners_local: (
+        tuple[
+            pygame.Vector2,
+            pygame.Vector2,
+        ]
+        | None
+    ) = None
+
+    confirmed_branches: list[
+        dict
+    ] = []
+
+    branch_states: dict = {}
+
+    initial_shepherds_ready = (
+        False
+    )
+
+    markers_ready = False
+
+    branch_order: list[str] = []
+
+    active_branch_id: str | None = (
+        None
+    )
+
+    first_branch_opened = False
+
+    # initial scan
+    anchor_lidar.scan(
+        anchor.position,
+        ANCHOR_YAW_DEG,
+    )
 
     running = True
 
+    # =====================================================
+    # Main loop
+    # =====================================================
+
     while running:
 
-        for event in pygame.event.get():
+        # -------------------------------------------------
+        # Events
+        # -------------------------------------------------
 
-            if event.type == pygame.QUIT:
+        for event in (
+            pygame.event.get()
+        ):
+
+            if (
+                event.type
+                == pygame.QUIT
+            ):
+
                 running = False
 
-        frame_dt = max(clock.tick(environment.FPS) / 1000.0, 1.0 / 240.0)
-        frame_dt = min(frame_dt, environment.INITIAL_INGRESS_MAX_DT)
+        # -------------------------------------------------
+        # Time step
+        # -------------------------------------------------
 
-        substep_dt = frame_dt / 8.0
-        for substep_index in range(8):
-            environment.simulation_time += substep_dt
+        frame_dt = max(
+            clock.tick(
+                environment.FPS
+            ) / 1000.0,
+            1.0 / 240.0,
+        )
 
-            anchor_lidar.scan(anchor.position, ANCHOR_YAW_DEG)
-            observation = LocalObservationBuilder.build(
-                anchor,
-                robots,
-                anchor_lidar,
+        frame_dt = min(
+            frame_dt,
+            environment.INITIAL_INGRESS_MAX_DT,
+        )
+
+        substep_dt = (
+            frame_dt / 8.0
+        )
+
+        # =================================================
+        # Physics substeps
+        # =================================================
+
+        for substep_index in range(
+            8
+        ):
+
+            environment.simulation_time += (
+                substep_dt
+            )
+
+            # ---------------------------------------------
+            # Fresh Anchor-local sensing
+            # ---------------------------------------------
+
+            anchor_lidar.scan(
+                anchor.position,
                 ANCHOR_YAW_DEG,
             )
 
+            observation = (
+                LocalObservationBuilder.build(
+                    anchor,
+                    robots,
+                    anchor_lidar,
+                    ANCHOR_YAW_DEG,
+                )
+            )
+
+            # =================================================
+            # 1. Anchor approaches Junction
+            # =================================================
+
             if not junction_entrance_stopped:
-                entrance_reached = False
-                if substep_index == 0:
-                    entrance_reached, _, _, _, _ = update_junction_entrance_detector(
+
+                entrance_reached = (
+                    False
+                )
+
+                if (
+                    substep_index == 0
+                ):
+
+                    (
+                        entrance_reached,
+                        _,
+                        _,
+                        _,
+                        _,
+                    ) = (
+                        update_junction_entrance_detector(
+                            anchor_lidar
+                        )
+                    )
+
+                if entrance_reached:
+
+                    junction_entrance_stopped = (
+                        True
+                    )
+
+                    stop_anchor(
+                        anchor
+                    )
+
+                    freeze_stationary_threshold(
                         anchor_lidar
                     )
-                if entrance_reached:
-                    junction_entrance_stopped = True
-                    stop_anchor(anchor)
-                    freeze_stationary_threshold(anchor_lidar)
-                    left_wall = anchor_lidar.lateral_baseline_left
-                    right_wall = anchor_lidar.lateral_baseline_right
-                    if left_wall is None or right_wall is None:
-                        raise RuntimeError(
-                            "No valid Base corridor wall calibration before Junction."
-                        )
-                    entrance_target_samples.clear()
-                    locked_center_target_local = None
-                    base_entrance_corners_local = (
-                        pygame.Vector2(0.0, -left_wall),
-                        pygame.Vector2(0.0, right_wall),
+
+                    left_wall = (
+                        anchor_lidar
+                        .lateral_baseline_left
                     )
-                    anchor_center_traveled_local.update(0.0, 0.0)
-                    anchor_center_stable_count = 0
+
+                    right_wall = (
+                        anchor_lidar
+                        .lateral_baseline_right
+                    )
+
+                    if (
+                        left_wall is None
+                        or right_wall is None
+                    ):
+
+                        raise RuntimeError(
+                            "No valid Base corridor "
+                            "wall calibration before Junction."
+                        )
+
+                    entrance_target_samples.clear()
+
+                    locked_center_target_local = (
+                        None
+                    )
+
+                    base_entrance_corners_local = (
+                        pygame.Vector2(
+                            0.0,
+                            -left_wall,
+                        ),
+                        pygame.Vector2(
+                            0.0,
+                            right_wall,
+                        ),
+                    )
+
+                    anchor_center_traveled_local.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    anchor_center_stable_count = (
+                        0
+                    )
+
                     print(
                         "[JunctionEntranceDetected] "
-                        f"W={anchor_lidar.locked_adaptive_w:.2f} "
-                        f"T={anchor_lidar.locked_w_tau_threshold:.2f} "
+                        f"W="
+                        f"{anchor_lidar.locked_adaptive_w:.2f} "
+                        f"T="
+                        f"{anchor_lidar.locked_w_tau_threshold:.2f} "
                         f"BL=(0.00,{-left_wall:.2f}) "
                         f"BR=(0.00,{right_wall:.2f})"
                     )
+
                 else:
+
                     follow_corridor_locally(
                         anchor,
                         observation,
                         ANCHOR_YAW_DEG,
                         substep_dt,
                     )
+
+            # =================================================
+            # 2. Stationary Junction confirmation
+            # =================================================
+
             elif not junction_detected:
-                stop_anchor(anchor)
-                if substep_index == 0 and update_stationary_junction_confirmation(anchor_lidar):
-                    junction_detected = True
-                    print("[JunctionConfirmed]")
-            elif (
-                not anchor_locally_centered
-                and locked_center_target_local is None
-            ):
-                stop_anchor(anchor)
+
+                stop_anchor(
+                    anchor
+                )
 
                 if (
                     substep_index == 0
-                    and base_entrance_corners_local is not None
+                    and
+                    update_stationary_junction_confirmation(
+                        anchor_lidar
+                    )
                 ):
-                    base_left, base_right = base_entrance_corners_local
-                    front_corners = extract_front_mouth_corners(anchor_lidar)
-                    if front_corners is None:
-                        candidate = None
-                    else:
-                        front_left, front_right = front_corners
-                        candidate = estimate_local_junction_center(
+
+                    junction_detected = (
+                        True
+                    )
+
+                    print(
+                        "[JunctionConfirmed]"
+                    )
+
+            # =================================================
+            # 3. Estimate Junction center
+            # =================================================
+
+            elif (
+                not anchor_locally_centered
+                and
+                locked_center_target_local
+                is None
+            ):
+
+                stop_anchor(
+                    anchor
+                )
+
+                if (
+                    substep_index == 0
+                    and
+                    base_entrance_corners_local
+                    is not None
+                ):
+
+                    (
                         base_left,
                         base_right,
-                        front_left,
-                        front_right,
+                    ) = (
+                        base_entrance_corners_local
+                    )
+
+                    front_corners = (
+                        extract_front_mouth_corners(
+                            anchor_lidar
                         )
+                    )
+
+                    if (
+                        front_corners
+                        is None
+                    ):
+
+                        candidate = (
+                            None
+                        )
+
+                    else:
+
+                        (
+                            front_left,
+                            front_right,
+                        ) = front_corners
+
+                        candidate = (
+                            estimate_local_junction_center(
+                                base_left,
+                                base_right,
+                                front_left,
+                                front_right,
+                            )
+                        )
+
                     if candidate is None:
+
                         entrance_target_samples.clear()
+
                         print(
                             "[EntranceStationaryScan] "
                             "diagonal_center=NOT_AVAILABLE"
                         )
+
                     else:
-                        if entrance_target_samples:
-                            previous = entrance_target_samples[-1]
+
+                        if (
+                            entrance_target_samples
+                        ):
+
+                            previous = (
+                                entrance_target_samples[
+                                    -1
+                                ]
+                            )
+
                             if (
-                                candidate - previous
-                            ).length() > ANCHOR_TARGET_SAMPLE_TOLERANCE:
+                                candidate
+                                - previous
+                            ).length() > (
+                                ANCHOR_TARGET_SAMPLE_TOLERANCE
+                            ):
+
                                 entrance_target_samples.clear()
 
-                        entrance_target_samples.append(candidate.copy())
+                        entrance_target_samples.append(
+                            candidate.copy()
+                        )
+
                         print(
                             "[EntranceStationaryScan] "
-                            f"center_candidate=({candidate.x:.2f},"
+                            f"center_candidate="
+                            f"({candidate.x:.2f},"
                             f"{candidate.y:.2f}) "
-                            f"samples={len(entrance_target_samples)}/"
+                            f"samples="
+                            f"{len(entrance_target_samples)}/"
                             f"{ANCHOR_ENTRANCE_STATIONARY_SCANS}"
                         )
+
                         if (
-                            len(entrance_target_samples)
-                            >= ANCHOR_ENTRANCE_STATIONARY_SCANS
-                        ):
-                            total = pygame.Vector2()
-                            for sample in entrance_target_samples:
-                                total += sample
-                            locked_center_target_local = (
-                                total / len(entrance_target_samples)
+                            len(
+                                entrance_target_samples
                             )
-                            anchor_center_traveled_local.update(0.0, 0.0)
+                            >=
+                            ANCHOR_ENTRANCE_STATIONARY_SCANS
+                        ):
+
+                            total = (
+                                pygame.Vector2()
+                            )
+
+                            for sample in (
+                                entrance_target_samples
+                            ):
+
+                                total += sample
+
+                            locked_center_target_local = (
+                                total
+                                / len(
+                                    entrance_target_samples
+                                )
+                            )
+
+                            anchor_center_traveled_local.update(
+                                0.0,
+                                0.0,
+                            )
+
                             print(
                                 "[JunctionCenterTargetLocked] "
-                                f"target=({locked_center_target_local.x:.2f},"
+                                f"target=("
+                                f"{locked_center_target_local.x:.2f},"
                                 f"{locked_center_target_local.y:.2f})"
                             )
-            elif not anchor_locally_centered:
-                centered_now, local_delta = move_anchor_to_locked_center(
-                    anchor,
-                    locked_center_target_local,
-                    anchor_center_traveled_local,
-                    ANCHOR_YAW_DEG,
-                    substep_dt,
-                )
-                anchor_center_traveled_local += local_delta
-                if centered_now:
-                    if substep_index == 0:
-                        anchor_center_stable_count += 1
-                else:
-                    anchor_center_stable_count = 0
 
-                if anchor_center_stable_count >= ANCHOR_CENTER_STABLE_SCANS:
-                    anchor_locally_centered = True
-                    stop_anchor(anchor)
+            # =================================================
+            # 4. Anchor moves to local Junction center
+            # =================================================
+
+            elif (
+                not anchor_locally_centered
+            ):
+
+                (
+                    centered_now,
+                    local_delta,
+                ) = (
+                    move_anchor_to_locked_center(
+                        anchor,
+                        locked_center_target_local,
+                        anchor_center_traveled_local,
+                        ANCHOR_YAW_DEG,
+                        substep_dt,
+                    )
+                )
+
+                anchor_center_traveled_local += (
+                    local_delta
+                )
+
+                if centered_now:
+
+                    if (
+                        substep_index == 0
+                    ):
+
+                        anchor_center_stable_count += (
+                            1
+                        )
+
+                else:
+
+                    anchor_center_stable_count = (
+                        0
+                    )
+
+                if (
+                    anchor_center_stable_count
+                    >=
+                    ANCHOR_CENTER_STABLE_SCANS
+                ):
+
+                    anchor_locally_centered = (
+                        True
+                    )
+
+                    stop_anchor(
+                        anchor
+                    )
+
                     print(
                         "[AnchorLocallyCentered] "
-                        f"target=({locked_center_target_local.x:.2f},"
+                        f"target=("
+                        f"{locked_center_target_local.x:.2f},"
                         f"{locked_center_target_local.y:.2f}) "
-                        f"travel=({anchor_center_traveled_local.x:.2f},"
+                        f"travel=("
+                        f"{anchor_center_traveled_local.x:.2f},"
                         f"{anchor_center_traveled_local.y:.2f})"
                     )
+
             else:
-                stop_anchor(anchor)
+
+                stop_anchor(
+                    anchor
+                )
+
+            # =================================================
+            # 5. Register Branch geometry
+            #
+            # IMPORTANT:
+            # substep 내부에서 등록.
+            #
+            # Anchor가 centered 된 다음 substep에서는
+            # 위쪽에서 이미 fresh LiDAR scan을 수행했으므로
+            # 이 위치에서 branch를 등록할 수 있다.
+            # =================================================
+
+            if (
+                anchor_locally_centered
+                and
+                not confirmed_branches
+            ):
+
+                confirmed_branches = (
+                    register_outgoing_branches(
+                        anchor_lidar
+                    )
+                )
+
+                branch_states = {
+                    branch["id"]: {
+
+                        "initial_shepherd_ids":
+                        set(),
+
+                        "backtrack_shepherd_ids":
+                        set(),
+
+                        "initial_sealed":
+                        False,
+
+                        "marker_id":
+                        None,
+
+                        "visit_state":
+                        "UNVISITED",
+                    }
+
+                    for branch
+                    in confirmed_branches
+                }
+
+                if confirmed_branches:
+
+                    print(
+                        "[BranchSectorsRegistered] "
+                        + " ".join(
+                            (
+                                f'{branch["id"]}:'
+                                f'{branch["start_angle"]:.1f}'
+                                f'~'
+                                f'{branch["end_angle"]:.1f}'
+                            )
+
+                            for branch
+                            in confirmed_branches
+                        )
+                    )
+
+            # =================================================
+            # 6. SPH swarm motion
+            # =================================================
 
             if anchor_locally_centered:
-                # Normal robots retain the original HydroSwarm SPH-only
-                # motion: f_SPH = f_press + f_vis.
-                physics_grid = environment.build_physics_grid(swarm_robots)
-                environment.compute_densities(swarm_robots, physics_grid)
-                environment.compute_pressures(swarm_robots, reference_density)
-                compute_sph_only_forces(swarm_robots, physics_grid)
-                for robot in swarm_robots:
-                    if getattr(robot, "role_frozen", False):
-                        frozen_position = robot.role_frozen_position
-                        robot.position.update(frozen_position)
-                        robot.previous_position.update(frozen_position)
-                        robot.velocity.update(0.0, 0.0)
-                        robot.acceleration.update(0.0, 0.0)
-                        robot.filtered_acceleration.update(0.0, 0.0)
-                        robot.commanded_velocity.update(0.0, 0.0)
-                        robot.observed_velocity.update(0.0, 0.0)
-                        continue
-                    robot.update(substep_dt)
-            else:
-                # The independently moving Anchor must finish local centring
-                # before the initially deployed SPH swarm is released.
-                for robot in swarm_robots:
-                    robot.velocity.update(0.0, 0.0)
-                    robot.acceleration.update(0.0, 0.0)
-                    robot.filtered_acceleration.update(0.0, 0.0)
-                    robot.commanded_velocity.update(0.0, 0.0)
-                    robot.observed_velocity.update(0.0, 0.0)
 
-        # Refresh the visual scan after the final Anchor pose of this frame.
-        anchor_lidar.scan(anchor.position, ANCHOR_YAW_DEG)
-        observation = LocalObservationBuilder.build(
-            anchor,
-            robots,
-            anchor_lidar,
+                physics_grid = (
+                    environment.build_physics_grid(
+                        swarm_robots
+                    )
+                )
+
+                environment.compute_densities(
+                    swarm_robots,
+                    physics_grid,
+                )
+
+                environment.compute_pressures(
+                    swarm_robots,
+                    reference_density,
+                )
+
+                compute_sph_only_forces(
+                    swarm_robots,
+                    physics_grid,
+                )
+
+                for robot in (
+                    swarm_robots
+                ):
+
+                    # -----------------------------------------
+                    # Frozen Shepherd / Marker
+                    # -----------------------------------------
+
+                    if getattr(
+                        robot,
+                        "role_frozen",
+                        False,
+                    ):
+
+                        frozen_position = (
+                            robot.role_frozen_position
+                        )
+
+                        robot.position.update(
+                            frozen_position
+                        )
+
+                        robot.previous_position.update(
+                            frozen_position
+                        )
+
+                        robot.velocity.update(
+                            0.0,
+                            0.0,
+                        )
+
+                        robot.acceleration.update(
+                            0.0,
+                            0.0,
+                        )
+
+                        robot.filtered_acceleration.update(
+                            0.0,
+                            0.0,
+                        )
+
+                        robot.commanded_velocity.update(
+                            0.0,
+                            0.0,
+                        )
+
+                        robot.observed_velocity.update(
+                            0.0,
+                            0.0,
+                        )
+
+                        continue
+
+                    # -----------------------------------------
+                    # NORMAL / forming SHEPHERD
+                    #
+                    # 별도 이동 force 없음.
+                    # 기존 SPH 결과만으로 움직인다.
+                    # -----------------------------------------
+
+                    robot.update(
+                        substep_dt
+                    )
+
+                # =================================================
+                # 7. IMPORTANT:
+                #    SPH 이동 직후 Shepherd formation 검사
+                #
+                #    입구가 채워진 바로 그 substep에서
+                #    sealed=True → freeze
+                # =================================================
+
+                if (
+                    confirmed_branches
+                    and
+                    not initial_shepherds_ready
+                ):
+
+                    post_move_observation = (
+                        LocalObservationBuilder.build(
+                            anchor,
+                            robots,
+                            anchor_lidar,
+                            ANCHOR_YAW_DEG,
+                        )
+                    )
+
+                    initial_shepherds_ready = (
+                        form_initial_junction_shepherd_boundaries(
+                            post_move_observation,
+                            robots_by_id,
+                            confirmed_branches,
+                            branch_states,
+                        )
+                    )
+
+                    if (
+                        initial_shepherds_ready
+                    ):
+
+                        print(
+                            "[AllInitialShepherdBoundariesReady]"
+                        )
+                    
+
+            else:
+
+                # Anchor local centering 완료 전에는
+                # initial swarm 고정.
+
+                for robot in (
+                    swarm_robots
+                ):
+
+                    robot.velocity.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    robot.acceleration.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    robot.filtered_acceleration.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    robot.commanded_velocity.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    robot.observed_velocity.update(
+                        0.0,
+                        0.0,
+                    )
+
+        # =====================================================
+        # End of 8 physics substeps
+        # =====================================================
+
+        # -----------------------------------------------------
+        # Fresh scan for rendering
+        # -----------------------------------------------------
+
+        anchor_lidar.scan(
+            anchor.position,
             ANCHOR_YAW_DEG,
         )
 
-        if anchor_locally_centered and not confirmed_branches:
-            confirmed_branches = register_outgoing_branches(anchor_lidar)
-            branch_states = {
-                branch["id"]: {
-                    "initial_shepherd_ids": set(),
-                    "initial_sealed": False,
-                }
-                for branch in confirmed_branches
-            }
-            if confirmed_branches:
-                print(
-                    "[BranchSectorsRegistered] "
-                    + " ".join(
-                        f'{branch["id"]}:{branch["start_angle"]:.1f}'
-                        f'~{branch["end_angle"]:.1f}'
-                        for branch in confirmed_branches
-                    )
-                )
+        # =====================================================
+        # Communication update
+        # =====================================================
 
-        if (
-            anchor_locally_centered
-            and confirmed_branches
-            and not branch_roles_assigned
-        ):
-            branch_roles_assigned = form_initial_junction_shepherd_boundaries(
-                observation,
-                robots_by_id,
-                confirmed_branches,
-                branch_states,
-            )
-            if branch_roles_assigned:
-                print("[AllInitialShepherdBoundariesReady]")
         environment.update_communication_system(
             robots,
-            environment.build_spatial_grid(robots),
+            environment.build_spatial_grid(
+                robots
+            ),
         )
-        if branch_roles_assigned:
+
+        # =====================================================
+        # Frozen-role audit
+        # =====================================================
+
+        if initial_shepherds_ready:
+
             frozen_robots = [
                 robot
-                for robot in swarm_robots
-                if getattr(robot, "role_frozen", False)
+                for robot
+                in swarm_robots
+
+                if getattr(
+                    robot,
+                    "role_frozen",
+                    False,
+                )
             ]
+
             drifted = [
-                (robot.robot_id, round(robot.position.distance_to(robot.role_frozen_position), 6))
-                for robot in frozen_robots
-                if robot.position.distance_to(robot.role_frozen_position) > 1.0e-6
+                (
+                    robot.robot_id,
+                    round(
+                        robot.position.distance_to(
+                            robot.role_frozen_position
+                        ),
+                        6,
+                    ),
+                )
+
+                for robot
+                in frozen_robots
+
+                if (
+                    robot.position.distance_to(
+                        robot.role_frozen_position
+                    )
+                    > 1.0e-6
+                )
             ]
+
             role_debug(
                 "freeze-audit",
-                "[FreezeAudit] "
-                f"shepherds={sum(robot.role == 'SHEPHERD' for robot in swarm_robots)} "
-                f"markers={sum(robot.role == 'MARKER' for robot in swarm_robots)} "
-                f"frozen={len(frozen_robots)} drifted={drifted[:10]}",
+                (
+                    "[FreezeAudit] "
+                    f"shepherds="
+                    f"{sum(robot.role == 'SHEPHERD' for robot in swarm_robots)} "
+                    f"markers="
+                    f"{sum(robot.role == 'MARKER' for robot in swarm_robots)} "
+                    f"frozen="
+                    f"{len(frozen_robots)} "
+                    f"drifted="
+                    f"{drifted[:10]}"
+                ),
             )
 
-        screen.fill(COLORS["background"])
+        # =====================================================
+        # Rendering
+        # =====================================================
+
+        screen.fill(
+            COLORS["background"]
+        )
 
         draw_map(
             screen,
@@ -1986,3 +3582,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
