@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import dataclass
 
 import pygame
@@ -462,6 +463,112 @@ def anchor_local_to_world(
     right = pygame.Vector2(-math.sin(yaw), math.cos(yaw))
     return forward * local_vector.x + right * local_vector.y
 
+def physical_is_walkable(
+    position: pygame.Vector2,
+    radius: float,
+) -> bool:
+    """
+    실제 지도 polygon + obstacle만 이용한 충돌 판정.
+
+    UP / LEFT / RIGHT / BOTTOM 같은
+    사전 정의 region은 이동 가능 여부에 사용하지 않는다.
+    """
+
+    x = int(
+        round(position.x)
+    )
+
+    y = int(
+        round(position.y)
+    )
+
+    pixel_radius = max(
+        1,
+        int(round(radius)),
+    )
+
+    diagonal = int(
+        round(
+            pixel_radius
+            / math.sqrt(2.0)
+        )
+    )
+
+    test_points = [
+        (x, y),
+
+        (
+            x + pixel_radius,
+            y,
+        ),
+
+        (
+            x - pixel_radius,
+            y,
+        ),
+
+        (
+            x,
+            y + pixel_radius,
+        ),
+
+        (
+            x,
+            y - pixel_radius,
+        ),
+
+        (
+            x + diagonal,
+            y + diagonal,
+        ),
+
+        (
+            x + diagonal,
+            y - diagonal,
+        ),
+
+        (
+            x - diagonal,
+            y + diagonal,
+        ),
+
+        (
+            x - diagonal,
+            y - diagonal,
+        ),
+    ]
+
+    mask = (
+        environment.walkable_mask
+    )
+
+    mask_width, mask_height = (
+        mask.get_size()
+    )
+
+    for px, py in test_points:
+
+        if not (
+            0 <= px < mask_width
+            and
+            0 <= py < mask_height
+        ):
+            return False
+
+        if (
+            mask.get_at(
+                (
+                    px,
+                    py,
+                )
+            )
+            == 0
+        ):
+            return False
+
+    return True
+
+
 
 def build_local_observation(
     anchor: environment.Robot,
@@ -673,7 +780,10 @@ def integrate_anchor_local_command(
     next_position = anchor.position + world_velocity * dt
     anchor.previous_position.update(anchor.position)
 
-    if environment.is_walkable(next_position, anchor.radius):
+    if physical_is_walkable(
+    next_position,
+    anchor.radius,
+    ):
         anchor.position.update(next_position)
         anchor.velocity.update(world_velocity)
     else:
@@ -2236,6 +2346,7 @@ COLORS = {
     "detected": (255, 83, 92),
     "shepherd": (94, 191, 235),
     "marker": (255, 165, 0),
+    "marker_border": (255, 245, 120),
 }
 
 WINDOW_SIZE = (640, 420)
@@ -2335,18 +2446,59 @@ def draw_robots(
         )
 
     for robot in robots:
+
         if robot is anchor:
             continue
+
+        center = (
+            round(robot.position.x),
+            round(robot.position.y),
+        )
+
+        # =============================================
+        # MARKER
+        # 주황색 본체 + 밝은 외곽 테두리
+        # =============================================
+
+        if robot.role == "MARKER":
+
+            pygame.draw.circle(
+                surface,
+                COLORS["marker_border"],
+                center,
+                5,
+                width=2,
+            )
+
+            pygame.draw.circle(
+                surface,
+                COLORS["marker"],
+                center,
+                3,
+            )
+
+            continue
+
+        # =============================================
+        # Other robots
+        # =============================================
+
         if robot.role == "SHEPHERD":
-            robot_color_for_role = COLORS["shepherd"]
-        elif robot.role == "MARKER":
-            robot_color_for_role = COLORS["marker"]
+
+            robot_color_for_role = (
+                COLORS["shepherd"]
+            )
+
         else:
-            robot_color_for_role = robot_color
+
+            robot_color_for_role = (
+                robot_color
+            )
+
         pygame.draw.circle(
             surface,
             robot_color_for_role,
-            (round(robot.position.x), round(robot.position.y)),
+            center,
             display_radius,
         )
 
@@ -2376,6 +2528,45 @@ def draw_robots(
             width=3,
         )
 
+def draw_controls(
+    surface: pygame.Surface,
+    font: pygame.font.Font,
+    paused: bool,
+    show_comm_links: bool,
+) -> None:
+
+    run_state = (
+        "PAUSED"
+        if paused
+        else "RUNNING"
+    )
+
+    comm_state = (
+        "ON"
+        if show_comm_links
+        else "OFF"
+    )
+
+    text = (
+        f"SPACE: Pause  |  "
+        f"R: Reset  |  "
+        f"C: Communication [{comm_state}]  |  "
+        f"{run_state}"
+    )
+
+    rendered = font.render(
+        text,
+        True,
+        COLORS["text"],
+    )
+
+    surface.blit(
+        rendered,
+        (
+            18,
+            WINDOW_SIZE[1] - 28,
+        ),
+    )
 
 def create_staggered_grid_robots(
     robot_count: int,
@@ -2444,19 +2635,49 @@ def create_staggered_grid_robots(
     if not spawn_slots:
         return robots
 
-    used_rows = sorted({row for row, _, _, _ in spawn_slots})
-    center_row = used_rows[len(used_rows) // 2]
-    center_row_slots = [
-        item for item in spawn_slots if item[0] == center_row
-    ]
-    _, _, _, INITIAL_ANCHOR_ID = min(
-        center_row_slots,
-        key=lambda item: abs(item[1] - (item[2] - 1) / 2.0),
+    used_rows = sorted({
+        row
+        for row, _, _, _
+        in spawn_slots
+    })
+
+    # 군집 정중앙보다 4 row 앞쪽에서
+    # Anchor를 선택한다.
+    center_index = (
+        len(used_rows) // 2
     )
+
+    anchor_index = min(
+        len(used_rows) - 1,
+        center_index + 6,
+    )
+
+    anchor_row = (
+        used_rows[
+            anchor_index
+        ]
+    )
+
+    anchor_row_slots = [
+        item
+        for item in spawn_slots
+        if item[0] == anchor_row
+    ]
+
+    _, _, _, INITIAL_ANCHOR_ID = min(
+        anchor_row_slots,
+        key=lambda item:
+        abs(
+            item[1]
+            - (item[2] - 1) / 2.0
+        ),
+    )
+
     print(
         "[InitialAnchor] "
-        f"id={INITIAL_ANCHOR_ID} row={center_row} "
-        "source=DEPLOYMENT_CENTER_SLOT"
+        f"id={INITIAL_ANCHOR_ID} "
+        f"row={anchor_row} "
+        "source=FORWARD_DEPLOYMENT_SLOT"
     )
     return robots
 
@@ -2547,6 +2768,146 @@ def compute_sph_only_forces(
         robot_i.filtered_acceleration.update(robot_i.acceleration)
         robot_i.last_sph_pressure_force = pressure_force.length()
         robot_i.last_goal_force = 0.0
+
+
+def integrate_sph_only_robot(
+    robot: environment.Robot,
+    dt: float,
+) -> None:
+    """
+    NORMAL / forming SHEPHERD용 순수 SPH 적분.
+
+    acceleration은 이미
+        f_SPH = f_press + f_vis
+    로 계산되어 있다고 가정한다.
+
+    별도의 route force,
+    branch direction,
+    region constraint,
+    communication correction,
+    lateral damping은 적용하지 않는다.
+    """
+
+    old_position = (
+        robot.position.copy()
+    )
+
+    # =============================================
+    # 1. SPH acceleration -> velocity
+    # =============================================
+
+    robot.velocity += (
+        robot.acceleration
+        * dt
+    )
+
+    # 최대속도는 actuator safety limit일 뿐
+    # 속도를 만들어 주는 힘이 아니다.
+    speed_limit = (
+        environment.INITIAL_SAFE_MAX_SPEED
+    )
+
+    if (
+        robot.velocity.length()
+        > speed_limit
+    ):
+
+        robot.velocity.scale_to_length(
+            speed_limit
+        )
+
+
+    # =============================================
+    # 2. X movement
+    # 실제 map wall만 검사
+    # =============================================
+
+    x_position = (
+        pygame.Vector2(
+            robot.position.x
+            + robot.velocity.x
+            * dt,
+
+            robot.position.y,
+        )
+    )
+
+    if physical_is_walkable(
+        x_position,
+        robot.radius,
+        ):
+
+        robot.position.x = (
+            x_position.x
+        )
+
+    else:
+        robot.velocity.x = (
+            -robot.velocity.x
+            * environment.INITIAL_WALL_RESTITUTION
+        )
+    robot.commanded_velocity.update(
+        robot.velocity
+    )
+
+    # =============================================
+    # 3. Y movement
+    # 실제 map wall만 검사
+    # =============================================
+
+    y_position = (
+        pygame.Vector2(
+            robot.position.x,
+
+            robot.position.y
+            + robot.velocity.y
+            * dt,
+        )
+    )
+
+    if physical_is_walkable(
+        y_position,
+        robot.radius,
+    ):
+
+        robot.position.y = (
+            y_position.y
+        )
+
+    else:
+
+        # 충돌한 y 방향 velocity만 작게 반사
+        robot.velocity.y = (
+            -robot.velocity.y
+            * environment.INITIAL_WALL_RESTITUTION
+        )
+
+    # =============================================
+    # 4. 실제 관측 속도
+    # =============================================
+
+    realized_velocity = (
+        robot.position
+        - old_position
+    ) / max(
+        dt,
+        environment.EPSILON,
+    )
+
+    robot.observed_velocity.update(
+        realized_velocity.x,
+        realized_velocity.y,
+    )
+
+    robot.previous_position.update(
+        old_position
+    )
+
+    # acceleration은 매 substep SPH에서 다시 계산
+    robot.acceleration.update(
+        0.0,
+        0.0,
+    )
 
 
 # =========================================================
@@ -2694,14 +3055,32 @@ def main() -> None:
     )
 
     environment.floor_surface.fill(
-        (0, 0, 0, 0)
+    (0, 0, 0, 0)
     )
+
+    # =============================================
+    # 실제 자유공간
+    # =============================================
 
     pygame.draw.polygon(
         environment.floor_surface,
         (255, 255, 255, 255),
         environment.cross_points,
     )
+
+    # =============================================
+    # 실제 obstacle은 walkable 영역에서 제거
+    # =============================================
+
+    pygame.draw.rect(
+        environment.floor_surface,
+        (0, 0, 0, 0),
+        OBSTACLE_RECT,
+    )
+
+    # =============================================
+    # 실제 물리 map mask
+    # =============================================
 
     environment.walkable_mask = (
         pygame.mask.from_surface(
@@ -2713,11 +3092,11 @@ def main() -> None:
     # Robot / SPH parameters
     # =====================================================
 
-    environment.ROBOT_COUNT = 350
+    environment.ROBOT_COUNT = 550
 
-    environment.ROBOT_RADIUS = 1.0
+    environment.ROBOT_RADIUS = 0.8
 
-    environment.GRID_SPACING = 2.8
+    environment.GRID_SPACING = 2.4
 
     environment.GRID_ROW_SPACING = (
         environment.GRID_SPACING
@@ -2744,11 +3123,11 @@ def main() -> None:
     )
 
     environment.INITIAL_WALL_RESTITUTION = (
-        0.0
+        0.15
     )
 
     environment.PRESSURE_GAIN = (
-        220.0
+        280.0
     )
 
     environment.VISCOSITY_XI1 = (
@@ -2760,7 +3139,7 @@ def main() -> None:
     )
 
     environment.SPH_PRESSURE_FORCE_LIMIT = (
-        35.0
+        50.0
     )
 
     environment.SPH_VISCOSITY_FORCE_LIMIT = (
@@ -2768,7 +3147,7 @@ def main() -> None:
     )
 
     environment.MAX_ACCELERATION = (
-        45.0
+        60.0
     )
 
     environment.INITIAL_SAFE_MAX_SPEED = (
@@ -2786,6 +3165,9 @@ def main() -> None:
     environment.COMM_SAFE_DISTANCE = (
         15.0
     )
+
+    # 통신 링크 시각화 두께
+    environment.COMM_LINK_WIDTH = 1
 
     environment.COMM_BARRIER_START = (
         15.0
@@ -2907,6 +3289,11 @@ def main() -> None:
         ANCHOR_YAW_DEG,
     )
 
+    paused = False
+
+    # Communication link는 시작할 때부터 보이도록 한다.
+    show_comm_links = True
+
     running = True
 
     # =====================================================
@@ -2929,6 +3316,78 @@ def main() -> None:
             ):
 
                 running = False
+
+            elif (
+                event.type
+                == pygame.KEYDOWN
+            ):
+
+                # =========================================
+                # SPACE : Pause / Resume
+                # =========================================
+
+                if (
+                    event.key
+                    == pygame.K_SPACE
+                ):
+
+                    paused = (
+                        not paused
+                    )
+
+                    print(
+                        "[Pause] "
+                        f"paused={paused}"
+                    )
+
+                # =========================================
+                # C : Communication links ON / OFF
+                # =========================================
+
+                elif (
+                    event.key
+                    == pygame.K_c
+                ):
+
+                    show_comm_links = (
+                        not show_comm_links
+                    )
+
+                    print(
+                        "[CommunicationView] "
+                        f"visible="
+                        f"{show_comm_links}"
+                    )
+
+                # =========================================
+                # R : Full simulation reset
+                # =========================================
+
+                elif (
+                    event.key
+                    == pygame.K_r
+                ):
+
+                    print(
+                        "[SimulationReset]"
+                    )
+
+                    pygame.quit()
+
+                    os.execv(
+                        sys.executable,
+                        [
+                            sys.executable,
+                            *sys.argv,
+                        ],
+                    )
+
+                elif (
+                    event.key
+                    == pygame.K_ESCAPE
+                ):
+
+                    running = False
 
         # -------------------------------------------------
         # Time step
@@ -2955,7 +3414,7 @@ def main() -> None:
         # =================================================
 
         for substep_index in range(
-            8
+            0 if paused else 8
         ):
 
             environment.simulation_time += (
@@ -3390,224 +3849,54 @@ def main() -> None:
             # 6. SPH swarm motion
             # =================================================
 
-            if anchor_locally_centered:
+            
 
-                physics_grid = (
-                    environment.build_physics_grid(
-                        swarm_robots
-                    )
-                )
-
-                environment.compute_densities(
-                    swarm_robots,
-                    physics_grid,
-                )
-
-                environment.compute_pressures(
-                    swarm_robots,
-                    reference_density,
-                )
-
-                compute_sph_only_forces(
-                    swarm_robots,
-                    physics_grid,
-                )
-
-                for robot in (
+            physics_grid = (
+                environment.build_physics_grid(
                     swarm_robots
+                )
+            )
+
+            environment.compute_densities(
+                swarm_robots,
+                physics_grid,
+            )
+
+            environment.compute_pressures(
+                swarm_robots,
+                reference_density,
+            )
+
+            compute_sph_only_forces(
+                swarm_robots,
+                physics_grid,
+            )
+
+            for robot in (
+                swarm_robots
+            ):
+
+                # -----------------------------------------
+                # Frozen Shepherd / Marker
+                # -----------------------------------------
+
+                if getattr(
+                    robot,
+                    "role_frozen",
+                    False,
                 ):
 
-                    # -----------------------------------------
-                    # Frozen Shepherd / Marker
-                    # -----------------------------------------
-
-                    if getattr(
-                        robot,
-                        "role_frozen",
-                        False,
-                    ):
-
-                        frozen_position = (
-                            robot.role_frozen_position
-                        )
-
-                        robot.position.update(
-                            frozen_position
-                        )
-
-                        robot.previous_position.update(
-                            frozen_position
-                        )
-
-                        robot.velocity.update(
-                            0.0,
-                            0.0,
-                        )
-
-                        robot.acceleration.update(
-                            0.0,
-                            0.0,
-                        )
-
-                        robot.filtered_acceleration.update(
-                            0.0,
-                            0.0,
-                        )
-
-                        robot.commanded_velocity.update(
-                            0.0,
-                            0.0,
-                        )
-
-                        robot.observed_velocity.update(
-                            0.0,
-                            0.0,
-                        )
-
-                        continue
-
-                    # -----------------------------------------
-                    # NORMAL / forming SHEPHERD
-                    #
-                    # 별도 이동 force 없음.
-                    # 기존 SPH 결과만으로 움직인다.
-                    # -----------------------------------------
-
-                    robot.update(
-                        substep_dt
+                    frozen_position = (
+                        robot.role_frozen_position
                     )
 
-                # =================================================
-                # 7. Initial Shepherd formation
-                # =================================================
-
-                if (
-                    confirmed_branches
-                    and
-                    not initial_shepherds_ready
-                ):
-
-                    post_move_observation = (
-                        LocalObservationBuilder.build(
-                            anchor,
-                            robots,
-                            anchor_lidar,
-                            ANCHOR_YAW_DEG,
-                        )
+                    robot.position.update(
+                        frozen_position
                     )
 
-                    initial_shepherds_ready = (
-                        form_initial_junction_shepherd_boundaries(
-                            post_move_observation,
-                            robots_by_id,
-                            confirmed_branches,
-                            branch_states,
-                        )
+                    robot.previous_position.update(
+                        frozen_position
                     )
-
-                    if initial_shepherds_ready:
-
-                        print(
-                            "[AllInitialShepherdBoundariesReady]"
-                        )
-
-
-                # =================================================
-                # 8. Initial Marker 생성
-                # =================================================
-
-                if (
-                    initial_shepherds_ready
-                    and
-                    not markers_ready
-                ):
-
-                    marker_observation = (
-                        LocalObservationBuilder.build(
-                            anchor,
-                            robots,
-                            anchor_lidar,
-                            ANCHOR_YAW_DEG,
-                        )
-                    )
-
-                    create_initial_branch_markers(
-                        marker_observation,
-                        confirmed_branches,
-                        branch_states,
-                        robots_by_id,
-                    )
-
-                    markers_ready = True
-
-                    print(
-                        "[AllInitialMarkersReady]"
-                    )
-
-
-                # =================================================
-                # 9. Runtime Branch order 생성
-                # =================================================
-
-                if (
-                    markers_ready
-                    and
-                    not branch_order
-                ):
-
-                    branch_order = [
-                        branch["id"]
-                        for branch
-                        in reversed(
-                            confirmed_branches
-                        )
-                    ]
-
-                    print(
-                        "[RuntimeBranchOrder] "
-                        f"order={branch_order}"
-                    )
-
-
-                # =================================================
-                # 10. 첫 runtime Branch 선택 및 개방
-                # =================================================
-
-                if (
-                    markers_ready
-                    and branch_order
-                    and not first_branch_opened
-                ):
-
-                    active_branch_id = (
-                        branch_order[0]
-                    )
-
-                    select_runtime_branch(
-                        active_branch_id,
-                        branch_states,
-                    )
-
-                    open_selected_branch(
-                        active_branch_id,
-                        branch_states,
-                        robots_by_id,
-                    )
-
-                    first_branch_opened = True
-
-
-                # 여기까지가 if anchor_locally_centered: 내부
-
-
-            else:
-
-                # Anchor local centering 완료 전에는
-                # initial swarm 고정.
-
-                for robot in (
-                    swarm_robots
-                ):
 
                     robot.velocity.update(
                         0.0,
@@ -3633,6 +3922,145 @@ def main() -> None:
                         0.0,
                         0.0,
                     )
+
+                    continue
+
+                # -----------------------------------------
+                # NORMAL / forming SHEPHERD
+                #
+                # 별도 이동 force 없음.
+                # 기존 SPH 결과만으로 움직인다.
+                # -----------------------------------------
+
+                integrate_sph_only_robot(
+                    robot,
+                    substep_dt,
+                )
+
+            # =================================================
+            # 7. Initial Shepherd formation
+            # =================================================
+
+            if (
+                anchor_locally_centered
+                and confirmed_branches
+                and not initial_shepherds_ready
+            ):
+
+                post_move_observation = (
+                    LocalObservationBuilder.build(
+                        anchor,
+                        robots,
+                        anchor_lidar,
+                        ANCHOR_YAW_DEG,
+                    )
+                )
+
+                initial_shepherds_ready = (
+                    form_initial_junction_shepherd_boundaries(
+                        post_move_observation,
+                        robots_by_id,
+                        confirmed_branches,
+                        branch_states,
+                    )
+                )
+
+                if initial_shepherds_ready:
+
+                    print(
+                        "[AllInitialShepherdBoundariesReady]"
+                    )
+
+
+            # =================================================
+            # 8. Initial Marker 생성
+            # =================================================
+
+            if (
+                initial_shepherds_ready
+                and
+                not markers_ready
+            ):
+
+                marker_observation = (
+                    LocalObservationBuilder.build(
+                        anchor,
+                        robots,
+                        anchor_lidar,
+                        ANCHOR_YAW_DEG,
+                    )
+                )
+
+                create_initial_branch_markers(
+                    marker_observation,
+                    confirmed_branches,
+                    branch_states,
+                    robots_by_id,
+                )
+
+                markers_ready = True
+
+                print(
+                    "[AllInitialMarkersReady]"
+                )
+
+
+            # =================================================
+            # 9. Runtime Branch order 생성
+            # =================================================
+
+            if (
+                markers_ready
+                and
+                not branch_order
+            ):
+
+                branch_order = [
+                    branch["id"]
+                    for branch
+                    in reversed(
+                        confirmed_branches
+                    )
+                ]
+
+                print(
+                    "[RuntimeBranchOrder] "
+                    f"order={branch_order}"
+                )
+
+
+            # =================================================
+            # 10. 첫 runtime Branch 선택 및 개방
+            # =================================================
+
+            if (
+                markers_ready
+                and branch_order
+                and not first_branch_opened
+            ):
+
+                active_branch_id = (
+                    branch_order[0]
+                )
+
+                select_runtime_branch(
+                    active_branch_id,
+                    branch_states,
+                )
+
+                open_selected_branch(
+                    active_branch_id,
+                    branch_states,
+                    robots_by_id,
+                )
+
+                first_branch_opened = True
+
+
+                # 여기까지가 if anchor_locally_centered: 내부
+
+
+            
         # =====================================================
         # End of 8 physics substeps
         # =====================================================
@@ -3650,12 +4078,14 @@ def main() -> None:
         # Communication update
         # =====================================================
 
-        environment.update_communication_system(
-            robots,
-            environment.build_spatial_grid(
-                robots
-            ),
-        )
+        if not paused:
+
+            environment.update_communication_system(
+                robots,
+                environment.build_spatial_grid(
+                    robots
+                ),
+            )
 
         # =====================================================
         # Frozen-role audit
@@ -3725,6 +4155,20 @@ def main() -> None:
             font,
         )
 
+        # =====================================================
+        # Communication links
+        #
+        # 로봇보다 먼저 그림.
+        # 따라서 link 위에 robot이 다시 그려진다.
+        # =====================================================
+
+        if show_comm_links:
+
+            environment.draw_communication_links(
+                screen,
+                robots,
+            )
+
         draw_robots(
             screen,
             robots,
@@ -3732,6 +4176,13 @@ def main() -> None:
             anchor,
             anchor_lidar,
             junction_detected,
+        )
+
+        draw_controls(
+            screen,
+            font,
+            paused,
+            show_comm_links,
         )
 
         pygame.display.flip()
