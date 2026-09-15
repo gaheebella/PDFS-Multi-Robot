@@ -3170,8 +3170,7 @@ def main() -> None:
         15.0
     )
 
-    # 통신 링크 시각화 두께
-    environment.COMM_LINK_WIDTH = 1.5
+
 
     environment.COMM_BARRIER_START = (
         15.0
