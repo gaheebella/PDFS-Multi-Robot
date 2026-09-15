@@ -61,12 +61,12 @@ OBSTACLE_RECT = pygame.Rect(
 )
 
 BASE_POSITION = pygame.Vector2(
-    scale_point((255, 460))
+    scale_point((255, 500))
 )
 
 
 BASE_CORRIDOR_TOP_LEFT = scale_point((208, 346))
-BASE_CORRIDOR_BOTTOM_RIGHT = scale_point((302, 460))
+BASE_CORRIDOR_BOTTOM_RIGHT = scale_point((302, 500))
 
 BASE_CORRIDOR_RECT = pygame.Rect(
     BASE_CORRIDOR_TOP_LEFT,
@@ -94,13 +94,25 @@ W_TAU_GRADIENT_MAD_SCALE = 4.0
 W_TAU_MIN_GRADIENT_THRESHOLD = 0.05
 ANCHOR_YAW_DEG = -90.0
 ANCHOR_FORWARD_SPEED = 18.0
-ANCHOR_CENTERING_SPEED = 18.0
+
+# Junction center로 들어가는 최대 전후 속도
+ANCHOR_CENTERING_SPEED = 28.0
+
 ANCHOR_BRANCH_ENTRY_MARGIN = 5.0
+
+# Base corridor 추종용
 ANCHOR_LATERAL_GAIN = 0.8
 ANCHOR_MAX_LATERAL_SPEED = 6.0
-ANCHOR_LOCAL_CENTER_GAIN = 2.0
-ANCHOR_LOCAL_CENTER_TOLERANCE = 1.0
+
+# Junction center 이동에서만 사용할 lateral limit
+ANCHOR_CENTER_MAX_LATERAL_SPEED = 10.0
+
+# Junction center로 접근할 때 local position error gain
+ANCHOR_LOCAL_CENTER_GAIN = 4.0
+
+ANCHOR_LOCAL_CENTER_TOLERANCE = 1.00
 ANCHOR_CENTER_STABLE_SCANS = 8
+
 
 ANCHOR_ENTRANCE_STATIONARY_SCANS = 16
 LATERAL_BASELINE_SAMPLES = 10
@@ -117,6 +129,59 @@ FRONT_OPENING_MAX_ABS_ANGLE = 45.0
 
 KNOWN_CORRIDOR_WIDTH = (302.0 - 208.0) * MAP_SCALE
 KNOWN_JUNCTION_DEPTH = (346.0 - 253.0) * MAP_SCALE
+
+# =========================================================
+# Anchor branch exploration
+# =========================================================
+
+ANCHOR_EXPLORE_HALF_FOV_DEG = 90.0
+
+# 단순히 옆 벽까지 보이는 정도는 free path로 인정하지 않는다.
+# corridor width의 60% 이상 열린 방향만 진행 가능한 gap으로 본다.
+ANCHOR_TRAVERSABLE_RANGE = (
+    0.60 * KNOWN_CORRIDOR_WIDTH
+)
+
+ANCHOR_MIN_FREE_GAP_WIDTH_DEG = 12.0
+
+ANCHOR_MAX_TURN_RATE_DEG = 140.0
+
+ANCHOR_MIN_EXPLORE_SPEED = 3.0
+
+DEAD_END_CONFIRM_FRAMES = 8
+
+
+# =========================================================
+# Marker detection
+# =========================================================
+
+MARKER_DETECTION_RANGE = (
+    LIDAR_MAX_RANGE
+)
+
+MARKER_HALF_ANGLE_DEG = 20.0
+
+MARKER_LINE_OF_SIGHT_MARGIN = 2.0
+
+# =========================================================
+# Backtracking Shepherd
+# =========================================================
+
+# Shepherd chain에서 이웃 로봇 사이의 목표 간격.
+# world 좌표 target이 아니라 robot-to-robot relative spacing.
+BACKTRACK_SHEPHERD_SPACING_RATIO = 1.0
+
+# 횡단 chain이 안정적으로 유지되어야 하는 scan 수
+BACKTRACK_FORMATION_STABLE_SCANS = 8
+
+# local relative formation controller
+BACKTRACK_FORMATION_GAIN = 2.0
+
+BACKTRACK_FORMATION_MAX_SPEED = 5.0
+
+# 통로 폭의 이 정도 이상을 실제 chain이 span하면
+# 횡단 boundary가 형성된 것으로 본다.
+BACKTRACK_REQUIRED_SPAN_RATIO = 0.90
 
 # Initial Shepherd formation
 ENTRANCE_CAPTURE_MARGIN = 2.0
@@ -823,6 +888,458 @@ def follow_corridor_locally(
     )
 
 
+def find_branch_free_gap(
+    scan: LidarScan,
+) -> float | None:
+    """
+    Anchor 전방 반구의 LiDAR에서
+    실제로 진행 가능한 연속 free gap을 찾는다.
+
+    반환값:
+        Anchor-local target angle [deg]
+
+    gap이 없으면:
+        None
+    """
+
+    smoothed = smooth_ranges(
+        scan.ranges,
+        window_size=5,
+    )
+
+    samples = [
+        (
+            angle,
+            measured_range,
+        )
+
+        for angle, measured_range
+        in zip(
+            scan.angles_deg,
+            smoothed,
+        )
+
+        if (
+            -ANCHOR_EXPLORE_HALF_FOV_DEG
+            <= angle
+            <= ANCHOR_EXPLORE_HALF_FOV_DEG
+        )
+    ]
+
+    gaps: list[
+        list[
+            tuple[
+                float,
+                float,
+            ]
+        ]
+    ] = []
+
+    current_gap: list[
+        tuple[
+            float,
+            float,
+        ]
+    ] = []
+
+    for (
+        angle,
+        measured_range,
+    ) in samples:
+
+        if (
+            measured_range
+            >= ANCHOR_TRAVERSABLE_RANGE
+        ):
+
+            current_gap.append(
+                (
+                    angle,
+                    measured_range,
+                )
+            )
+
+        else:
+
+            if current_gap:
+
+                gaps.append(
+                    current_gap
+                )
+
+                current_gap = []
+
+    if current_gap:
+
+        gaps.append(
+            current_gap
+        )
+
+    valid_gaps = [
+        gap
+
+        for gap
+        in gaps
+
+        if (
+            gap[-1][0]
+            - gap[0][0]
+        )
+        >= ANCHOR_MIN_FREE_GAP_WIDTH_DEG
+    ]
+
+    if not valid_gaps:
+
+        return None
+
+    # 가장 넓은 free gap을 우선한다.
+    # 같은 폭이면 정면에 가까운 gap을 우선한다.
+    def gap_score(
+        gap,
+    ):
+
+        start_angle = (
+            gap[0][0]
+        )
+
+        end_angle = (
+            gap[-1][0]
+        )
+
+        width = (
+            end_angle
+            - start_angle
+        )
+
+        center_angle = (
+            0.5
+            * (
+                start_angle
+                + end_angle
+            )
+        )
+
+        mean_range = (
+            sum(
+                measured_range
+
+                for _,
+                measured_range
+                in gap
+            )
+            / len(gap)
+        )
+
+        return (
+            width,
+            mean_range,
+            -abs(
+                center_angle
+            ),
+        )
+
+    best_gap = max(
+        valid_gaps,
+        key=gap_score,
+    )
+
+    return (
+        0.5
+        * (
+            best_gap[0][0]
+            + best_gap[-1][0]
+        )
+    )
+
+def move_anchor_through_free_gap(
+    anchor: environment.Robot,
+    scan: LidarScan,
+    yaw_degrees: float,
+    target_local_angle: float,
+    dt: float,
+) -> float:
+    """
+    LiDAR free gap 방향으로 Anchor heading을
+    조금씩 회전시키고 독립적으로 전진한다.
+
+    반환값:
+        갱신된 runtime yaw
+    """
+
+    max_turn_this_step = (
+        ANCHOR_MAX_TURN_RATE_DEG
+        * dt
+    )
+
+    applied_turn = max(
+        -max_turn_this_step,
+        min(
+            max_turn_this_step,
+            target_local_angle,
+        ),
+    )
+
+    new_yaw = normalize_angle(
+        yaw_degrees
+        + applied_turn
+    )
+
+    front_range = (
+        lidar_range_at_local_angle(
+            scan,
+            0.0,
+        )
+    )
+
+    # 코너에서 정면이 막혀 있고
+    # target gap이 옆에 있으면
+    # 먼저 제자리에서 방향을 돌린다.
+    if (
+        front_range
+        < ANCHOR_TRAVERSABLE_RANGE
+        and
+        abs(
+            target_local_angle
+        )
+        > 30.0
+    ):
+
+        forward_speed = (
+            0.0
+        )
+
+    else:
+
+        clearance_ratio = max(
+            0.0,
+            min(
+                1.0,
+                front_range
+                / ANCHOR_TRAVERSABLE_RANGE,
+            ),
+        )
+
+        turn_ratio = max(
+            0.20,
+            1.0
+            - abs(
+                target_local_angle
+            )
+            / 90.0,
+        )
+
+        speed_ratio = min(
+            clearance_ratio,
+            turn_ratio,
+        )
+
+        forward_speed = (
+            ANCHOR_MIN_EXPLORE_SPEED
+            + (
+                ANCHOR_FORWARD_SPEED
+                - ANCHOR_MIN_EXPLORE_SPEED
+            )
+            * speed_ratio
+        )
+
+    integrate_anchor_local_command(
+        anchor,
+        pygame.Vector2(
+            forward_speed,
+            0.0,
+        ),
+        new_yaw,
+        dt,
+    )
+
+    return new_yaw
+
+def detect_visible_marker_ahead(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    lidar: AnchorLidar,
+    ignore_marker_id: int | None,
+) -> int | None:
+    """
+    Anchor 전방에서 실제로 보이는 Marker를 찾는다.
+
+    현재 Branch를 시작할 때 통과하는
+    자기 Branch의 Marker는 ignore한다.
+    """
+
+    nearest_marker_id: (
+        int | None
+    ) = None
+
+    nearest_distance = (
+        float("inf")
+    )
+
+    detection_range = min(
+        MARKER_DETECTION_RANGE,
+        observation.lidar_scan.max_range,
+    )
+
+    for (
+        robot_id,
+        local_position,
+    ) in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+
+        if (
+            robot_id
+            == ignore_marker_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "MARKER"
+        ):
+            continue
+
+        # Anchor 뒤쪽 Marker는 무시
+        if (
+            local_position.x
+            <= 0.0
+        ):
+            continue
+        # =============================================
+        # 현재 Anchor가 진행 중인 corridor의
+        # 중앙 영역에 있는 Marker만 인정한다.
+        #
+        # 다른 Branch/Junction 옆쪽 Marker를
+        # 잘못 감지하지 않기 위한 local geometric gate.
+        # =============================================
+
+        if (
+            abs(local_position.y)
+            >
+            0.45
+            * KNOWN_CORRIDOR_WIDTH
+        ):
+            continue
+
+        distance = (
+            local_position.length()
+        )
+
+        if (
+            distance
+            > detection_range
+        ):
+            continue
+
+        angle = math.degrees(
+            math.atan2(
+                local_position.y,
+                local_position.x,
+            )
+        )
+
+        if (
+            abs(angle)
+            > MARKER_HALF_ANGLE_DEG
+        ):
+            continue
+
+        # 그 bearing에서 Marker보다 먼저
+        # wall이 있으면 보이지 않는 Marker.
+        wall_range = (
+            lidar_range_at_local_angle(
+                lidar.last_scan,
+                angle,
+            )
+        )
+
+        if (
+            distance
+            >
+            wall_range
+            + MARKER_LINE_OF_SIGHT_MARGIN
+        ):
+            continue
+
+        if (
+            distance
+            < nearest_distance
+        ):
+
+            nearest_distance = (
+                distance
+            )
+
+            nearest_marker_id = (
+                robot_id
+            )
+
+    return nearest_marker_id
+
+def find_branch_id_by_marker(
+    marker_id: int,
+    branch_states: dict,
+) -> str | None:
+
+    for (
+        branch_id,
+        state,
+    ) in branch_states.items():
+
+        if (
+            state.get(
+                "marker_id"
+            )
+            == marker_id
+        ):
+
+            return branch_id
+
+    return None
+
+def mark_branch_visited(
+    branch_id: str,
+    branch_states: dict,
+    reason: str,
+) -> None:
+
+    state = (
+        branch_states[
+            branch_id
+        ]
+    )
+
+    state[
+        "visit_state"
+    ] = "VISITED"
+
+    if (
+        state.get(
+            "marker_id"
+        )
+        is not None
+    ):
+
+        state[
+            "marker_state"
+        ] = "VISITED"
+
+    print(
+        "[BranchVisited] "
+        f"branch={branch_id} "
+        f"reason={reason}"
+    )
+
 def extract_front_mouth_corners(
     lidar: AnchorLidar,
 ) -> tuple[
@@ -1174,9 +1691,9 @@ def move_anchor_to_locked_center(
         ),
     )
     lateral_speed = max(
-        -ANCHOR_MAX_LATERAL_SPEED,
+        -ANCHOR_CENTER_MAX_LATERAL_SPEED,
         min(
-            ANCHOR_MAX_LATERAL_SPEED,
+            ANCHOR_CENTER_MAX_LATERAL_SPEED,
             ANCHOR_LOCAL_CENTER_GAIN * remaining.y,
         ),
     )
@@ -1754,74 +2271,695 @@ def form_initial_junction_shepherd_boundaries(
         in branches
     )
 
-def form_backtracking_shepherd_group(
+def find_backtracking_seed(
     observation: LocalObservation,
-    robots_by_id: dict[int, environment.Robot],
-    active_branch_id: str,
-) -> set[int]:
-    """
-    CASE 2
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> int | None:
 
-    Anchor가 DEAD_END 또는 MARKER를 확인하여
-    현재 Branch 탐색 완료를 판단했을 때 호출한다.
+    candidates: list[
+        tuple[
+            float,
+            int,
+        ]
+    ] = []
 
-    Anchor의 1-hop sensing/communication 범위 안에 있는
-    NORMAL 로봇들을 새로운 Shepherd boundary로 만든다.
-
-    Anchor 자신은 ANCHOR 역할을 유지한다.
-    """
-
-    shepherd_ids: set[int] = set()
-
-    one_hop_range = (
-        environment.COMM_RANGE
-    )
-
-    for robot_id, local_position in zip(
+    for (
+        robot_id,
+        local_position,
+    ) in zip(
         observation.robot_ids,
         observation.relative_positions,
     ):
 
-        # Anchor 자신은 Shepherd로 바꾸지 않는다.
         if (
             robot_id
             == observation.lidar_robot_id
         ):
             continue
 
-        robot = robots_by_id[
-            robot_id
-        ]
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
 
-        if robot.role != "NORMAL":
-            continue
-
-        # Anchor의 1-hop 범위
         if (
-            local_position.length()
-            > one_hop_range
+            robot.role
+            != "NORMAL"
         ):
             continue
 
+        # Anchor의 현재 진행방향 기준 뒤쪽만
+        if (
+            local_position.x
+            >= -environment.ROBOT_RADIUS
+        ):
+            continue
+
+        distance = (
+            local_position.length()
+        )
+
+        # 바로 근처의 NORMAL만 seed 후보
+        if (
+            distance
+            > environment.COMM_RANGE
+        ):
+            continue
+
+        candidates.append(
+            (
+                distance,
+                robot_id,
+            )
+        )
+
+    if not candidates:
+
+        return None
+
+    candidates.sort()
+
+    return (
+        candidates[0][1]
+    )
+
+def collect_backtracking_one_two_hop(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    seed_id: int,
+) -> set[int]:
+
+    local_position_by_id = {
+        robot_id:
+        local_position
+
+        for (
+            robot_id,
+            local_position,
+        )
+
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    eligible: dict[
+        int,
+        pygame.Vector2,
+    ] = {}
+
+    for (
+        robot_id,
+        local_position,
+    ) in local_position_by_id.items():
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # Shepherd는 Anchor 뒤에서 형성
+        if (
+            local_position.x
+            > 0.0
+        ):
+            continue
+
+        eligible[
+            robot_id
+        ] = local_position
+
+    if (
+        seed_id
+        not in eligible
+    ):
+        return set()
+
+    seed_position = (
+        eligible[
+            seed_id
+        ]
+    )
+
+    one_hop: set[int] = {
+        seed_id
+    }
+
+    for (
+        robot_id,
+        position,
+    ) in eligible.items():
+
+        if (
+            position
+            .distance_to(
+                seed_position
+            )
+            <= environment.COMM_RANGE
+        ):
+
+            one_hop.add(
+                robot_id
+            )
+
+    one_two_hop = set(
+        one_hop
+    )
+
+    for one_hop_id in list(
+        one_hop
+    ):
+
+        one_hop_position = (
+            eligible[
+                one_hop_id
+            ]
+        )
+
+        for (
+            robot_id,
+            position,
+        ) in eligible.items():
+
+            if (
+                position
+                .distance_to(
+                    one_hop_position
+                )
+                <= environment.COMM_RANGE
+            ):
+
+                one_two_hop.add(
+                    robot_id
+                )
+
+    return one_two_hop
+
+def required_backtracking_shepherd_count(
+    corridor_width: float,
+) -> int:
+    """
+    현재 corridor 폭 W를 횡단하기 위해
+    필요한 Shepherd 수를 계산한다.
+
+    absolute position은 사용하지 않는다.
+    """
+
+    target_spacing = max(
+        2.0 * environment.ROBOT_RADIUS,
+        environment.GRID_SPACING
+        * BACKTRACK_SHEPHERD_SPACING_RATIO,
+    )
+
+    required_count = (
+        math.ceil(
+            corridor_width
+            / target_spacing
+        )
+        + 1
+    )
+
+    return max(
+        2,
+        required_count,
+    )
+
+def select_backtracking_formation_cohort(
+    observation: LocalObservation,
+    cohort_ids: set[int],
+    seed_id: int,
+    required_count: int,
+) -> set[int]:
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    if seed_id not in local_position_by_id:
+        return set()
+
+    seed_position = (
+        local_position_by_id[
+            seed_id
+        ]
+    )
+
+    candidates = [
+        robot_id
+        for robot_id in cohort_ids
+        if robot_id in local_position_by_id
+    ]
+
+    # seed와 communication topology상 가까운 robot부터 모집.
+    #
+    # absolute position target으로 쓰는 것이 아니라
+    # cohort 선택 우선순위에만 relative distance를 사용한다.
+    candidates.sort(
+        key=lambda robot_id:
+        local_position_by_id[
+            robot_id
+        ].distance_to(
+            seed_position
+        )
+    )
+
+    selected = set(
+        candidates[
+            :required_count
+        ]
+    )
+
+    if seed_id not in selected:
+
+        selected.add(
+            seed_id
+        )
+
+        if (
+            len(selected)
+            > required_count
+        ):
+
+            farthest = max(
+                (
+                    robot_id
+                    for robot_id in selected
+                    if robot_id != seed_id
+                ),
+                key=lambda robot_id:
+                local_position_by_id[
+                    robot_id
+                ].distance_to(
+                    seed_position
+                ),
+            )
+
+            selected.remove(
+                farthest
+            )
+
+    return selected
+
+def start_backtracking_shepherd_formation(
+    formation_ids: set[int],
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    branch_id: str,
+) -> None:
+
+    for robot_id in formation_ids:
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        robot.role = (
+            "SHEPHERD"
+        )
+
+        robot.role_branch = (
+            branch_id
+        )
+
+        # 아직 formation 중이므로 고정하지 않는다.
+        robot.role_frozen = False
+
+        robot.role_frozen_position = None
+
+        # SPH 이동을 그대로 이어받지 않도록
+        # 현재 dynamic state를 초기화한다.
+        robot.velocity.update(
+            0.0,
+            0.0,
+        )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+        robot.filtered_acceleration.update(
+            0.0,
+            0.0,
+        )
+
+    print(
+        "[BacktrackingFormationBroadcast] "
+        f"branch={branch_id} "
+        f"count={len(formation_ids)} "
+        f"ids={sorted(formation_ids)}"
+    )
+
+
+def build_backtracking_chain_order(
+    observation: LocalObservation,
+    formation_ids: set[int],
+) -> list[int]:
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    chain = [
+        robot_id
+        for robot_id in formation_ids
+        if robot_id in local_position_by_id
+    ]
+
+    # Anchor-local lateral ordering만 사용.
+    #
+    # "어디 좌표에 서라"가 아니라
+    # 이웃 연결 순서를 정의하기 위한 용도.
+    chain.sort(
+        key=lambda robot_id:
+        local_position_by_id[
+            robot_id
+        ].y
+    )
+
+    return chain
+
+def update_backtracking_shepherd_formation(
+    observation: LocalObservation,
+    chain_order: list[int],
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    anchor_yaw_deg: float,
+    dt: float,
+) -> None:
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    spacing = max(
+        2.0 * environment.ROBOT_RADIUS,
+        environment.GRID_SPACING
+        * BACKTRACK_SHEPHERD_SPACING_RATIO,
+    )
+
+    for index, robot_id in enumerate(
+        chain_order
+    ):
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        position = (
+            local_position_by_id.get(
+                robot_id
+            )
+        )
+
+        if position is None:
+            continue
+
+        local_command = (
+            pygame.Vector2()
+        )
+
+        neighbor_count = 0
+
+        # =============================================
+        # 왼쪽 predecessor
+        # =============================================
+
+        if index > 0:
+
+            left_id = (
+                chain_order[
+                    index - 1
+                ]
+            )
+
+            left_position = (
+                local_position_by_id.get(
+                    left_id
+                )
+            )
+
+            if left_position is not None:
+
+                relative = (
+                    left_position
+                    - position
+                )
+
+                # 왼쪽 이웃은 local y에서 -spacing 쪽에
+                # 존재하도록 neighbor-relative control.
+                desired = pygame.Vector2(
+                    0.0,
+                    -spacing,
+                )
+
+                local_command += (
+                    BACKTRACK_FORMATION_GAIN
+                    * (
+                        relative
+                        - desired
+                    )
+                )
+
+                neighbor_count += 1
+
+        # =============================================
+        # 오른쪽 successor
+        # =============================================
+
+        if (
+            index
+            < len(chain_order) - 1
+        ):
+
+            right_id = (
+                chain_order[
+                    index + 1
+                ]
+            )
+
+            right_position = (
+                local_position_by_id.get(
+                    right_id
+                )
+            )
+
+            if right_position is not None:
+
+                relative = (
+                    right_position
+                    - position
+                )
+
+                desired = pygame.Vector2(
+                    0.0,
+                    spacing,
+                )
+
+                local_command += (
+                    BACKTRACK_FORMATION_GAIN
+                    * (
+                        relative
+                        - desired
+                    )
+                )
+
+                neighbor_count += 1
+
+        if neighbor_count > 0:
+
+            local_command /= (
+                neighbor_count
+            )
+
+        if (
+            local_command.length()
+            > BACKTRACK_FORMATION_MAX_SPEED
+        ):
+
+            local_command.scale_to_length(
+                BACKTRACK_FORMATION_MAX_SPEED
+            )
+
+        world_velocity = (
+            anchor_local_to_world(
+                local_command,
+                anchor_yaw_deg,
+            )
+        )
+
+        next_position = (
+            robot.position
+            + world_velocity
+            * dt
+        )
+
+        if physical_is_walkable(
+            next_position,
+            robot.radius,
+        ):
+
+            robot.previous_position.update(
+                robot.position
+            )
+
+            robot.position.update(
+                next_position
+            )
+
+            robot.velocity.update(
+                world_velocity
+            )
+
+        else:
+
+            robot.velocity.update(
+                0.0,
+                0.0,
+            )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+def backtracking_chain_ready(
+    observation: LocalObservation,
+    chain_order: list[int],
+    corridor_width: float,
+) -> bool:
+
+    if len(chain_order) < 2:
+        return False
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    positions = [
+        local_position_by_id[
+            robot_id
+        ]
+        for robot_id in chain_order
+        if robot_id
+        in local_position_by_id
+    ]
+
+    if (
+        len(positions)
+        != len(chain_order)
+    ):
+        return False
+
+    # =============================================
+    # 1. chain communication이 끊기지 않았는지
+    # =============================================
+
+    for first, second in zip(
+        positions[:-1],
+        positions[1:],
+    ):
+
+        if (
+            first.distance_to(
+                second
+            )
+            > environment.COMM_RANGE
+        ):
+
+            return False
+
+    # =============================================
+    # 2. 실제 횡방향 span
+    # =============================================
+
+    lateral_values = [
+        position.y
+        for position in positions
+    ]
+
+    span = (
+        max(lateral_values)
+        - min(lateral_values)
+    )
+
+    required_span = (
+        corridor_width
+        * BACKTRACK_REQUIRED_SPAN_RATIO
+    )
+
+    return (
+        span
+        >= required_span
+    )
+
+def lock_backtracking_shepherd_chain(
+    chain_order: list[int],
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    active_branch_id: str,
+) -> None:
+
+    for robot_id in chain_order:
+
         freeze_role_robot(
-            robot,
+            robots_by_id[
+                robot_id
+            ],
             "SHEPHERD",
             active_branch_id,
         )
 
-        shepherd_ids.add(
-            robot_id
-        )
-
     print(
-        "[BacktrackingShepherdFormed] "
+        "[BacktrackingShepherdLocked] "
         f"branch={active_branch_id} "
-        f"range={one_hop_range:.2f} "
-        f"count={len(shepherd_ids)} "
-        f"ids={sorted(shepherd_ids)}"
+        f"count={len(chain_order)}"
     )
-
-    return shepherd_ids
 
 
 def release_shepherd_group(
@@ -1894,6 +3032,225 @@ def release_shepherd_group(
             0.0,
         )
 
+
+# def backtracking_wall_ready(
+#     observation: LocalObservation,
+#     wall_ids: set[int],
+#     corridor_width: float,
+# ) -> tuple[
+#     bool,
+#     float,
+# ]:
+
+#     local_position_by_id = {
+#         robot_id:
+#         local_position
+
+#         for (
+#             robot_id,
+#             local_position,
+#         )
+
+#         in zip(
+#             observation.robot_ids,
+#             observation.relative_positions,
+#         )
+#     }
+
+#     half_width = (
+#         0.5
+#         * corridor_width
+#     )
+
+#     coverage_half_span = max(
+#         environment.ROBOT_RADIUS,
+#         0.5
+#         * environment.GRID_SPACING,
+#     )
+
+#     intervals: list[
+#         tuple[
+#             float,
+#             float,
+#         ]
+#     ] = []
+
+#     for robot_id in wall_ids:
+
+#         position = (
+#             local_position_by_id.get(
+#                 robot_id
+#             )
+#         )
+
+#         if position is None:
+#             continue
+
+#         left = max(
+#             -half_width,
+#             position.y
+#             - coverage_half_span,
+#         )
+
+#         right = min(
+#             half_width,
+#             position.y
+#             + coverage_half_span,
+#         )
+
+#         if right >= left:
+
+#             intervals.append(
+#                 (
+#                     left,
+#                     right,
+#                 )
+#             )
+
+#     if not intervals:
+
+#         return (
+#             False,
+#             corridor_width,
+#         )
+
+#     intervals.sort()
+
+#     covered_until = (
+#         -half_width
+#     )
+
+#     max_gap = (
+#         0.0
+#     )
+
+#     for (
+#         left,
+#         right,
+#     ) in intervals:
+
+#         if (
+#             left
+#             > covered_until
+#         ):
+
+#             max_gap = max(
+#                 max_gap,
+#                 left
+#                 - covered_until,
+#             )
+
+#         covered_until = max(
+#             covered_until,
+#             right,
+#         )
+
+#     if (
+#         covered_until
+#         < half_width
+#     ):
+
+#         max_gap = max(
+#             max_gap,
+#             half_width
+#             - covered_until,
+#         )
+
+#     gap_tolerance = (
+#         BACKTRACK_GAP_TOLERANCE_ROWS
+#         * environment.GRID_SPACING
+#     )
+
+#     ready = (
+#         max_gap
+#         <= gap_tolerance
+#     )
+
+#     return (
+#         ready,
+#         max_gap,
+#     )
+
+# def activate_backtracking_shepherd_group(
+#     wall_ids: set[int],
+#     robots_by_id: dict[
+#         int,
+#         environment.Robot,
+#     ],
+#     active_branch_id: str,
+# ) -> None:
+
+#     for robot_id in wall_ids:
+
+#         robot = (
+#             robots_by_id[
+#                 robot_id
+#             ]
+#         )
+
+#         freeze_role_robot(
+#             robot,
+#             "SHEPHERD",
+#             active_branch_id,
+#         )
+
+#     print(
+#         "[BacktrackingShepherdActivated] "
+#         f"branch="
+#         f"{active_branch_id} "
+#         f"count="
+#         f"{len(wall_ids)} "
+#         f"ids="
+#         f"{sorted(wall_ids)}"
+#     )
+
+def estimate_current_corridor_width(
+    scan: LidarScan,
+) -> float:
+
+    (
+        left_range,
+        right_range,
+    ) = (
+        extract_lateral_wall_ranges(
+            scan
+        )
+    )
+
+    if (
+        math.isfinite(
+            left_range
+        )
+        and
+        math.isfinite(
+            right_range
+        )
+        and
+        left_range
+        < scan.max_range - 1.0
+        and
+        right_range
+        < scan.max_range - 1.0
+    ):
+
+        width = (
+            left_range
+            + right_range
+        )
+
+        if (
+            0.5
+            * KNOWN_CORRIDOR_WIDTH
+            <= width
+            <= 1.5
+            * KNOWN_CORRIDOR_WIDTH
+        ):
+
+            return width
+
+    return (
+        KNOWN_CORRIDOR_WIDTH
+    )
 
 
 def register_outgoing_branches(
@@ -3303,6 +4660,10 @@ def main() -> None:
     # ROOT_SETUP
     # BRANCH_ENTRY
     # BRANCH_EXPLORE
+    # BACKTRACK_WAIT_SHEPHERD
+    # BACKTRACK_FORM_SHEPHERD
+    # PRESSURE_PUSH
+    # FLOW_BACKTRACK
     anchor_motion_mode = (
         "ROOT_SETUP"
     )
@@ -3316,6 +4677,49 @@ def main() -> None:
     anchor_branch_entry_traveled = (
         0.0
     )
+
+    # =============================================
+    # Backtracking runtime state
+    # =============================================
+
+    dead_end_stable_count = (
+        0
+    )
+
+    backtrack_seed_id: (
+        int | None
+    ) = None
+
+    backtrack_required_width = (
+        KNOWN_CORRIDOR_WIDTH
+    )
+
+    backtrack_trigger_reason: (
+        str | None
+    ) = None
+
+    detected_marker_id: (
+        int | None
+    ) = None
+
+    origin_marker_cleared = False
+
+    backtrack_required_count = (
+        0
+    )
+
+    backtrack_formation_ids: set[int] = (
+        set()
+    )
+
+    backtrack_chain_order: list[int] = (
+        []
+    )
+
+    backtrack_formation_stable_count = (
+        0
+    )
+
 
     # initial scan
     anchor_lidar.scan(
@@ -3869,6 +5273,9 @@ def main() -> None:
                         "marker_id":
                         None,
 
+                        "marker_state":
+                        "UNVISITED",
+
                         "visit_state":
                         "UNVISITED",
                     }
@@ -3946,6 +5353,9 @@ def main() -> None:
                     >=
                     anchor_branch_entry_target
                 ):
+                    origin_marker_cleared = (
+                        False
+                    )
 
                     anchor_motion_mode = (
                         "BRANCH_EXPLORE"
@@ -3964,20 +5374,522 @@ def main() -> None:
                 == "BRANCH_EXPLORE"
             ):
 
+                if (
+                    active_branch_id
+                    is None
+                ):
+
+                    raise RuntimeError(
+                        "BRANCH_EXPLORE without active branch."
+                    )
+
+                active_state = (
+                    branch_states[
+                        active_branch_id
+                    ]
+                )
+
                 # =============================================
-                # Branch corridor 내부.
-                #
-                # 이제 Anchor는 자신의 fresh LiDAR scan의
-                # left/right wall range만으로
-                # corridor center를 유지하며 전진한다.
+                # 현재 Branch 입구에 있던 자기 Marker는
+                # 탐색 시작 시 다시 감지하면 안 된다.
                 # =============================================
 
-                follow_corridor_locally(
-                    anchor,
+                origin_marker_id = (
+                    active_state[
+                        "marker_id"
+                    ]
+                )
+
+                # =============================================
+                # 처음 Branch로 들어갈 때만
+                # 자기 입구 Marker를 일시적으로 무시한다.
+                #
+                # Anchor가 실제로 Marker를 지나쳐
+                # Marker가 Anchor 뒤쪽으로 넘어간 순간부터는
+                # 더 이상 무시하지 않는다.
+                #
+                # 따라서 cycle을 돌아 다시 앞에서 만나면
+                # 정상적으로 Marker가 감지된다.
+                # =============================================
+
+                if (
+                    not origin_marker_cleared
+                    and
+                    origin_marker_id
+                    is not None
+                ):
+
+                    origin_marker_local = next(
+                        (
+                            local_position
+                            for robot_id, local_position
+                            in zip(
+                                observation.robot_ids,
+                                observation.relative_positions,
+                            )
+                            if (
+                                robot_id
+                                == origin_marker_id
+                            )
+                        ),
+                        None,
+                    )
+
+                    if (
+                        origin_marker_local
+                        is not None
+                        and
+                        origin_marker_local.x
+                        < -2.0
+                    ):
+
+                        origin_marker_cleared = (
+                            True
+                        )
+
+                        print(
+                            "[OriginMarkerCleared] "
+                            f"branch="
+                            f"{active_branch_id} "
+                            f"marker_id="
+                            f"{origin_marker_id}"
+                        )
+
+                marker_to_ignore = (
+                    None
+                    if origin_marker_cleared
+                    else origin_marker_id
+                )
+
+                visible_marker_id = (
+                    detect_visible_marker_ahead(
+                        observation,
+                        robots_by_id,
+                        anchor_lidar,
+                        ignore_marker_id=
+                        marker_to_ignore,
+                    )
+                )
+
+                # =============================================
+                # 1. Marker가 보이면 최우선으로 STOP
+                # =============================================
+
+                if (
+                    visible_marker_id
+                    is not None
+                ):
+
+                    stop_anchor(
+                        anchor
+                    )
+
+                    detected_marker_id = (
+                        visible_marker_id
+                    )
+
+                    detected_marker_branch = (
+                        find_branch_id_by_marker(
+                            visible_marker_id,
+                            branch_states,
+                        )
+                    )
+
+                    # 반대편에서 만난 Marker가
+                    # 아직 UNVISITED이면 VISITED.
+                    if (
+                        detected_marker_branch
+                        is not None
+                    ):
+
+                        mark_branch_visited(
+                            detected_marker_branch,
+                            branch_states,
+                            reason=
+                            "MARKER_REACHED_FROM_OPPOSITE_SIDE",
+                        )
+
+                    # 지금 탐색 중이던 Branch도
+                    # 이 지점까지 완주했으므로 완료.
+                    mark_branch_visited(
+                        active_branch_id,
+                        branch_states,
+                        reason=
+                        "MARKER_TERMINATED_EXPLORATION",
+                    )
+
+                    backtrack_required_width = (
+                        estimate_current_corridor_width(
+                            observation.lidar_scan
+                        )
+                    )
+
+                    backtrack_seed_id = (
+                        None
+                    )
+
+                    backtrack_trigger_reason = (
+                        "MARKER"
+                    )
+
+                    dead_end_stable_count = (
+                        0
+                    )
+
+                    anchor_motion_mode = (
+                        "BACKTRACK_WAIT_SHEPHERD"
+                    )
+
+                    print(
+                        "[BacktrackTrigger] "
+                        f"reason=MARKER "
+                        f"active_branch="
+                        f"{active_branch_id} "
+                        f"marker_id="
+                        f"{visible_marker_id} "
+                        f"corridor_width="
+                        f"{backtrack_required_width:.2f}"
+                    )
+
+                else:
+
+                    # =============================================
+                    # 2. Marker가 없으면 LiDAR free gap 검사
+                    # =============================================
+
+                    target_gap_angle = (
+                        find_branch_free_gap(
+                            observation.lidar_scan
+                        )
+                    )
+
+                    # =============================================
+                    # 3. 진행 가능한 gap이 없음
+                    #    → Dead-end candidate
+                    # =============================================
+
+                    if (
+                        target_gap_angle
+                        is None
+                    ):
+
+                        stop_anchor(
+                            anchor
+                        )
+
+                        if (
+                            substep_index
+                            == 0
+                        ):
+
+                            dead_end_stable_count += (
+                                1
+                            )
+
+                        if (
+                            dead_end_stable_count
+                            >=
+                            DEAD_END_CONFIRM_FRAMES
+                        ):
+
+                            mark_branch_visited(
+                                active_branch_id,
+                                branch_states,
+                                reason=
+                                "DEAD_END",
+                            )
+
+                            backtrack_required_width = (
+                                estimate_current_corridor_width(
+                                    observation.lidar_scan
+                                )
+                            )
+
+                            backtrack_seed_id = (
+                                None
+                            )
+
+                            backtrack_trigger_reason = (
+                                "DEAD_END"
+                            )
+
+                            anchor_motion_mode = (
+                                "BACKTRACK_WAIT_SHEPHERD"
+                            )
+
+                            print(
+                                "[BacktrackTrigger] "
+                                f"reason=DEAD_END "
+                                f"active_branch="
+                                f"{active_branch_id} "
+                                f"corridor_width="
+                                f"{backtrack_required_width:.2f}"
+                            )
+
+                    # =============================================
+                    # 4. 진행 가능한 gap 존재
+                    #    → dead-end 아님
+                    #    → LiDAR 기반 독립 탐색
+                    # =============================================
+
+                    else:
+
+                        dead_end_stable_count = (
+                            0
+                        )
+
+                        anchor_yaw_deg = (
+                            move_anchor_through_free_gap(
+                                anchor,
+                                observation.lidar_scan,
+                                anchor_yaw_deg,
+                                target_gap_angle,
+                                substep_dt,
+                            )
+                        )
+
+            elif (
+                anchor_motion_mode
+                == "BACKTRACK_WAIT_SHEPHERD"
+            ):
+
+                stop_anchor(
+                    anchor
+                )
+
+                # =============================================
+                # 1. seed NORMAL 하나 확보
+                # =============================================
+
+                if (
+                    backtrack_seed_id
+                    is None
+                ):
+
+                    backtrack_seed_id = (
+                        find_backtracking_seed(
+                            observation,
+                            robots_by_id,
+                        )
+                    )
+
+                if (
+                    backtrack_seed_id
+                    is not None
+                ):
+
+                    # =========================================
+                    # 2. seed 기준 1~2 hop NORMAL
+                    # =========================================
+
+                    cohort_ids = (
+                        collect_backtracking_one_two_hop(
+                            observation,
+                            robots_by_id,
+                            backtrack_seed_id,
+                        )
+                    )
+
+                    # =========================================
+                    # 3. 통로 폭에 필요한 robot 수 계산
+                    # =========================================
+
+                    backtrack_required_count = (
+                        required_backtracking_shepherd_count(
+                            backtrack_required_width
+                        )
+                    )
+
+                    role_debug(
+                        "backtrack-cohort-wait",
+                        (
+                            "[BacktrackCohortWait] "
+                            f"seed={backtrack_seed_id} "
+                            f"available={len(cohort_ids)} "
+                            f"required="
+                            f"{backtrack_required_count}"
+                        ),
+                    )
+
+                    # =========================================
+                    # 4. 충분할 때만 formation 시작
+                    # =========================================
+
+                    if (
+                        len(cohort_ids)
+                        >= backtrack_required_count
+                    ):
+
+                        backtrack_formation_ids = (
+                            select_backtracking_formation_cohort(
+                                observation,
+                                cohort_ids,
+                                backtrack_seed_id,
+                                backtrack_required_count,
+                            )
+                        )
+
+                        start_backtracking_shepherd_formation(
+                            backtrack_formation_ids,
+                            robots_by_id,
+                            active_branch_id,
+                        )
+
+                        backtrack_chain_order = (
+                            build_backtracking_chain_order(
+                                observation,
+                                backtrack_formation_ids,
+                            )
+                        )
+
+                        backtrack_formation_stable_count = (
+                            0
+                        )
+
+                        anchor_motion_mode = (
+                            "BACKTRACK_FORM_SHEPHERD"
+                        )
+
+            elif (
+                anchor_motion_mode
+                == "BACKTRACK_FORM_SHEPHERD"
+            ):
+
+                # =============================================
+                # Anchor는 Shepherd formation이 끝날 때까지 정지
+                # =============================================
+
+                stop_anchor(
+                    anchor
+                )
+
+                if (
+                    active_branch_id
+                    is None
+                ):
+
+                    raise RuntimeError(
+                        "BACKTRACK_FORM_SHEPHERD "
+                        "without active branch."
+                    )
+
+                # =============================================
+                # 1. 선택된 Shepherd cohort가
+                #    local relative topology를 이용해
+                #    횡단 chain을 형성
+                # =============================================
+
+                update_backtracking_shepherd_formation(
                     observation,
+                    backtrack_chain_order,
+                    robots_by_id,
                     anchor_yaw_deg,
                     substep_dt,
                 )
+
+                # =============================================
+                # 위에서 실제 robot 위치가 이동했으므로
+                # formation 판정을 위해 observation 새로 생성
+                # =============================================
+
+                formation_observation = (
+                    LocalObservationBuilder.build(
+                        anchor,
+                        robots,
+                        anchor_lidar,
+                        anchor_yaw_deg,
+                    )
+                )
+
+                # =============================================
+                # 2. 횡단 chain 완성 여부 확인
+                # =============================================
+
+                formation_ready = (
+                    backtracking_chain_ready(
+                        formation_observation,
+                        backtrack_chain_order,
+                        backtrack_required_width,
+                    )
+                )
+
+                # =============================================
+                # 3. 일정 scan 동안 안정적으로 유지되는지 확인
+                # =============================================
+
+                if formation_ready:
+
+                    if (
+                        substep_index
+                        == 0
+                    ):
+
+                        backtrack_formation_stable_count += (
+                            1
+                        )
+
+                else:
+
+                    backtrack_formation_stable_count = (
+                        0
+                    )
+
+                role_debug(
+                    "backtrack-formation",
+                    (
+                        "[BacktrackingFormation] "
+                        f"branch="
+                        f"{active_branch_id} "
+                        f"robots="
+                        f"{len(backtrack_chain_order)} "
+                        f"ready="
+                        f"{formation_ready} "
+                        f"stable="
+                        f"{backtrack_formation_stable_count}/"
+                        f"{BACKTRACK_FORMATION_STABLE_SCANS}"
+                    ),
+                )
+
+                # =============================================
+                # 4. 횡단 Shepherd chain 완성
+                #
+                # 그 자리에서 Shepherd들을 고정하고
+                # Pressure Push 단계로 전환
+                # =============================================
+
+                if (
+                    backtrack_formation_stable_count
+                    >=
+                    BACKTRACK_FORMATION_STABLE_SCANS
+                ):
+
+                    lock_backtracking_shepherd_chain(
+                        backtrack_chain_order,
+                        robots_by_id,
+                        active_branch_id,
+                    )
+
+                    branch_states[
+                        active_branch_id
+                    ][
+                        "backtrack_shepherd_ids"
+                    ] = set(
+                        backtrack_chain_order
+                    )
+
+                    anchor_motion_mode = (
+                        "PRESSURE_PUSH"
+                    )
+
+                    print(
+                        "[PressurePushStart] "
+                        f"branch="
+                        f"{active_branch_id} "
+                        f"trigger="
+                        f"{backtrack_trigger_reason} "
+                        f"shepherd_count="
+                        f"{len(backtrack_chain_order)}"
+                    )
             # =================================================
             # 6. SPH swarm motion
             # =================================================
@@ -4059,10 +5971,26 @@ def main() -> None:
                     continue
 
                 # -----------------------------------------
-                # NORMAL / forming SHEPHERD
-                #
-                # 별도 이동 force 없음.
-                # 기존 SPH 결과만으로 움직인다.
+                # Backtracking Shepherd formation
+                # -----------------------------------------
+
+                if (
+                    anchor_motion_mode
+                    == "BACKTRACK_FORM_SHEPHERD"
+                    and
+                    robot.robot_id
+                    in backtrack_formation_ids
+                ):
+
+                    robot.acceleration.update(
+                        0.0,
+                        0.0,
+                    )
+
+                    continue
+
+                # -----------------------------------------
+                # NORMAL
                 # -----------------------------------------
 
                 integrate_sph_only_robot(
