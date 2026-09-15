@@ -2142,6 +2142,84 @@ def create_initial_branch_markers(
         )
 
 
+def select_runtime_branch(
+    branch_id: str,
+    branch_states: dict,
+) -> None:
+
+    state = branch_states[
+        branch_id
+    ]
+
+    if (
+        state["visit_state"]
+        != "UNVISITED"
+    ):
+        return
+
+    state["visit_state"] = (
+        "ACTIVE"
+    )
+
+    print(
+        "[BranchSelected] "
+        f"branch={branch_id} "
+        "state=ACTIVE"
+    )
+
+    print(
+        "[AnchorBroadcast] "
+        f"EXPLORE {branch_id}"
+    )
+
+def open_selected_branch(
+    branch_id: str,
+    branch_states: dict,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> None:
+
+    state = branch_states[
+        branch_id
+    ]
+
+    shepherd_ids = set(
+        state[
+            "initial_shepherd_ids"
+        ]
+    )
+
+    marker_id = state[
+        "marker_id"
+    ]
+
+    print(
+        "[BranchOpenStart] "
+        f"branch={branch_id} "
+        f"shepherd_count="
+        f"{len(shepherd_ids)} "
+        f"marker_id={marker_id}"
+    )
+
+    # Marker는 initial_shepherd_ids에서
+    # 이미 빠져 있으므로 영향을 받지 않는다.
+    release_shepherd_group(
+        shepherd_ids,
+        robots_by_id,
+    )
+
+    state["opened"] = True
+
+    print(
+        "[BranchOpened] "
+        f"branch={branch_id} "
+        f"marker_retained="
+        f"{marker_id}"
+    )
+
+
 COLORS = {
     "background": (10, 13, 18),
     "panel": (21, 27, 35),
@@ -2670,7 +2748,7 @@ def main() -> None:
     )
 
     environment.PRESSURE_GAIN = (
-        160.0
+        220.0
     )
 
     environment.VISCOSITY_XI1 = (
@@ -2817,11 +2895,11 @@ def main() -> None:
 
     branch_order: list[str] = []
 
-    active_branch_id: str | None = (
-        None
-    )
+    active_branch_id: str | None = None
 
     first_branch_opened = False
+
+    
 
     # initial scan
     anchor_lidar.scan(
@@ -3400,11 +3478,7 @@ def main() -> None:
                     )
 
                 # =================================================
-                # 7. IMPORTANT:
-                #    SPH 이동 직후 Shepherd formation 검사
-                #
-                #    입구가 채워진 바로 그 substep에서
-                #    sealed=True → freeze
+                # 7. Initial Shepherd formation
                 # =================================================
 
                 if (
@@ -3431,14 +3505,100 @@ def main() -> None:
                         )
                     )
 
-                    if (
-                        initial_shepherds_ready
-                    ):
+                    if initial_shepherds_ready:
 
                         print(
                             "[AllInitialShepherdBoundariesReady]"
                         )
-                    
+
+
+                # =================================================
+                # 8. Initial Marker 생성
+                # =================================================
+
+                if (
+                    initial_shepherds_ready
+                    and
+                    not markers_ready
+                ):
+
+                    marker_observation = (
+                        LocalObservationBuilder.build(
+                            anchor,
+                            robots,
+                            anchor_lidar,
+                            ANCHOR_YAW_DEG,
+                        )
+                    )
+
+                    create_initial_branch_markers(
+                        marker_observation,
+                        confirmed_branches,
+                        branch_states,
+                        robots_by_id,
+                    )
+
+                    markers_ready = True
+
+                    print(
+                        "[AllInitialMarkersReady]"
+                    )
+
+
+                # =================================================
+                # 9. Runtime Branch order 생성
+                # =================================================
+
+                if (
+                    markers_ready
+                    and
+                    not branch_order
+                ):
+
+                    branch_order = [
+                        branch["id"]
+                        for branch
+                        in reversed(
+                            confirmed_branches
+                        )
+                    ]
+
+                    print(
+                        "[RuntimeBranchOrder] "
+                        f"order={branch_order}"
+                    )
+
+
+                # =================================================
+                # 10. 첫 runtime Branch 선택 및 개방
+                # =================================================
+
+                if (
+                    markers_ready
+                    and branch_order
+                    and not first_branch_opened
+                ):
+
+                    active_branch_id = (
+                        branch_order[0]
+                    )
+
+                    select_runtime_branch(
+                        active_branch_id,
+                        branch_states,
+                    )
+
+                    open_selected_branch(
+                        active_branch_id,
+                        branch_states,
+                        robots_by_id,
+                    )
+
+                    first_branch_opened = True
+
+
+                # 여기까지가 if anchor_locally_centered: 내부
+
 
             else:
 
@@ -3473,7 +3633,6 @@ def main() -> None:
                         0.0,
                         0.0,
                     )
-
         # =====================================================
         # End of 8 physics substeps
         # =====================================================
