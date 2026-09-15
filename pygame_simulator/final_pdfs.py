@@ -210,6 +210,34 @@ BACKTRACK_WALL_ENDPOINT_TOLERANCE = (
 BACKTRACK_WALL_ALIGNMENT_GAIN = 2.0
 
 
+# =========================================================
+# Pressure Push -> Flow Backtracking transition
+# =========================================================
+
+# NORMAL robot이 Junction 방향으로 실제 이동한다고
+# 인정할 최소 Anchor-local reverse speed.
+#
+# Anchor-local:
+# +x = 탐색 진행방향
+# -x = Junction 복귀방향
+BACKTRACK_REVERSE_SPEED_THRESHOLD = 0.5
+
+# 평가 대상 NORMAL 중 이 비율 이상이
+# 실제 Junction 방향으로 움직여야 reverse flow 인정.
+BACKTRACK_REVERSE_RATIO_THRESHOLD = 0.60
+
+# 너무 적은 robot만 보고 flow라고 판단하지 않도록
+# 최소 평가 robot 수.
+BACKTRACK_REVERSE_MIN_ROBOTS = 8
+
+# reverse flow가 연속 몇 frame 유지되어야
+# FLOW_BACKTRACK으로 넘어가는지.
+BACKTRACK_REVERSE_STABLE_SCANS = 8
+
+# Shepherd wall 뒤쪽 몇 communication range까지
+# reverse-flow 평가 대상으로 볼 것인지.
+BACKTRACK_FLOW_EVAL_HOPS = 3.0
+
 # Initial Shepherd formation
 ENTRANCE_CAPTURE_MARGIN = 2.0
 # entrance에서 Branch 안쪽으로
@@ -3505,6 +3533,351 @@ def update_backtracking_shepherd_formation(
         )
 
 
+def update_pressure_push(
+    observation: LocalObservation,
+    chain_order: list[int],
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    anchor_yaw_deg: float,
+    dt: float,
+) -> None:
+
+    push_speed = (
+        0.35
+        * environment.INITIAL_SAFE_MAX_SPEED
+    )
+
+    for robot_id in chain_order:
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        # Junction 방향 = Anchor-local -x
+        local_command = (
+            pygame.Vector2(
+                -push_speed,
+                0.0,
+            )
+        )
+
+        world_velocity = (
+            anchor_local_to_world(
+                local_command,
+                anchor_yaw_deg,
+            )
+        )
+
+        next_position = (
+            robot.position
+            + world_velocity
+            * dt
+        )
+
+        if physical_is_walkable(
+            next_position,
+            robot.radius,
+        ):
+
+            robot.previous_position.update(
+                robot.position
+            )
+
+            robot.position.update(
+                next_position
+            )
+
+            robot.velocity.update(
+                world_velocity
+            )
+
+        else:
+
+            robot.velocity.update(
+                0.0,
+                0.0,
+            )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+
+def evaluate_normal_reverse_flow(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    chain_order: list[int],
+    corridor_width: float,
+) -> tuple[
+    bool,
+    int,
+    int,
+    float,
+    float,
+]:
+    """
+    Pressure Push에 의해 NORMAL swarm의 실제 reverse flow가
+    형성되었는지 Anchor-local observed velocity로 판정한다.
+
+    absolute/world position은 사용하지 않는다.
+
+    Anchor-local:
+        +x = 현재 Branch 탐색 방향
+        -x = Junction 복귀 방향
+
+    return:
+        ready
+        eligible_count
+        reverse_count
+        reverse_ratio
+        mean_reverse_speed
+    """
+
+    # =====================================================
+    # 1. Anchor-local robot position / velocity table
+    # =====================================================
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    local_velocity_by_id = {
+        robot_id: local_velocity
+        for robot_id, local_velocity
+        in zip(
+            observation.robot_ids,
+            observation.velocities,
+        )
+    }
+
+    # =====================================================
+    # 2. Backtracking Shepherd wall의 현재 longitudinal x
+    #
+    # Shepherd들은 거의 횡단선으로 정렬되어 있으므로
+    # median x를 wall 위치로 사용한다.
+    # =====================================================
+
+    wall_x_values = sorted(
+        local_position_by_id[
+            robot_id
+        ].x
+
+        for robot_id
+        in chain_order
+
+        if robot_id
+        in local_position_by_id
+    )
+
+    if not wall_x_values:
+
+        return (
+            False,
+            0,
+            0,
+            0.0,
+            0.0,
+        )
+
+    wall_x = (
+        wall_x_values[
+            len(wall_x_values) // 2
+        ]
+    )
+
+    # =====================================================
+    # 3. Shepherd wall 뒤쪽의 local swarm만 평가
+    #
+    # 너무 멀리 있는 다른 영역 robot까지 포함하지 않는다.
+    # =====================================================
+
+    evaluation_depth = (
+        BACKTRACK_FLOW_EVAL_HOPS
+        * environment.COMM_RANGE
+    )
+
+    half_width = (
+        0.5
+        * corridor_width
+        + environment.GRID_SPACING
+    )
+
+    eligible_ids: list[int] = []
+
+    reverse_speeds: list[float] = []
+
+    # =====================================================
+    # 4. NORMAL 실제 observed velocity 검사
+    # =====================================================
+
+    for (
+        robot_id,
+        local_position,
+    ) in local_position_by_id.items():
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        # NORMAL만 평가
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # ---------------------------------------------
+        # Shepherd wall보다 Junction 쪽에 위치한
+        # NORMAL swarm을 평가한다.
+        #
+        # x가 너무 멀면 현재 push에 의한 local flow
+        # 판정에서 제외한다.
+        # ---------------------------------------------
+
+        if (
+            local_position.x
+            >
+            wall_x
+            + environment.GRID_SPACING
+        ):
+            continue
+
+        if (
+            local_position.x
+            <
+            wall_x
+            - evaluation_depth
+        ):
+            continue
+
+        # 현재 corridor 폭 밖의 robot 제외
+        if (
+            abs(
+                local_position.y
+            )
+            >
+            half_width
+        ):
+            continue
+
+        local_velocity = (
+            local_velocity_by_id.get(
+                robot_id
+            )
+        )
+
+        if (
+            local_velocity
+            is None
+        ):
+            continue
+
+        eligible_ids.append(
+            robot_id
+        )
+
+        # Junction 방향은 local -x.
+        reverse_speed = (
+            -local_velocity.x
+        )
+
+        if (
+            reverse_speed
+            >=
+            BACKTRACK_REVERSE_SPEED_THRESHOLD
+        ):
+
+            reverse_speeds.append(
+                reverse_speed
+            )
+
+    # =====================================================
+    # 5. Reverse-flow ratio 계산
+    # =====================================================
+
+    eligible_count = (
+        len(
+            eligible_ids
+        )
+    )
+
+    reverse_count = (
+        len(
+            reverse_speeds
+        )
+    )
+
+    if (
+        eligible_count
+        == 0
+    ):
+
+        return (
+            False,
+            0,
+            0,
+            0.0,
+            0.0,
+        )
+
+    reverse_ratio = (
+        reverse_count
+        / eligible_count
+    )
+
+    if reverse_speeds:
+
+        mean_reverse_speed = (
+            sum(
+                reverse_speeds
+            )
+            / len(
+                reverse_speeds
+            )
+        )
+
+    else:
+
+        mean_reverse_speed = (
+            0.0
+        )
+
+    # =====================================================
+    # 6. 최종 reverse-flow 판정
+    # =====================================================
+
+    ready = (
+        eligible_count
+        >= BACKTRACK_REVERSE_MIN_ROBOTS
+        and
+        reverse_ratio
+        >= BACKTRACK_REVERSE_RATIO_THRESHOLD
+    )
+
+    return (
+        ready,
+        eligible_count,
+        reverse_count,
+        reverse_ratio,
+        mean_reverse_speed,
+    )
+
+
 def backtracking_chain_ready(
     observation: LocalObservation,
     chain_order: list[int],
@@ -3693,7 +4066,7 @@ def backtracking_chain_ready(
     return True
 
 
-def lock_backtracking_shepherd_chain(
+def prepare_backtracking_shepherd_push(
     chain_order: list[int],
     robots_by_id: dict[
         int,
@@ -3704,16 +4077,47 @@ def lock_backtracking_shepherd_chain(
 
     for robot_id in chain_order:
 
-        freeze_role_robot(
+        robot = (
             robots_by_id[
                 robot_id
-            ],
-            "SHEPHERD",
-            active_branch_id,
+            ]
+        )
+
+        robot.role = (
+            "SHEPHERD"
+        )
+
+        robot.role_branch = (
+            active_branch_id
+        )
+
+        # Pressure Push에서 움직여야 하므로
+        # world position에 freeze하지 않는다.
+        robot.role_frozen = (
+            False
+        )
+
+        robot.role_frozen_position = (
+            None
+        )
+
+        robot.velocity.update(
+            0.0,
+            0.0,
+        )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+        robot.filtered_acceleration.update(
+            0.0,
+            0.0,
         )
 
     print(
-        "[BacktrackingShepherdLocked] "
+        "[BacktrackingShepherdReadyForPush] "
         f"branch={active_branch_id} "
         f"count={len(chain_order)}"
     )
@@ -3995,20 +4399,23 @@ def estimate_current_corridor_width(
             + right_range
         )
 
+        # Junction / lateral opening을
+        # corridor side wall로 잘못 보는 것을 방지
         if (
-            0.5
+            0.75
             * KNOWN_CORRIDOR_WIDTH
             <= width
-            <= 1.5
+            <= 1.25
             * KNOWN_CORRIDOR_WIDTH
         ):
 
             return width
 
+    # 유효한 corridor side-wall pair가 아니면
+    # 기본 corridor width 사용
     return (
         KNOWN_CORRIDOR_WIDTH
     )
-
 
 def register_outgoing_branches(
     lidar: AnchorLidar,
@@ -6664,18 +7071,24 @@ def main() -> None:
                             )
                         )
 
+
+        
+
             elif (
                 anchor_motion_mode
                 == "BACKTRACK_WAIT_SHEPHERD"
             ):
 
+                # =============================================
+                # Shepherd 모집 동안 Anchor 정지
+                # =============================================
+
                 stop_anchor(
                     anchor
                 )
+
                 # =============================================
-                # Marker / Dead-end terminal event가
-                # 실제로 발생하지 않았다면
-                # Backtracking Shepherd 생성 금지
+                # Marker / Dead-end가 실제 발생한 경우만 허용
                 # =============================================
 
                 if (
@@ -6695,127 +7108,8 @@ def main() -> None:
 
                     backtrack_chain_order.clear()
 
-                    anchor_motion_mode = (
-                        "BRANCH_EXPLORE"
-                    )
-
-                # =============================================
-                # 1. seed NORMAL 하나 확보
-                # =============================================
-
-                if (
-                    backtrack_seed_id
-                    is None
-                ):
-
-                    backtrack_seed_id = (
-                        find_backtracking_seed(
-                            observation,
-                            robots_by_id,
-                        )
-                    )
-
-                if (
-                    backtrack_seed_id
-                    is not None
-                ):
-
-                    # =========================================
-                    # 2. seed 기준 1~2 hop NORMAL
-                    # =========================================
-
-                    cohort_ids = (
-                        collect_backtracking_one_two_hop(
-                            observation,
-                            robots_by_id,
-                            backtrack_seed_id,
-                        )
-                    )
-
-                    # =========================================
-                    # 3. 통로 폭에 필요한 robot 수 계산
-                    # =========================================
-
-                    backtrack_required_count = (
-                        required_backtracking_shepherd_count(
-                            backtrack_required_width
-                        )
-                    )
-
-                    role_debug(
-                        "backtrack-cohort-wait",
-                        (
-                            "[BacktrackCohortWait] "
-                            f"seed={backtrack_seed_id} "
-                            f"available={len(cohort_ids)} "
-                            f"required="
-                            f"{backtrack_required_count}"
-                        ),
-                    )
-
-                    # =========================================
-                    # 4. 충분할 때만 formation 시작
-                    # =========================================
-
-                    if (
-                        len(cohort_ids)
-                        >= backtrack_required_count
-                    ):
-
-                        backtrack_formation_ids = (
-                            select_backtracking_formation_cohort(
-                                observation,
-                                cohort_ids,
-                                backtrack_seed_id,
-                                backtrack_required_count,
-                            )
-                        )
-
-                        start_backtracking_shepherd_formation(
-                            backtrack_formation_ids,
-                            robots_by_id,
-                            active_branch_id,
-                            backtrack_event_valid,
-                        )
-                        backtrack_chain_order = (
-                            build_backtracking_chain_order(
-                                observation,
-                                backtrack_formation_ids,
-                            )
-                        )
-
-                        backtrack_formation_stable_count = (
-                            0
-                        )
-
-                        anchor_motion_mode = (
-                            "BACKTRACK_FORM_SHEPHERD"
-                        )
-
-            elif (
-                anchor_motion_mode
-                == "BACKTRACK_FORM_SHEPHERD"
-            ):
-
-                stop_anchor(
-                    anchor
-                )
-
-                if (
-                    not backtrack_event_valid
-                ):
-
-                    print(
-                        "[BacktrackingFormationCancelled] "
-                        "reason=NO_VALID_TERMINAL_EVENT"
-                    )
-
-                    backtrack_formation_ids.clear()
-
-                    backtrack_chain_order.clear()
-
-                    backtrack_seed_id = (
-                        None
+                    backtrack_formation_stable_count = (
+                        0
                     )
 
                     anchor_motion_mode = (
@@ -6824,19 +7118,124 @@ def main() -> None:
 
                 else:
 
-                    update_backtracking_shepherd_formation(
-                        observation,
-                        backtrack_chain_order,
-                        robots_by_id,
-                        anchor_yaw_deg,
-                        substep_dt,
-                    )
+                    if (
+                        active_branch_id
+                        is None
+                    ):
 
-                    # 아래 기존 formation_ready 코드도
-                    # 전부 이 else 안에 둔다.
+                        raise RuntimeError(
+                            "BACKTRACK_WAIT_SHEPHERD "
+                            "without active branch."
+                        )
+
+                    # =========================================
+                    # 1. Anchor 뒤쪽 NORMAL 중 seed 선택
+                    # =========================================
+
+                    if (
+                        backtrack_seed_id
+                        is None
+                    ):
+
+                        backtrack_seed_id = (
+                            find_backtracking_seed(
+                                observation,
+                                robots_by_id,
+                            )
+                        )
+
+                    # =========================================
+                    # 2. seed가 있으면 1~2 hop 모집
+                    # =========================================
+
+                    if (
+                        backtrack_seed_id
+                        is not None
+                    ):
+
+                        cohort_ids = (
+                            collect_backtracking_one_two_hop(
+                                observation,
+                                robots_by_id,
+                                backtrack_seed_id,
+                            )
+                        )
+
+                        backtrack_required_count = (
+                            required_backtracking_shepherd_count(
+                                backtrack_required_width
+                            )
+                        )
+
+                        role_debug(
+                            "backtrack-cohort-wait",
+                            (
+                                "[BacktrackCohortWait] "
+                                f"seed={backtrack_seed_id} "
+                                f"available={len(cohort_ids)} "
+                                f"required="
+                                f"{backtrack_required_count}"
+                            ),
+                        )
+
+                        # =====================================
+                        # 3. 필요한 수가 모였을 때 formation
+                        # =====================================
+
+                        if (
+                            len(cohort_ids)
+                            >= backtrack_required_count
+                        ):
+
+                            backtrack_formation_ids = (
+                                select_backtracking_formation_cohort(
+                                    observation,
+                                    cohort_ids,
+                                    backtrack_seed_id,
+                                    backtrack_required_count,
+                                )
+                            )
+
+                            start_backtracking_shepherd_formation(
+                                backtrack_formation_ids,
+                                robots_by_id,
+                                active_branch_id,
+                                backtrack_event_valid,
+                            )
+
+                            backtrack_chain_order = (
+                                build_backtracking_chain_order(
+                                    observation,
+                                    backtrack_formation_ids,
+                                )
+                            )
+
+                            backtrack_formation_stable_count = (
+                                0
+                            )
+
+                            anchor_motion_mode = (
+                                "BACKTRACK_FORM_SHEPHERD"
+                            )
+
+                            print(
+                                "[BacktrackingFormationStart] "
+                                f"branch="
+                                f"{active_branch_id} "
+                                f"seed="
+                                f"{backtrack_seed_id} "
+                                f"count="
+                                f"{len(backtrack_formation_ids)}"
+                            )
+
+
+            elif (
+                anchor_motion_mode
+                == "BACKTRACK_FORM_SHEPHERD"
+            ):
 
                 # =============================================
-                # Anchor는 Shepherd formation이 끝날 때까지 정지
+                # Formation 동안 Anchor 정지
                 # =============================================
 
                 stop_anchor(
@@ -6854,12 +7253,183 @@ def main() -> None:
                     )
 
                 # =============================================
-                # 1. 선택된 Shepherd cohort가
-                #    local relative topology를 이용해
-                #    횡단 chain을 형성
+                # Terminal event가 무효면 formation 취소
                 # =============================================
 
-                update_backtracking_shepherd_formation(
+                if (
+                    not backtrack_event_valid
+                ):
+
+                    print(
+                        "[BacktrackingFormationCancelled] "
+                        "reason=NO_VALID_TERMINAL_EVENT"
+                    )
+
+                    release_shepherd_group(
+                        set(
+                            backtrack_formation_ids
+                        ),
+                        robots_by_id,
+                    )
+
+                    backtrack_formation_ids.clear()
+
+                    backtrack_chain_order.clear()
+
+                    backtrack_seed_id = (
+                        None
+                    )
+
+                    backtrack_formation_stable_count = (
+                        0
+                    )
+
+                    anchor_motion_mode = (
+                        "BRANCH_EXPLORE"
+                    )
+
+                else:
+
+                    # =========================================
+                    # 1. 횡단 Shepherd formation
+                    # =========================================
+
+                    update_backtracking_shepherd_formation(
+                        observation,
+                        backtrack_chain_order,
+                        robots_by_id,
+                        anchor_yaw_deg,
+                        substep_dt,
+                    )
+
+                    # =========================================
+                    # 2. 이동 후 최신 observation 생성
+                    # =========================================
+
+                    formation_observation = (
+                        LocalObservationBuilder.build(
+                            anchor,
+                            robots,
+                            anchor_lidar,
+                            anchor_yaw_deg,
+                        )
+                    )
+
+                    # =========================================
+                    # 3. 횡단 formation 완성 여부
+                    # =========================================
+
+                    formation_ready = (
+                        backtracking_chain_ready(
+                            formation_observation,
+                            backtrack_chain_order,
+                        )
+                    )
+
+                    # =========================================
+                    # 4. 연속 안정 scan 확인
+                    # =========================================
+
+                    if (
+                        formation_ready
+                    ):
+
+                        if (
+                            substep_index
+                            == 0
+                        ):
+
+                            backtrack_formation_stable_count += (
+                                1
+                            )
+
+                    else:
+
+                        backtrack_formation_stable_count = (
+                            0
+                        )
+
+                    role_debug(
+                        "backtrack-formation",
+                        (
+                            "[BacktrackingFormation] "
+                            f"branch="
+                            f"{active_branch_id} "
+                            f"robots="
+                            f"{len(backtrack_chain_order)} "
+                            f"ready="
+                            f"{formation_ready} "
+                            f"stable="
+                            f"{backtrack_formation_stable_count}/"
+                            f"{BACKTRACK_FORMATION_STABLE_SCANS}"
+                        ),
+                    )
+
+                    # =========================================
+                    # 5. Formation 완료
+                    # → Pressure Push 준비
+                    # =========================================
+
+                    if (
+                        backtrack_formation_stable_count
+                        >=
+                        BACKTRACK_FORMATION_STABLE_SCANS
+                    ):
+
+                        prepare_backtracking_shepherd_push(
+                            backtrack_chain_order,
+                            robots_by_id,
+                            active_branch_id,
+                        )
+
+                        branch_states[
+                            active_branch_id
+                        ][
+                            "backtrack_shepherd_ids"
+                        ] = set(
+                            backtrack_chain_order
+                        )
+
+                        backtrack_reverse_stable_count = (
+                            0
+                        )
+
+                        anchor_motion_mode = (
+                            "PRESSURE_PUSH"
+                        )
+
+                        print(
+                            "[PressurePushStart] "
+                            f"branch="
+                            f"{active_branch_id} "
+                            f"trigger="
+                            f"{backtrack_trigger_reason} "
+                            f"shepherd_count="
+                            f"{len(backtrack_chain_order)}"
+                        )
+
+
+            elif (
+                anchor_motion_mode
+                == "PRESSURE_PUSH"
+            ):
+
+                # =============================================
+                # Pressure Push 동안 Anchor는 정지
+                # =============================================
+
+                stop_anchor(
+                    anchor
+                )
+
+                # =============================================
+                # Shepherd 횡단벽이 Junction 방향으로 이동
+                #
+                # NORMAL에게 별도 backtracking force는 주지 않음.
+                # NORMAL은 계속 SPH만 사용.
+                # =============================================
+
+                update_pressure_push(
                     observation,
                     backtrack_chain_order,
                     robots_by_id,
@@ -6867,108 +7437,37 @@ def main() -> None:
                     substep_dt,
                 )
 
-                # =============================================
-                # 위에서 실제 robot 위치가 이동했으므로
-                # formation 판정을 위해 observation 새로 생성
-                # =============================================
 
-                formation_observation = (
-                    LocalObservationBuilder.build(
-                        anchor,
-                        robots,
-                        anchor_lidar,
-                        anchor_yaw_deg,
-                    )
-                )
+            elif (
+                anchor_motion_mode
+                == "FLOW_BACKTRACK"
+            ):
 
                 # =============================================
-                # 2. 횡단 chain 완성 여부 확인
-                # =============================================
-
-                formation_ready = (
-                    backtracking_chain_ready(
-                        formation_observation,
-                        backtrack_chain_order,
-                    )
-                )
-
-                # =============================================
-                # 3. 일정 scan 동안 안정적으로 유지되는지 확인
-                # =============================================
-
-                if formation_ready:
-
-                    if (
-                        substep_index
-                        == 0
-                    ):
-
-                        backtrack_formation_stable_count += (
-                            1
-                        )
-
-                else:
-
-                    backtrack_formation_stable_count = (
-                        0
-                    )
-
-                role_debug(
-                    "backtrack-formation",
-                    (
-                        "[BacktrackingFormation] "
-                        f"branch="
-                        f"{active_branch_id} "
-                        f"robots="
-                        f"{len(backtrack_chain_order)} "
-                        f"ready="
-                        f"{formation_ready} "
-                        f"stable="
-                        f"{backtrack_formation_stable_count}/"
-                        f"{BACKTRACK_FORMATION_STABLE_SCANS}"
-                    ),
-                )
-
-                # =============================================
-                # 4. 횡단 Shepherd chain 완성
+                # Reverse flow가 이미 형성된 상태.
                 #
-                # 그 자리에서 Shepherd들을 고정하고
-                # Pressure Push 단계로 전환
+                # 현재 단계에서는 Shepherd wall이 계속
+                # Junction 방향으로 물리적으로 밀어
+                # SPH backflow를 유지한다.
+                #
+                # Anchor의 Junction 복귀 제어는
+                # 다음 단계에서 추가한다.
                 # =============================================
 
-                if (
-                    backtrack_formation_stable_count
-                    >=
-                    BACKTRACK_FORMATION_STABLE_SCANS
-                ):
+                stop_anchor(
+                    anchor
+                )
 
-                    lock_backtracking_shepherd_chain(
-                        backtrack_chain_order,
-                        robots_by_id,
-                        active_branch_id,
-                    )
+                update_pressure_push(
+                    observation,
+                    backtrack_chain_order,
+                    robots_by_id,
+                    anchor_yaw_deg,
+                    substep_dt,
+                )
 
-                    branch_states[
-                        active_branch_id
-                    ][
-                        "backtrack_shepherd_ids"
-                    ] = set(
-                        backtrack_chain_order
-                    )
 
-                    anchor_motion_mode = (
-                        "PRESSURE_PUSH"
-                    )
-
-                    print(
-                        "[PressurePushStart] "
-                        f"branch="
-                        f"{active_branch_id} "
-                        f"trigger="
-                        f"{backtrack_trigger_reason} "
-                        f"shepherd_count="
-                        f"{len(backtrack_chain_order)}"
-                    )
+            
             # =================================================
             # 6. SPH swarm motion
             # =================================================
@@ -7055,7 +7554,11 @@ def main() -> None:
 
                 if (
                     anchor_motion_mode
-                    == "BACKTRACK_FORM_SHEPHERD"
+                    in (
+                        "BACKTRACK_FORM_SHEPHERD",
+                        "PRESSURE_PUSH",
+                        "FLOW_BACKTRACK",
+                    )
                     and
                     robot.robot_id
                     in backtrack_formation_ids
@@ -7076,6 +7579,121 @@ def main() -> None:
                     robot,
                     substep_dt,
                 )
+
+
+
+
+            # =================================================
+            # 6.5. Pressure Push -> Flow Backtracking
+            #
+            # NORMAL robot들이 실제로 Junction 방향으로
+            # 역류하기 시작했는지 observed velocity로 확인.
+            #
+            # pressure threshold는 사용하지 않는다.
+            # =================================================
+
+            if (
+                anchor_motion_mode
+                == "PRESSURE_PUSH"
+            ):
+
+                # ---------------------------------------------
+                # SPH 이동이 끝난 뒤의 실제 velocity가 필요하므로
+                # observation을 새로 만든다.
+                # ---------------------------------------------
+
+                flow_observation = (
+                    LocalObservationBuilder.build(
+                        anchor,
+                        robots,
+                        anchor_lidar,
+                        anchor_yaw_deg,
+                    )
+                )
+
+                (
+                    reverse_flow_ready,
+                    reverse_eligible_count,
+                    reverse_count,
+                    reverse_ratio,
+                    mean_reverse_speed,
+                ) = (
+                    evaluate_normal_reverse_flow(
+                        flow_observation,
+                        robots_by_id,
+                        backtrack_chain_order,
+                        backtrack_required_width,
+                    )
+                )
+
+                # ---------------------------------------------
+                # stable count는 frame마다 한 번만 갱신
+                # ---------------------------------------------
+
+                if (
+                    substep_index
+                    == 0
+                ):
+
+                    if (
+                        reverse_flow_ready
+                    ):
+
+                        backtrack_reverse_stable_count += (
+                            1
+                        )
+
+                    else:
+
+                        backtrack_reverse_stable_count = (
+                            0
+                        )
+
+                    print(
+                        "[ReverseFlowCheck] "
+                        f"branch="
+                        f"{active_branch_id} "
+                        f"eligible="
+                        f"{reverse_eligible_count} "
+                        f"reverse="
+                        f"{reverse_count} "
+                        f"ratio="
+                        f"{reverse_ratio:.3f} "
+                        f"mean_reverse_speed="
+                        f"{mean_reverse_speed:.3f} "
+                        f"ready="
+                        f"{reverse_flow_ready} "
+                        f"stable="
+                        f"{backtrack_reverse_stable_count}/"
+                        f"{BACKTRACK_REVERSE_STABLE_SCANS}"
+                    )
+
+                # ---------------------------------------------
+                # 실제 reverse flow가 연속적으로 확인되면
+                # FLOW_BACKTRACK 상태로 전환
+                # ---------------------------------------------
+
+                if (
+                    backtrack_reverse_stable_count
+                    >=
+                    BACKTRACK_REVERSE_STABLE_SCANS
+                ):
+
+                    anchor_motion_mode = (
+                        "FLOW_BACKTRACK"
+                    )
+
+                    print(
+                        "[FlowBacktrackStart] "
+                        f"branch="
+                        f"{active_branch_id} "
+                        f"eligible="
+                        f"{reverse_eligible_count} "
+                        f"reverse="
+                        f"{reverse_count} "
+                        f"ratio="
+                        f"{reverse_ratio:.3f}"
+                    )
 
             # =================================================
             # 7. Initial Shepherd formation
@@ -7276,6 +7894,9 @@ def main() -> None:
                 backtrack_chain_order.clear()
 
                 backtrack_formation_stable_count = (
+                    0
+                )
+                backtrack_reverse_stable_count = (
                     0
                 )
 
