@@ -95,6 +95,7 @@ W_TAU_MIN_GRADIENT_THRESHOLD = 0.05
 ANCHOR_YAW_DEG = -90.0
 ANCHOR_FORWARD_SPEED = 18.0
 ANCHOR_CENTERING_SPEED = 18.0
+ANCHOR_BRANCH_ENTRY_MARGIN = 5.0
 ANCHOR_LATERAL_GAIN = 0.8
 ANCHOR_MAX_LATERAL_SPEED = 6.0
 ANCHOR_LOCAL_CENTER_GAIN = 2.0
@@ -2418,6 +2419,7 @@ def draw_robots(
     anchor: environment.Robot,
     lidar: AnchorLidar,
     junction_detected: bool,
+    anchor_yaw_degrees: float,
 ) -> None:
     robot_color = (220, 225, 230)
     display_radius = 2.0
@@ -2432,7 +2434,9 @@ def draw_robots(
     )):
         if not is_open or ray_index % open_ray_stride != 0:
             continue
-        radians = math.radians(ANCHOR_YAW_DEG + angle)
+        radians = math.radians(
+            anchor_yaw_degrees + angle
+        )
         endpoint = anchor.position + pygame.Vector2(
             math.cos(radians),
             math.sin(radians),
@@ -2919,7 +2923,7 @@ def main() -> None:
     pygame.init()
 
     pygame.display.set_caption(
-        "Half-Scale Map | Original SPH Base Ingress"
+        "Physical DFS | SPH Base Ingress"
     )
 
     screen = pygame.display.set_mode(
@@ -3167,7 +3171,7 @@ def main() -> None:
     )
 
     # 통신 링크 시각화 두께
-    environment.COMM_LINK_WIDTH = 1
+    environment.COMM_LINK_WIDTH = 1.5
 
     environment.COMM_BARRIER_START = (
         15.0
@@ -3281,12 +3285,43 @@ def main() -> None:
 
     first_branch_opened = False
 
-    
+    # =============================================
+    # Runtime Anchor heading / branch exploration
+    # =============================================
+
+    # 처음 시작할 때만 고정 초기 yaw를 사용하고,
+    # 이후에는 Branch 선택에 따라 runtime으로 갱신한다.
+    anchor_yaw_deg = (
+        ANCHOR_YAW_DEG
+    )
+
+    # 현재 Junction에서 Branch angle이 정의된 기준 heading.
+    # Branch B0/B1/B2는 이 heading 기준의 local angle이다.
+    junction_reference_yaw_deg: float | None = (
+        None
+    )
+
+    # ROOT_SETUP
+    # BRANCH_ENTRY
+    # BRANCH_EXPLORE
+    anchor_motion_mode = (
+        "ROOT_SETUP"
+    )
+
+    # Junction center에서 선택 Branch mouth를
+    # 지나가기 위한 local odometry.
+    anchor_branch_entry_target = (
+        0.0
+    )
+
+    anchor_branch_entry_traveled = (
+        0.0
+    )
 
     # initial scan
     anchor_lidar.scan(
         anchor.position,
-        ANCHOR_YAW_DEG,
+        anchor_yaw_deg,
     )
 
     paused = False
@@ -3427,7 +3462,7 @@ def main() -> None:
 
             anchor_lidar.scan(
                 anchor.position,
-                ANCHOR_YAW_DEG,
+                anchor_yaw_deg,
             )
 
             observation = (
@@ -3435,7 +3470,7 @@ def main() -> None:
                     anchor,
                     robots,
                     anchor_lidar,
-                    ANCHOR_YAW_DEG,
+                    anchor_yaw_deg,
                 )
             )
 
@@ -3540,7 +3575,7 @@ def main() -> None:
                     follow_corridor_locally(
                         anchor,
                         observation,
-                        ANCHOR_YAW_DEG,
+                        anchor_yaw_deg,
                         substep_dt,
                     )
 
@@ -3727,7 +3762,7 @@ def main() -> None:
                         anchor,
                         locked_center_target_local,
                         anchor_center_traveled_local,
-                        ANCHOR_YAW_DEG,
+                        anchor_yaw_deg,
                         substep_dt,
                     )
                 )
@@ -3778,9 +3813,14 @@ def main() -> None:
 
             else:
 
-                stop_anchor(
-                    anchor
-                )
+                if (
+                    anchor_motion_mode
+                    == "ROOT_SETUP"
+                ):
+
+                    stop_anchor(
+                        anchor
+                    )
 
             # =================================================
             # 5. Register Branch geometry
@@ -3804,6 +3844,16 @@ def main() -> None:
                         anchor_lidar
                     )
                 )
+                if confirmed_branches:
+
+                    junction_reference_yaw_deg = (
+                        anchor_yaw_deg
+                    )
+
+                    print(
+                        "[JunctionReferenceHeading] "
+                        f"yaw={junction_reference_yaw_deg:.2f}"
+                    )
 
                 branch_states = {
                     branch["id"]: {
@@ -3844,7 +3894,91 @@ def main() -> None:
                             in confirmed_branches
                         )
                     )
+            # =================================================
+            # 5.5. Independent Anchor Branch exploration
+            # =================================================
 
+            if (
+                anchor_motion_mode
+                == "BRANCH_ENTRY"
+            ):
+
+                # =============================================
+                # Junction 내부에서는 좌/우 wall range가
+                # 아직 Branch corridor wall을 의미하지 않을 수 있다.
+                #
+                # 따라서 선택 Branch의 heading으로
+                # straight local motion만 수행한다.
+                # =============================================
+
+                local_delta = (
+                    integrate_anchor_local_command(
+                        anchor,
+                        pygame.Vector2(
+                            ANCHOR_FORWARD_SPEED,
+                            0.0,
+                        ),
+                        anchor_yaw_deg,
+                        substep_dt,
+                    )
+                )
+
+                # Anchor-local odometry만 누적
+                anchor_branch_entry_traveled += (
+                    max(
+                        0.0,
+                        local_delta.x,
+                    )
+                )
+
+                role_debug(
+                    "anchor-branch-entry",
+                    (
+                        "[AnchorBranchEntry] "
+                        f"branch={active_branch_id} "
+                        f"travel="
+                        f"{anchor_branch_entry_traveled:.2f}/"
+                        f"{anchor_branch_entry_target:.2f}"
+                    ),
+                )
+
+                if (
+                    anchor_branch_entry_traveled
+                    >=
+                    anchor_branch_entry_target
+                ):
+
+                    anchor_motion_mode = (
+                        "BRANCH_EXPLORE"
+                    )
+
+                    print(
+                        "[AnchorBranchEntryComplete] "
+                        f"branch={active_branch_id} "
+                        f"travel="
+                        f"{anchor_branch_entry_traveled:.2f}"
+                    )
+
+
+            elif (
+                anchor_motion_mode
+                == "BRANCH_EXPLORE"
+            ):
+
+                # =============================================
+                # Branch corridor 내부.
+                #
+                # 이제 Anchor는 자신의 fresh LiDAR scan의
+                # left/right wall range만으로
+                # corridor center를 유지하며 전진한다.
+                # =============================================
+
+                follow_corridor_locally(
+                    anchor,
+                    observation,
+                    anchor_yaw_deg,
+                    substep_dt,
+                )
             # =================================================
             # 6. SPH swarm motion
             # =================================================
@@ -3952,7 +4086,7 @@ def main() -> None:
                         anchor,
                         robots,
                         anchor_lidar,
-                        ANCHOR_YAW_DEG,
+                        anchor_yaw_deg,
                     )
                 )
 
@@ -3987,7 +4121,7 @@ def main() -> None:
                         anchor,
                         robots,
                         anchor_lidar,
-                        ANCHOR_YAW_DEG,
+                        anchor_yaw_deg,
                     )
                 )
 
@@ -4054,7 +4188,90 @@ def main() -> None:
                     robots_by_id,
                 )
 
+                # =============================================
+                # Selected Branch local descriptor
+                # =============================================
+
+                active_branch = next(
+                    branch
+                    for branch
+                    in confirmed_branches
+                    if (
+                        branch["id"]
+                        == active_branch_id
+                    )
+                )
+
+                if (
+                    junction_reference_yaw_deg
+                    is None
+                ):
+
+                    raise RuntimeError(
+                        "Missing Junction reference heading."
+                    )
+
+                # =============================================
+                # Anchor heading:
+                #
+                # Junction에서 저장한 body heading
+                # +
+                # LiDAR로 검출된 Branch local bearing
+                #
+                # global branch direction 사용 없음.
+                # =============================================
+
+                relative_turn_deg = (
+                    active_branch[
+                        "center_angle"
+                    ]
+                )
+
+                anchor_yaw_deg = (
+                    normalize_angle(
+                        junction_reference_yaw_deg
+                        + relative_turn_deg
+                    )
+                )
+
+                # =============================================
+                # Junction center -> Branch entrance
+                #
+                # 절대좌표 target이 아니라
+                # local Branch descriptor의 거리만 사용한다.
+                # =============================================
+
+                anchor_branch_entry_target = (
+                    active_branch[
+                        "entrance_midpoint"
+                    ].length()
+                    + ANCHOR_BRANCH_ENTRY_MARGIN
+                )
+
+                anchor_branch_entry_traveled = (
+                    0.0
+                )
+
+                anchor_motion_mode = (
+                    "BRANCH_ENTRY"
+                )
+
+                stop_anchor(
+                    anchor
+                )
+
                 first_branch_opened = True
+
+                print(
+                    "[AnchorBranchStart] "
+                    f"branch={active_branch_id} "
+                    f"relative_turn="
+                    f"{relative_turn_deg:.2f} "
+                    f"runtime_yaw="
+                    f"{anchor_yaw_deg:.2f} "
+                    f"entry_target="
+                    f"{anchor_branch_entry_target:.2f}"
+                )
 
 
                 # 여기까지가 if anchor_locally_centered: 내부
@@ -4071,7 +4288,7 @@ def main() -> None:
 
         anchor_lidar.scan(
             anchor.position,
-            ANCHOR_YAW_DEG,
+            anchor_yaw_deg,
         )
 
         # =====================================================
@@ -4176,6 +4393,7 @@ def main() -> None:
             anchor,
             anchor_lidar,
             junction_detected,
+            anchor_yaw_deg,
         )
 
         draw_controls(
