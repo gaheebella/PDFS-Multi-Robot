@@ -27,8 +27,8 @@ REFERENCE_OUTER_BOUNDARY = (
     (524, 39),
     (524, 346),
     (302, 346),
-    (302, 460),
-    (208, 460),
+    (302, 500),
+    (208, 500),
     (208, 346),
     (78, 346),
     (78, 253),
@@ -3096,7 +3096,7 @@ def main() -> None:
     # Robot / SPH parameters
     # =====================================================
 
-    environment.ROBOT_COUNT = 550
+    environment.ROBOT_COUNT = 650
 
     environment.ROBOT_RADIUS = 0.8
 
@@ -3127,11 +3127,11 @@ def main() -> None:
     )
 
     environment.INITIAL_WALL_RESTITUTION = (
-        0.15
+        0.35
     )
 
     environment.PRESSURE_GAIN = (
-        280.0
+        350.0
     )
 
     environment.VISCOSITY_XI1 = (
@@ -3143,7 +3143,7 @@ def main() -> None:
     )
 
     environment.SPH_PRESSURE_FORCE_LIMIT = (
-        50.0
+        65.0
     )
 
     environment.SPH_VISCOSITY_FORCE_LIMIT = (
@@ -3151,11 +3151,11 @@ def main() -> None:
     )
 
     environment.MAX_ACCELERATION = (
-        60.0
+        75.0
     )
 
     environment.INITIAL_SAFE_MAX_SPEED = (
-        6.0
+        7.5
     )
 
     environment.INITIAL_JUNCTION_MAX_SPEED = (
