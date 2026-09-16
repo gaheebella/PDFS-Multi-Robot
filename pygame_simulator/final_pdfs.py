@@ -4430,7 +4430,6 @@ def backtracking_forward_wall_blockers(
         )
     }
 
-
 def detach_backtracking_shepherd_group_step(
     observation: LocalObservation,
     shepherd_ids: list[int],
@@ -4440,29 +4439,20 @@ def detach_backtracking_shepherd_group_step(
     ],
     return_yaw_deg: float,
     dt: float,
+    locked_direction: str | None,
 ) -> tuple[
     bool,
     set[int],
     str,
 ]:
     """
-    wall 때문에 forward PUSH가 불가능하면
-    captured Shepherd 전체를 SAME lateral delta로 이동시킨다.
+    Backtracking Shepherd 전체 topology를 유지한 채
+    wall contact에서 lateral 방향으로 분리한다.
 
-    같은 ID 유지.
-    재선발 없음.
-    개별 재배치 없음.
-    topology 변화 없음.
-
-    반환:
-        ready:
-            True이면 이제 다음 forward PUSH가 가능함.
-
-        blocked_ids:
-            현재 forward step을 막는 Shepherd IDs.
-
-        direction_name:
-            LEFT / RIGHT / NONE / BLOCKED
+    핵심:
+    - detach episode 시작 시 LEFT / RIGHT를 한 번만 선택
+    - 이후 blocker 구성이 바뀌어도 방향을 뒤집지 않음
+    - forward PUSH가 가능해질 때까지 같은 방향으로 이동
     """
 
     active_ids = [
@@ -4481,15 +4471,16 @@ def detach_backtracking_shepherd_group_step(
     ]
 
     if not active_ids:
+
         return (
-            False,
+            True,
             set(),
-            "BLOCKED",
+            "NONE",
         )
 
-    # =============================================
-    # 현재 위치에서 다음 forward PUSH가 가능한가?
-    # =============================================
+    # =====================================================
+    # 1. 현재 return 방향으로 바로 PUSH 가능한지 확인
+    # =====================================================
 
     blocked_ids = (
         backtracking_forward_wall_blockers(
@@ -4501,19 +4492,18 @@ def detach_backtracking_shepherd_group_step(
     )
 
     if not blocked_ids:
+
         return (
             True,
             set(),
-            "NONE",
+            locked_direction
+            if locked_direction is not None
+            else "NONE",
         )
 
-    # =============================================
-    # blocked Shepherd가 Anchor 기준 어느 쪽에 있는지
-    # relative position으로 확인.
-    #
-    # local y < 0 : LEFT
-    # local y > 0 : RIGHT
-    # =============================================
+    # =====================================================
+    # 2. Anchor-local Shepherd 위치
+    # =====================================================
 
     local_position_by_id = {
         robot_id: local_position
@@ -4524,156 +4514,189 @@ def detach_backtracking_shepherd_group_step(
         )
     }
 
-    blocker_local_y = [
-        local_position_by_id[
-            robot_id
-        ].y
-        for robot_id in blocked_ids
-        if robot_id
-        in local_position_by_id
-    ]
+    (
+        left_range,
+        right_range,
+    ) = extract_lateral_wall_ranges(
+        observation.lidar_scan
+    )
 
-    if blocker_local_y:
+    contact_radius = max(
+        WALL_CONTACT_RADIUS,
+        environment.ROBOT_RADIUS,
+    )
 
-        mean_blocker_y = (
-            sum(blocker_local_y)
-            / len(blocker_local_y)
+    # =====================================================
+    # 3. rigid Shepherd 전체가 LEFT / RIGHT로
+    #    얼마나 이동할 여유가 있는지 계산
+    #
+    # Anchor-local:
+    #   y < 0 : LEFT
+    #   y > 0 : RIGHT
+    # =====================================================
+
+    left_rooms: list[float] = []
+    right_rooms: list[float] = []
+
+    for robot_id in active_ids:
+
+        local_position = (
+            local_position_by_id.get(
+                robot_id
+            )
+        )
+
+        if local_position is None:
+            continue
+
+        left_room = (
+            local_position.y
+            + left_range
+            - contact_radius
+        )
+
+        right_room = (
+            right_range
+            - local_position.y
+            - contact_radius
+        )
+
+        left_rooms.append(
+            left_room
+        )
+
+        right_rooms.append(
+            right_room
+        )
+
+    minimum_left_room = (
+        min(left_rooms)
+        if left_rooms
+        else 0.0
+    )
+
+    minimum_right_room = (
+        min(right_rooms)
+        if right_rooms
+        else 0.0
+    )
+
+    # =====================================================
+    # 4. 방향 선택
+    #
+    # 이미 direction이 lock되어 있으면 절대 다시 선택하지 않음.
+    # =====================================================
+
+    if (
+        locked_direction
+        in (
+            "LEFT",
+            "RIGHT",
+        )
+    ):
+
+        chosen_direction = (
+            locked_direction
         )
 
     else:
 
-        mean_blocker_y = 0.0
+        if (
+            minimum_left_room
+            >
+            minimum_right_room
+        ):
 
-    # LEFT 벽에 걸린 robot들이면 RIGHT으로,
-    # RIGHT 벽에 걸렸으면 LEFT로.
-    if mean_blocker_y < 0.0:
+            chosen_direction = (
+                "LEFT"
+            )
 
-        preferred_sign = +1.0
-        preferred_name = "RIGHT"
-
-    elif mean_blocker_y > 0.0:
-
-        preferred_sign = -1.0
-        preferred_name = "LEFT"
-
-    else:
-
-        # 정확히 중앙으로 판단되면 LiDAR wall clearance 사용.
-        (
-            left_range,
-            right_range,
-        ) = extract_lateral_wall_ranges(
-            observation.lidar_scan
-        )
-
-        if left_range < right_range:
-            preferred_sign = +1.0
-            preferred_name = "RIGHT"
         else:
-            preferred_sign = -1.0
-            preferred_name = "LEFT"
+
+            chosen_direction = (
+                "RIGHT"
+            )
+
+    lateral_sign = (
+        -1.0
+        if chosen_direction == "LEFT"
+        else +1.0
+    )
+
+    # =====================================================
+    # 5. 이번 substep lateral displacement
+    # =====================================================
 
     detach_speed = (
         BACKTRACK_WALL_DETACH_SPEED_RATIO
         * environment.INITIAL_SAFE_MAX_SPEED
     )
 
-    # =============================================
-    # 우선 벽 반대쪽 방향 시도.
-    # 그 방향 자체가 wall 때문에 불가능하면
-    # 반대 방향도 한 번 확인.
-    # =============================================
-
-    candidate_directions = [
-        (
-            preferred_sign,
-            preferred_name,
-        ),
-        (
-            -preferred_sign,
-            (
-                "LEFT"
-                if preferred_name == "RIGHT"
-                else "RIGHT"
-            ),
-        ),
-    ]
-
-    chosen_delta: pygame.Vector2 | None = (
-        None
+    local_detach_delta = (
+        pygame.Vector2(
+            0.0,
+            lateral_sign
+            * detach_speed
+            * dt,
+        )
     )
 
-    chosen_name = "BLOCKED"
+    world_detach_delta = (
+        anchor_local_to_world(
+            local_detach_delta,
+            return_yaw_deg,
+        )
+    )
 
-    for (
-        lateral_sign,
-        direction_name,
-    ) in candidate_directions:
+    # =====================================================
+    # 6. topology 전체가 같은 delta로 움직일 수 있는지 검사
+    # =====================================================
 
-        local_detach_delta = (
-            pygame.Vector2(
-                0.0,
-                lateral_sign
-                * detach_speed
-                * dt,
-            )
+    group_can_move = all(
+        physical_is_walkable(
+            robots_by_id[
+                robot_id
+            ].position
+            + world_detach_delta,
+            robots_by_id[
+                robot_id
+            ].radius,
         )
 
-        world_detach_delta = (
-            anchor_local_to_world(
-                local_detach_delta,
-                return_yaw_deg,
-            )
+        for robot_id
+        in active_ids
+    )
+
+    if not group_can_move:
+
+        role_debug(
+            "backtrack-detach-no-room",
+            (
+                "[BacktrackDetachNoRoom] "
+                f"direction={chosen_direction} "
+                f"blocked_ids="
+                f"{sorted(blocked_ids)} "
+                f"left_room="
+                f"{minimum_left_room:.3f} "
+                f"right_room="
+                f"{minimum_right_room:.3f}"
+            ),
         )
-
-        group_can_move = all(
-            physical_is_walkable(
-                robots_by_id[
-                    robot_id
-                ].position
-                + world_detach_delta,
-                robots_by_id[
-                    robot_id
-                ].radius,
-            )
-            for robot_id
-            in active_ids
-        )
-
-        if group_can_move:
-
-            chosen_delta = (
-                world_detach_delta
-            )
-
-            chosen_name = (
-                direction_name
-            )
-
-            break
-
-    if chosen_delta is None:
 
         return (
             False,
             blocked_ids,
-            "BLOCKED",
+            chosen_direction,
         )
 
-    # =============================================
-    # 핵심:
-    # 모든 Shepherd에 정확히 SAME delta.
+    # =====================================================
+    # 7. Shepherd 전체에 SAME lateral delta 적용
     #
-    # 따라서:
-    #
-    # (pi + delta) - (pj + delta)
-    # = pi - pj
-    #
-    # capture topology 그대로 유지.
-    # =============================================
+    # capture topology 유지.
+    # =====================================================
 
-    detach_velocity = (
-        chosen_delta
+    realized_velocity = (
+        world_detach_delta
         / max(
             dt,
             environment.EPSILON,
@@ -4688,24 +4711,28 @@ def detach_backtracking_shepherd_group_step(
             ]
         )
 
+        old_position = (
+            robot.position.copy()
+        )
+
         robot.previous_position.update(
-            robot.position
+            old_position
         )
 
         robot.position += (
-            chosen_delta
+            world_detach_delta
         )
 
         robot.velocity.update(
-            detach_velocity
+            realized_velocity
         )
 
         robot.observed_velocity.update(
-            detach_velocity
+            realized_velocity
         )
 
         robot.commanded_velocity.update(
-            detach_velocity
+            realized_velocity
         )
 
         robot.acceleration.update(
@@ -4713,23 +4740,47 @@ def detach_backtracking_shepherd_group_step(
             0.0,
         )
 
-    print(
-        "[BacktrackWallDetach] "
-        f"blocked_ids="
-        f"{sorted(blocked_ids)} "
-        f"direction={chosen_name} "
-        f"count={len(active_ids)} "
-        f"delta="
-        f"{chosen_delta.length():.4f}"
+    # =====================================================
+    # 8. lateral 이동 후 다시 forward PUSH 가능 여부 검사
+    # =====================================================
+
+    remaining_blocked_ids = (
+        backtracking_forward_wall_blockers(
+            active_ids,
+            robots_by_id,
+            return_yaw_deg,
+            dt,
+        )
+    )
+
+    detach_ready = (
+        len(
+            remaining_blocked_ids
+        )
+        == 0
+    )
+
+    role_debug(
+        "backtrack-wall-detach",
+        (
+            "[BacktrackWallDetach] "
+            f"blocked_ids="
+            f"{sorted(remaining_blocked_ids)} "
+            f"direction="
+            f"{chosen_direction} "
+            f"count="
+            f"{len(active_ids)} "
+            f"delta="
+            f"{world_detach_delta.length():.4f} "
+            f"ready={detach_ready}"
+        ),
     )
 
     return (
-        False,
-        blocked_ids,
-        chosen_name,
+        detach_ready,
+        remaining_blocked_ids,
+        chosen_direction,
     )
-
-
 def update_pressure_push(
     observation: LocalObservation,
     shepherd_ids: list[int],
@@ -7543,7 +7594,7 @@ def main() -> None:
 
     # 로봇 수 증가
     environment.ROBOT_COUNT = (
-        750
+        800
     )
 
     environment.ROBOT_RADIUS = (
@@ -7843,6 +7894,12 @@ def main() -> None:
     #   WALL_DETACH -> FLOW_BACKTRACK
     backtrack_wall_detach_resume_mode = (
         "PRESSURE_PUSH"
+    )
+
+    # 한 번 선택한 wall-detach 방향은
+# 해당 detach episode가 끝날 때까지 유지한다.
+    backtrack_wall_detach_direction: str | None = (
+        None
     )
 
     return_junction_entrance_reached = (
@@ -9171,13 +9228,37 @@ def main() -> None:
                         robots_by_id,
                         backtrack_push_yaw_deg,
                         substep_dt,
+                        backtrack_wall_detach_direction,
                     )
                 )
+
+                # detach episode의 첫 방향을 저장.
+                # 이후 같은 BACKTRACK_WALL_DETACH 동안 계속 유지.
+                if (
+                    backtrack_wall_detach_direction
+                    is None
+                    and
+                    detach_direction
+                    in (
+                        "LEFT",
+                        "RIGHT",
+                    )
+                ):
+
+                    backtrack_wall_detach_direction = (
+                        detach_direction
+                    )
 
                 if detach_ready:
 
                     next_mode = (
                         backtrack_wall_detach_resume_mode
+                    )
+
+                    # detach episode 종료.
+                    # 다음 wall contact에서는 다시 방향을 새로 선택할 수 있다.
+                    backtrack_wall_detach_direction = (
+                        None
                     )
 
                     anchor_motion_mode = (
@@ -9253,9 +9334,12 @@ def main() -> None:
                         "PRESSURE_PUSH"
                     )
 
-                    # detach 중에는 reverse-flow stable count 초기화
                     backtrack_reverse_stable_count = (
                         0
+                    )
+
+                    backtrack_wall_detach_direction = (
+                        None
                     )
 
                     anchor_motion_mode = (
@@ -9535,9 +9619,14 @@ def main() -> None:
                                 anchor
                             )
 
-                            # detach 완료 후 다시 FLOW_BACKTRACK으로 복귀
                             backtrack_wall_detach_resume_mode = (
                                 "FLOW_BACKTRACK"
+                            )
+
+                            # 새로운 detach episode이므로
+                            # 방향 lock 초기화
+                            backtrack_wall_detach_direction = (
+                                None
                             )
 
                             anchor_motion_mode = (
