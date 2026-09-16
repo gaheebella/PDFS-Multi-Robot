@@ -7513,9 +7513,7 @@ COLORS = {
 WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
 
-# 화면에 그리는 Normal robot과 벽의 두께를 물리 충돌 판정에도
-# 반영한다.  따라서 robot 원의 외곽이 벽의 안쪽 면에 접촉하는
-# 위치에서 멈추며, 화면상 벽을 뚫고 보이지 않는다.
+
 ROBOT_DRAW_RADIUS = 2
 WALL_DRAW_WIDTH = 2
 WALL_CONTACT_RADIUS = (
@@ -8360,7 +8358,7 @@ def main() -> None:
 
     # 로봇 수 증가
     environment.ROBOT_COUNT = (
-        800
+        200
     )
 
     environment.ROBOT_RADIUS = (
