@@ -3327,6 +3327,70 @@ def update_junction_broadcast_receivers(
     return received_ids
 
 
+def update_backtrack_event_broadcast_receivers(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> set[int]:
+    """
+    Anchor가 DEAD_END 또는 MARKER를 확인했을 때
+    BACKTRACK_REQUIRED message를 직접 받을 수 있는
+    주변 NORMAL robot ID를 반환한다.
+
+    communication은 기존 environment.COMM_RANGE를 그대로 사용한다.
+
+    여기서는 seed를 아직 정하지 않는다.
+    이 message를 수신한 NORMAL 중에서
+    이후 find_backtracking_seed()가 Hop0 seed를 선택한다.
+    """
+
+    received_ids: set[int] = set()
+
+    for (
+        robot_id,
+        local_position,
+    ) in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+
+        # Anchor 자신 제외
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        # 주변 NORMAL에게만 broadcast
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # 기존 공통 communication range 사용
+        if (
+            local_position.length()
+            >
+            environment.COMM_RANGE
+        ):
+            continue
+
+        received_ids.add(
+            robot_id
+        )
+
+    return received_ids
+
+
 def branch_mouth_is_fully_covered(
     branch: dict,
     robot_local_positions: list[
@@ -4204,6 +4268,7 @@ def find_backtracking_seed(
         int,
         environment.Robot,
     ],
+    received_ids: set[int],
 ) -> int | None:
 
     candidates: list[
@@ -4236,6 +4301,13 @@ def find_backtracking_seed(
         if (
             robot.role
             != "NORMAL"
+        ):
+            continue
+        # BACKTRACK_REQUIRED broadcast를
+        # 실제로 수신한 NORMAL만 Hop0 seed 후보.
+        if (
+            robot_id
+            not in received_ids
         ):
             continue
 
@@ -7903,6 +7975,16 @@ def main() -> None:
         str | None
     ) = None
 
+    # DEAD_END / MARKER 이후
+    # Anchor의 BACKTRACK_REQUIRED broadcast를
+    # 한 번이라도 직접 받은 NORMAL robot IDs.
+    backtrack_event_message_received_ids: set[int] = (
+        set()
+    )
+    backtrack_event_valid = (
+    False
+    )
+
     # Pressure Push가 시작된 순간의 탐색 heading.
     #
     # Anchor가 FLOW_BACKTRACK에서 180도 회전하더라도
@@ -8923,13 +9005,28 @@ def main() -> None:
                     backtrack_trigger_reason = (
                         "MARKER"
                     )
+
                     backtrack_event_valid = (
                         True
                     )
 
+                    # =============================================
+                    # 새로운 Backtracking terminal event
+                    # → 이전 broadcast receiver 기록 초기화
+                    # =============================================
+
+                    backtrack_event_message_received_ids.clear()
 
                     dead_end_stable_count = (
                         0
+                    )
+
+                    print(
+                        "[AnchorBroadcast] "
+                        "command=BACKTRACK_REQUIRED "
+                        "event=MARKER "
+                        f"branch={active_branch_id} "
+                        "active=True"
                     )
 
                     anchor_motion_mode = (
@@ -9001,8 +9098,21 @@ def main() -> None:
                             backtrack_trigger_reason = (
                                 "DEAD_END"
                             )
+
                             backtrack_event_valid = (
                                 True
+                            )
+
+                            # 새로운 terminal event이므로
+                            # 이전 receiver 기록 제거
+                            backtrack_event_message_received_ids.clear()
+
+                            print(
+                                "[AnchorBroadcast] "
+                                "command=BACKTRACK_REQUIRED "
+                                "event=DEAD_END "
+                                f"branch={active_branch_id} "
+                                "active=True"
                             )
 
                             anchor_motion_mode = (
@@ -9190,6 +9300,44 @@ def main() -> None:
                     # Parent Junction 복귀 전까지 절대 재선정하지 않는다.
                     # =====================================================
 
+                    # =====================================================
+                    # Anchor BACKTRACK_REQUIRED broadcast
+                    #
+                    # DEAD_END / MARKER가 발생한 뒤,
+                    # Anchor와 직접 communication 가능한 주변 NORMAL들이
+                    # terminal-event message를 수신한다.
+                    #
+                    # 한 번 수신한 ID는 이 backtracking episode 동안 유지.
+                    # =====================================================
+
+                    received_now = (
+                        update_backtrack_event_broadcast_receivers(
+                            observation,
+                            robots_by_id,
+                        )
+                    )
+
+                    newly_received = (
+                        received_now
+                        -
+                        backtrack_event_message_received_ids
+                    )
+
+                    if newly_received:
+
+                        backtrack_event_message_received_ids.update(
+                            newly_received
+                        )
+
+                        print(
+                            "[BacktrackBroadcastReceived] "
+                            f"branch={active_branch_id} "
+                            f"event={backtrack_trigger_reason} "
+                            f"new={sorted(newly_received)} "
+                            f"total="
+                            f"{len(backtrack_event_message_received_ids)}"
+                        )
+
                     if not backtrack_formation_ids:
 
                         # =============================================
@@ -9202,6 +9350,7 @@ def main() -> None:
                                 find_backtracking_seed(
                                     observation,
                                     robots_by_id,
+                                    backtrack_event_message_received_ids,
                                 )
                             )
 
