@@ -4760,8 +4760,37 @@ def relay_backtracking_shepherd_command(
             robot.role = "SHEPHERD"
             robot.role_branch = branch_id
             robot.shepherd_mode = "FORM"
-            robot.role_frozen = False
-            robot.role_frozen_position = None
+
+            # Hop0/1/2 topology가 완성된 바로 그 위치를 유지
+            robot.role_frozen = True
+            robot.role_frozen_position = (
+                robot.position.copy()
+            )
+
+            robot.velocity.update(
+                0.0,
+                0.0,
+            )
+
+            robot.acceleration.update(
+                0.0,
+                0.0,
+            )
+
+            robot.filtered_acceleration.update(
+                0.0,
+                0.0,
+            )
+
+            robot.commanded_velocity.update(
+                0.0,
+                0.0,
+            )
+
+            robot.observed_velocity.update(
+                0.0,
+                0.0,
+            )
 
             if left_wall_range is not None:
                 robot.shepherd_left_wall_range = float(left_wall_range)
@@ -8052,6 +8081,10 @@ def main() -> None:
         []
     )
 
+    backtrack_formation_stable_count = 0
+
+    backtrack_candidate_ids: set[int] = set()
+
     backtrack_formation_stable_count = (
         0
     )
@@ -9408,22 +9441,64 @@ def main() -> None:
 
                                 backtrack_seed_id = None
 
-                            if not cohort_ids:
-
-                                backtrack_seed_id = None
-
                             else:
+
+                                # =============================================
+                                # Hop0 / Hop1 / Hop2가 모두 연결된 순간
+                                # Backtracking Shepherd topology 확정
+                                #
+                                # robot 수 / GRID_SPACING 기준은 사용하지 않는다.
+                                # COMM_RANGE 기반 hop topology만 사용.
+                                # =============================================
+
+                                topology_ready = (
+                                    len(hop_layers) >= 3
+                                    and bool(hop_layers[0])
+                                    and bool(hop_layers[1])
+                                    and bool(hop_layers[2])
+                                )
+                                
+
+                                role_debug(
+                                    "backtrack-topology-ready",
+                                    (
+                                        "[BacktrackingTopologyReady] "
+                                        f"branch={active_branch_id} "
+                                        f"seed={backtrack_seed_id} "
+                                        f"hop_counts={hop_counts} "
+                                        f"cohort={len(cohort_ids)} "
+                                        f"ready={topology_ready}"
+                                    ),
+                                )
+
+                                if topology_ready:
+
+                                    formation_ready = (
+                                        start_backtracking_shepherd_formation(
+                                            observation,
+                                            set(cohort_ids),
+                                            robots_by_id,
+                                            backtrack_seed_id,
+                                            active_branch_id,
+                                            backtrack_event_valid,
+                                        )
+                                    )
+
+                                    if formation_ready:
+
+                                        captured_ids = sorted(
+                                            cohort_ids
+                                        )
+
+                                        # 여기 아래 기존
+                                        # Shepherd membership LOCK 코드 그대로
 
                                 # =============================================
                                 # 3. 아직 Shepherd로 바꾸지 않고
                                 #    Anchor 뒤쪽 swarm이 충분히 모였는지 확인
                                 # =============================================
 
-                                required_count = (
-                                    required_backtracking_crowd_count(
-                                        backtrack_required_width
-                                    )
-                                )
+                                
 
                                 hop0_ready = (
                                     len(hop_layers) >= 1
@@ -9440,40 +9515,30 @@ def main() -> None:
                                     and len(hop_layers[2]) > 0
                                 )
 
-                                crowd_ready = (
-                                    hop0_ready
-                                    and hop1_ready
-                                    and hop2_ready
-                                    and len(cohort_ids) >= required_count
-                                )
+                                ttopology_ready = (
+                                len(hop_layers) >= 3
+                                and len(hop_layers[0]) > 0
+                                and len(hop_layers[1]) > 0
+                                and len(hop_layers[2]) > 0
+                            )
 
-                                role_debug(
-                                    "backtrack-crowd-ready",
-                                    (
-                                        "[BacktrackingCrowdCheck] "
-                                        f"branch={active_branch_id} "
-                                        f"seed={backtrack_seed_id} "
-                                        f"hop_counts={hop_counts} "
-                                        f"cohort={len(cohort_ids)} "
-                                        f"required={required_count} "
-                                        f"ready={crowd_ready}"
-                                    ),
-                                )
+                            if topology_ready:
 
-                                if crowd_ready:
+                                formation_ids = set(
+                                    cohort_ids
+                                )
 
                                     # =========================================
                                     # 충분히 밀집된 순간에만
                                     # 실제 Backtracking Shepherd 확정
                                     # =========================================
 
-                                    formation_ids = (
-                                        select_backtracking_formation_cohort(
-                                            observation,
-                                            set(cohort_ids),
-                                            backtrack_seed_id,
-                                            required_count,
-                                        )
+                                if topology_ready:
+
+                                    # Hop0 / Hop1 / Hop2가 최초 연결된 순간의
+                                    # cohort 전체를 그대로 Backtracking Shepherd로 capture.
+                                    formation_ids = set(
+                                        cohort_ids
                                     )
 
                                     formation_ready = (
