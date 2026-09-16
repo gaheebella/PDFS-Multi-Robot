@@ -34,7 +34,7 @@ import single_junction_sph_dfs_environment as environment
 
 # Keep the complete map (geometry, LiDAR ranges, and motion distances) at
 # 80% of its previous size while preserving its current screen center.
-MAP_SIZE_RATIO = 0.576
+MAP_SIZE_RATIO = 0.72
 BASE_MAP_SCALE = 0.4
 MAP_SCALE = BASE_MAP_SCALE * MAP_SIZE_RATIO
 REFERENCE_MAP_SCALE = 0.5
@@ -342,6 +342,12 @@ BACKTRACK_FLOW_EVAL_HOPS = 3.0
 
 # Initial Shepherd formation
 ENTRANCE_CAPTURE_MARGIN = 2.0 * SIMULATION_LENGTH_SCALE
+
+# Branch entrance보다 Junction 쪽에서
+# 얼마나 일찍 Initial Shepherd로 인정할지
+ENTRANCE_DEPTH_CAPTURE_MARGIN = (
+    5.0 * SIMULATION_LENGTH_SCALE
+)
 
 INITIAL_SHEPHERD_HOPS = 2
 
@@ -3292,9 +3298,134 @@ def robot_is_at_branch_entrance(
         depth
         >= -(
             radius
-            + ENTRANCE_CAPTURE_MARGIN
+            + ENTRANCE_DEPTH_CAPTURE_MARGIN
         )
     )
+
+def robot_has_direct_anchor_los(
+    robot_id: int,
+    observation: LocalObservation,
+) -> bool:
+    """
+    해당 robot이 현재 Anchor를 직접 볼 수 있는지 검사한다.
+
+    사용:
+        - Anchor-relative robot position
+        - Anchor LiDAR wall range
+
+    global map position은 사용하지 않는다.
+    """
+
+    local_position = next(
+        (
+            position
+            for rid, position
+            in zip(
+                observation.robot_ids,
+                observation.relative_positions,
+            )
+            if rid == robot_id
+        ),
+        None,
+    )
+
+    if local_position is None:
+        return False
+
+    distance = (
+        local_position.length()
+    )
+
+    if (
+        distance
+        <= environment.EPSILON
+    ):
+        return False
+
+    # Anchor 기준 robot bearing
+    bearing_deg = math.degrees(
+        math.atan2(
+            local_position.y,
+            local_position.x,
+        )
+    )
+
+    # 해당 방향에서 Anchor LiDAR가 본
+    # 가장 가까운 wall까지 거리
+    wall_range = (
+        lidar_range_at_local_angle(
+            observation.lidar_scan,
+            bearing_deg,
+        )
+    )
+
+    # robot보다 먼저 wall이 있으면
+    # Anchor ↔ robot LOS가 막힌 것.
+    visible = (
+        distance
+        <= wall_range
+        + environment.ROBOT_RADIUS
+    )
+
+    return visible
+
+
+def update_junction_broadcast_receivers(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> set[int]:
+    """
+    Anchor의 JUNCTION_CONFIRMED broadcast를
+    직접 받을 수 있는 NORMAL robot ID 반환.
+
+    여기서는 direct communication range만 검사한다.
+    실제 Shepherd가 될 때 LOS는 별도로 검사한다.
+    """
+
+    received_ids: set[int] = set()
+
+    for (
+        robot_id,
+        local_position,
+    ) in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+
+        # Anchor 자신 제외
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # Anchor와 직접 communication 가능한가?
+        if (
+            local_position.length()
+            > environment.COMM_RANGE
+        ):
+            continue
+
+        received_ids.add(
+            robot_id
+        )
+
+    return received_ids
 
 
 def branch_mouth_is_fully_covered(
@@ -3549,20 +3680,24 @@ def collect_initial_shepherd_hop_region(
 
     # =============================================
     # Hop 0:
-    # Branch에서 가장 깊이 들어간 front layer.
+    # Branch entrance에 가장 가까운 첫 Shepherd layer
     # =============================================
 
     if not depth_by_id:
         return set(), [set()]
-
-    max_depth = max(depth_by_id.values())
-    front_layer_depth_margin = environment.GRID_SPACING
+    entrance_layer_depth = (
+        environment.GRID_SPACING
+    )
 
     seed_ids = {
         robot_id
         for robot_id, depth
         in depth_by_id.items()
-        if depth >= max_depth - front_layer_depth_margin
+        if (
+            0.0
+            <= depth
+            <= entrance_layer_depth
+        )
     }
 
     layers: list[
@@ -3647,13 +3782,13 @@ def collect_initial_shepherd_hop_region(
                     ]
                 )
 
-                # 다음 hop은 entrance 방향으로 이어져야 한다.
-                # SPH 불규칙성에 따른 작은 depth 역전만 허용한다.
+                # 다음 hop은 Branch 안쪽으로 이어져야 한다.
+                # candidate가 source보다 지나치게 entrance 쪽이면 제외.
                 if (
                     candidate_depth
-                    >
+                    <
                     source_depth
-                    + depth_tolerance
+                    - depth_tolerance
                 ):
                     continue
 
@@ -3669,10 +3804,139 @@ def collect_initial_shepherd_hop_region(
             next_layer
         )
 
+    hop_region_ids = set().union(
+    *layers
+    )
+
     return (
-        set(depth_by_id),
+        hop_region_ids,
         layers,
     )
+
+
+def shepherd_hop_layer_is_fully_covered(
+    observation: LocalObservation,
+    branch: dict,
+    layer_ids: set[int],
+) -> tuple[bool, float]:
+
+    if not layer_ids:
+        return False, float("inf")
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    entrance_midpoint = (
+        branch["entrance_midpoint"]
+    )
+
+    tangent = (
+        branch["entrance_tangent"]
+    ).normalize()
+
+    entrance_width = (
+        branch["entrance_b"]
+        - branch["entrance_a"]
+    ).length()
+
+    half_width = (
+        0.5 * entrance_width
+    )
+
+    coverage_half_span = max(
+        environment.ROBOT_RADIUS,
+        0.5 * environment.GRID_SPACING,
+    )
+
+    intervals = []
+
+    for robot_id in layer_ids:
+
+        position = (
+            local_position_by_id.get(
+                robot_id
+            )
+        )
+
+        if position is None:
+            continue
+
+        lateral = (
+            position
+            - entrance_midpoint
+        ).dot(
+            tangent
+        )
+
+        # midpoint 기준 좌표를
+        # [0, entrance_width] 좌표로 변환
+        center = (
+            lateral
+            + half_width
+        )
+
+        left = max(
+            0.0,
+            center - coverage_half_span,
+        )
+
+        right = min(
+            entrance_width,
+            center + coverage_half_span,
+        )
+
+        if right >= left:
+            intervals.append(
+                (left, right)
+            )
+
+    if not intervals:
+        return False, entrance_width
+
+    intervals.sort()
+
+    covered_until = 0.0
+    max_gap = 0.0
+
+    for left, right in intervals:
+
+        if left > covered_until:
+            max_gap = max(
+                max_gap,
+                left - covered_until,
+            )
+
+        covered_until = max(
+            covered_until,
+            right,
+        )
+
+    if covered_until < entrance_width:
+
+        max_gap = max(
+            max_gap,
+            entrance_width
+            - covered_until,
+        )
+
+    gap_tolerance = (
+        1.5
+        * environment.GRID_SPACING
+    )
+
+    covered = (
+        max_gap
+        <= gap_tolerance
+    )
+
+    return covered, max_gap
+
 
 def form_initial_junction_shepherd_boundaries(
     observation: LocalObservation,
@@ -3682,6 +3946,7 @@ def form_initial_junction_shepherd_boundaries(
     ],
     branches: list[dict],
     branch_states: dict,
+    junction_message_received_ids: set[int],
 ) -> bool:
 
     """
@@ -3753,20 +4018,52 @@ def form_initial_junction_shepherd_boundaries(
             ):
                 continue
 
+            
             robot = (
                 robots_by_id[
                     robot_id
                 ]
             )
 
-            # NORMAL 또는
-            # 현재 Branch의 아직 freeze되지 않은
-            # Initial Shepherd만 검사
+            # =================================================
+            # NORMAL robot이 처음 Shepherd가 되려면
+            #
+            # 1. Anchor의 Junction broadcast를 받았어야 하고
+            # 2. 현재 Anchor와 direct LOS가 있어야 한다.
+            #
+            # 이미 이 Branch의 Shepherd가 된 robot은
+            # 다시 이 조건을 검사하지 않는다.
+            # =================================================
+
             if (
                 robot.role
-                != "NORMAL"
+                == "NORMAL"
             ):
 
+                # ---------------------------------------------
+                # ③ Junction message를 받은 robot인가?
+                # ---------------------------------------------
+
+                if (
+                    robot_id
+                    not in junction_message_received_ids
+                ):
+                    continue
+
+                # ---------------------------------------------
+                # ④ robot ↔ Anchor direct visibility가 있는가?
+                # ---------------------------------------------
+
+                if not robot_has_direct_anchor_los(
+                    robot_id,
+                    observation,
+                ):
+                    continue
+
+            else:
+
+                # 기존에 이미 이 Branch의 Initial Shepherd라면
+                # membership 유지.
                 if not (
                     robot.role
                     == "SHEPHERD"
@@ -3777,7 +4074,46 @@ def form_initial_junction_shepherd_boundaries(
                     not robot.role_frozen
                 ):
                     continue
+             # =================================================
+            # DEBUG: Initial Shepherd candidate
+            # =================================================
 
+            entrance_midpoint = branch["entrance_midpoint"]
+            axis = branch["branch_axis"].normalize()
+            tangent = branch["entrance_tangent"].normalize()
+
+            offset = local_position - entrance_midpoint
+
+            depth = offset.dot(axis)
+            lateral = offset.dot(tangent)
+
+            entrance_width = (
+                branch["entrance_b"]
+                - branch["entrance_a"]
+            ).length()
+
+            half_width = 0.5 * entrance_width
+
+            if robot.role == "NORMAL":
+                print(
+                    "[InitialShepherdCandidateDebug] "
+                    f"id={robot_id} "
+                    f"branch={branch_id} "
+                    f"depth={depth:.2f} "
+                    f"lateral={lateral:.2f} "
+                    f"limit="
+                    f"{half_width + environment.ROBOT_RADIUS + ENTRANCE_CAPTURE_MARGIN:.2f} "
+                    f"received="
+                    f"{robot_id in junction_message_received_ids} "
+                    f"los="
+                    f"{robot_has_direct_anchor_los(robot_id, observation)}"
+                )
+
+
+            # =================================================
+            # ⑤ 실제 Branch entrance에 들어온 robot인가?
+            # =================================================
+            
             if not robot_is_at_branch_entrance(
                 local_position,
                 branch,
@@ -3787,6 +4123,7 @@ def form_initial_junction_shepherd_boundaries(
             current_ids.add(
                 robot_id
             )
+            
                     # =================================================
         # 현재 Branch 후보들 중
         # entrance에서 시작되는 3-hop topology 계산
@@ -3887,20 +4224,74 @@ def form_initial_junction_shepherd_boundaries(
         )
 
         # =================================================
-        # Hop 2까지 Shepherd topology가 형성됐는지
+        # Hop 0, Hop 1, Hop 2 각각
+        # Branch 폭 전체가 채워졌는지 검사
         # =================================================
+
+        hop_layer_ready = []
+        hop_layer_max_gaps = []
+
+        for hop_index in range(
+            INITIAL_SHEPHERD_HOPS + 1
+        ):
+
+            if hop_index >= len(hop_layers):
+
+                hop_layer_ready.append(
+                    False
+                )
+
+                hop_layer_max_gaps.append(
+                    float("inf")
+                )
+
+                continue
+
+            (
+                layer_ready,
+                layer_max_gap,
+            ) = shepherd_hop_layer_is_fully_covered(
+                observation,
+                branch,
+                hop_layers[
+                    hop_index
+                ],
+            )
+
+            hop_layer_ready.append(
+                layer_ready
+            )
+
+            hop_layer_max_gaps.append(
+                layer_max_gap
+            )
+
+
+        # =================================================
+        # Branch entrance 기준 3-hop topology가
+        # 모두 실제 robot으로 채워졌는지 확인
+        #
+        # INITIAL_SHEPHERD_HOPS = 2이면:
+        #   Hop 0
+        #   Hop 1
+        #   Hop 2
+        # 총 3개 layer가 필요하다.
+        # =================================================
+
+        required_layer_count = (
+            INITIAL_SHEPHERD_HOPS
+            + 1
+        )
 
         required_hop_ready = (
             len(hop_layers)
-            >
-            INITIAL_SHEPHERD_HOPS
+            >= required_layer_count
             and
-            len(
-                hop_layers[
-                    INITIAL_SHEPHERD_HOPS
-                ]
+            all(
+                len(hop_layers[hop_index]) > 0
+                for hop_index
+                in range(required_layer_count)
             )
-            > 0
         )
 
         # =================================================
@@ -3911,7 +4302,7 @@ def form_initial_junction_shepherd_boundaries(
         # =================================================
 
         sealed = (
-             mouth_sealed
+            required_hop_ready
         )
 
         hop_counts = [
@@ -3944,14 +4335,125 @@ def form_initial_junction_shepherd_boundaries(
         # Shepherd들만 즉시 고정
         # =================================================
 
-        for robot_id in state["initial_shepherd_ids"]:
-            robot = robots_by_id[robot_id]
+        # =================================================
+        # 2-hop full coverage 완료
+        #
+        # 지금 이 순간 Branch entrance부터 안쪽에 있는
+        # 모든 NORMAL / SHEPHERD robot을
+        # 해당 Branch SHEPHERD로 확정하고 freeze
+        # =================================================
+
+        entrance_midpoint = (
+            branch["entrance_midpoint"]
+        )
+
+        axis = (
+            branch["branch_axis"]
+        ).normalize()
+
+        tangent = (
+            branch["entrance_tangent"]
+        ).normalize()
+
+        entrance_width = (
+            branch["entrance_b"]
+            - branch["entrance_a"]
+        ).length()
+
+        half_width = (
+            0.5 * entrance_width
+        )
+
+        frozen_ids = set()
+
+        for (
+            robot_id,
+            local_position,
+        ) in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        ):
+
+            # Anchor 제외
+            if (
+                robot_id
+                == observation.lidar_robot_id
+            ):
+                continue
+
+            robot = (
+                robots_by_id[
+                    robot_id
+                ]
+            )
+
+            if robot.role not in (
+                "NORMAL",
+                "SHEPHERD",
+            ):
+                continue
+
+            offset = (
+                local_position
+                - entrance_midpoint
+            )
+
+            depth = (
+                offset.dot(
+                    axis
+                )
+            )
+
+            lateral = (
+                offset.dot(
+                    tangent
+                )
+            )
+
+            # 실제 Branch entrance 이후인가?
+            if depth < 0.0:
+                continue
+
+            # 실제 Branch 폭 안인가?
+            if (
+                abs(lateral)
+                >
+                (
+                    half_width
+                    + environment.ROBOT_RADIUS
+                )
+            ):
+                continue
 
             freeze_role_robot(
                 robot,
                 "SHEPHERD",
                 branch_id,
             )
+
+            frozen_ids.add(
+                robot_id
+            )
+
+
+        state[
+            "initial_shepherd_ids"
+        ] = set(
+            frozen_ids
+        )
+
+        state[
+            "initial_sealed"
+        ] = True
+
+        print(
+            "[InitialShepherdBoundaryLocked] "
+            f"branch={branch_id} "
+            f"count={len(frozen_ids)} "
+            f"ids={sorted(frozen_ids)} "
+            f"hop_ready={hop_layer_ready} "
+            f"hop_gaps={hop_layer_max_gaps}"
+        )
 
         state[
             "initial_sealed"
@@ -8358,7 +8860,7 @@ def main() -> None:
 
     # 로봇 수 증가
     environment.ROBOT_COUNT = (
-        200
+        650
     )
 
     environment.ROBOT_RADIUS = (
@@ -8389,10 +8891,13 @@ def main() -> None:
         environment.SMOOTHING_LENGTH
     )
 
+    REFERENCE_DENSITY = 0.065
+
+    # 이 값은 reference density 계산에는 더 이상 사용하지 않는다.
+    # 다른 spacing 관련 로직이 사용할 수 있으므로 삭제하지 않음
     environment.REFERENCE_EQUILIBRIUM_SPACING = (
         5.0 * SIMULATION_LENGTH_SCALE
     )
-
     # 벽 충돌 후 더 강하게 반사
     environment.INITIAL_WALL_RESTITUTION = (
         0.20
@@ -8400,7 +8905,7 @@ def main() -> None:
 
     # SPH pressure 증가
     environment.PRESSURE_GAIN = (
-        500.0 * SIMULATION_LENGTH_SCALE**2
+        750.0 * SIMULATION_LENGTH_SCALE**2
     )
 
     environment.VISCOSITY_XI1 = (
@@ -8467,9 +8972,20 @@ def main() -> None:
 
     (
         robots,
-        reference_density,
+        spacing_based_reference_density,
         color_reference_density,
     ) = environment.initialize_simulation()
+
+    # HydroSwarm rho_0를 직접 지정
+    reference_density = REFERENCE_DENSITY
+
+    print(
+        "[SPHReferenceDensity] "
+        f"spacing_based="
+        f"{spacing_based_reference_density:.6f} "
+        f"effective="
+        f"{reference_density:.6f}"
+    )
 
     # =====================================================
     # Anchor initialization
@@ -8550,6 +9066,23 @@ def main() -> None:
 
     initial_shepherds_ready = (
         False
+    )
+
+    # =====================================================
+    # Initial Junction broadcast runtime state
+    # =====================================================
+
+    # Junction이 확정된 뒤
+    # Initial Shepherd formation이 끝날 때까지
+    # Anchor가 Junction message를 broadcast한다.
+    junction_broadcast_active = (
+        False
+    )
+
+    # JUNCTION_CONFIRMED message를
+    # 한 번이라도 직접 수신한 robot IDs.
+    junction_message_received_ids: set[int] = (
+        set()
     )
 
     markers_ready = (
@@ -8731,9 +9264,7 @@ def main() -> None:
         0
     )
 
-    # 코너를 돈 뒤 새 Shepherd를 모집하는 중인지
-    backtrack_recruit_from_corner = False
-
+   
     # 새 corridor에 제대로 들어왔는지 연속 확인
     backtrack_corner_exit_stable_count = 0
 
@@ -8918,6 +9449,41 @@ def main() -> None:
                     anchor_yaw_deg,
                 )
             )
+            # =================================================
+            # Junction message broadcast / reception
+            # =================================================
+
+            if (
+                junction_broadcast_active
+                and
+                not initial_shepherds_ready
+            ):
+
+                received_now = (
+                    update_junction_broadcast_receivers(
+                        observation,
+                        robots_by_id,
+                    )
+                )
+
+                newly_received = (
+                    received_now
+                    - junction_message_received_ids
+                )
+
+                junction_message_received_ids.update(
+                    received_now
+                )
+
+                if newly_received:
+
+                    print(
+                        "[JunctionMessageReceived] "
+                        f"new_ids="
+                        f"{sorted(newly_received)} "
+                        f"total="
+                        f"{len(junction_message_received_ids)}"
+                    )
 
             # =================================================
             # 1. Anchor approaches Junction
@@ -9046,8 +9612,25 @@ def main() -> None:
                         True
                     )
 
+                    # =============================================
+                    # Junction confirmed
+                    # → Anchor starts broadcast
+                    # =============================================
+
+                    junction_broadcast_active = (
+                        True
+                    )
+
+                    junction_message_received_ids.clear()
+
                     print(
                         "[JunctionConfirmed]"
+                    )
+
+                    print(
+                        "[AnchorBroadcast] "
+                        "command=JUNCTION_CONFIRMED "
+                        "active=True"
                     )
 
             # =================================================
@@ -9834,215 +10417,223 @@ def main() -> None:
                             "without active branch."
                         )
 
-                    # Anchor 뒤 COMM_RANGE 안 NORMAL crowd가 required를
-                    # 처음 만족한 순간의 topology를 그대로 capture한다.
-                    # 코너 RELEASE 전까지 membership은 다시 선정하지 않는다.
+                    #=====================================================                  
+                    # Backtracking Shepherd recruitment
+                    #
+                    # Terminal event:
+                    #   DEAD_END or MARKER
+                    #
+                    # Hop 0:
+                    #   Anchor에 가장 가까운 NORMAL seed
+                    #
+                    # Hop 1:
+                    #   seed와 직접 COMM_RANGE 이웃
+                    #
+                    # Hop 2:
+                    #   Hop 1과 직접 COMM_RANGE 이웃
+                    #
+                    # 한 번 capture한 cohort는
+                    # Parent Junction 복귀 전까지 절대 재선정하지 않는다.
+                    # =====================================================
+
                     if not backtrack_formation_ids:
 
-                        captured_ids: list[int] = []
+                        # =============================================
+                        # 1. Hop 0 seed 선정
+                        # =============================================
 
-                        # =====================================================
-                        # DEAD_END:
-                        # LiDAR wall WL~WR 전체에 1-hop layer가 찰 때까지 기다림
-                        # =====================================================
+                        if backtrack_seed_id is None:
 
-                        if (
-                            backtrack_trigger_reason
-                            == "DEAD_END"
-                        ):
-
-                            (
-                                wall_ready,
-                                wall_robot_ids,
-                                wall_width,
-                                max_gap,
-                            ) = (
-                                detect_complete_dead_end_wall_layer(
+                            backtrack_seed_id = (
+                                find_backtracking_seed(
                                     observation,
                                     robots_by_id,
                                 )
                             )
 
+                        # 아직 Anchor 근처에 seed가 될 NORMAL이 없음.
+                        # Anchor는 정지하고 NORMAL swarm은 SPH로 계속 이동.
+                        if backtrack_seed_id is None:
+
                             role_debug(
-                                "dead-end-wall-layer",
+                                "backtrack-seed-wait",
                                 (
-                                    "[DeadEndWallLayer] "
-                                    f"width={wall_width:.2f} "
-                                    f"robots={len(wall_robot_ids)} "
-                                    f"max_gap={max_gap:.3f} "
-                                    f"ready={wall_ready}"
+                                    "[BacktrackingSeedWait] "
+                                    f"branch={active_branch_id} "
+                                    f"reason={backtrack_trigger_reason} "
+                                    "seed=None"
                                 ),
                             )
 
-                            # 아직 WL~WR 전체가 안 찼으면
-                            # Anchor는 계속 정지.
-                            # NORMAL은 SPH로 계속 벽 쪽에 쌓임.
-                            if not wall_ready:
-
-                                captured_ids = []
-
-                            else:
-
-                                # 중요:
-                                # 개수만큼 자르지 않는다.
-                                # 실제 wall 1-hop layer 전체를 Shepherd로 사용.
-                                captured_ids = sorted(
-                                    wall_robot_ids
-                                )
-
-                        # =====================================================
-                        # MARKER는 기존 모집 방식 유지
-                        # =====================================================
-
                         else:
 
-                            anchor_nearby_ids = (
-                                get_anchor_nearby_backtracking_normals(
+                            # =============================================
+                            # 2. Seed 기준 Hop 0 / 1 / 2 수집
+                            # =============================================
+
+                            (
+                                cohort_ids,
+                                hop_layers,
+                            ) = (
+                                collect_backtracking_seed_one_two_hop(
                                     observation,
                                     robots_by_id,
+                                    backtrack_seed_id,
                                 )
                             )
 
-                            backtrack_required_count = (
-                                required_backtracking_crowd_count(
-                                    backtrack_required_width
-                                )
+                            hop_counts = [
+                                len(layer)
+                                for layer in hop_layers
+                            ]
+
+                            role_debug(
+                                "backtrack-seed-hop",
+                                (
+                                    "[BacktrackingSeedHop] "
+                                    f"branch={active_branch_id} "
+                                    f"seed={backtrack_seed_id} "
+                                    f"hop_counts={hop_counts} "
+                                    f"cohort={len(cohort_ids)}"
+                                ),
                             )
 
-                            if (
-                                len(anchor_nearby_ids)
-                                >= backtrack_required_count
-                            ):
+                            # seed가 사라졌거나 더 이상 유효하지 않으면
+                            # 다음 frame에 다시 seed를 선정.
+                            if not cohort_ids:
 
-                                local_position_by_id = {
-                                    robot_id: local_position
-
-                                    for (
-                                        robot_id,
-                                        local_position,
-                                    )
-
-                                    in zip(
-                                        observation.robot_ids,
-                                        observation.relative_positions,
-                                    )
-                                }
-
-                                captured_ids = sorted(
-                                    anchor_nearby_ids,
-                                    key=lambda robot_id:
-                                    local_position_by_id[
-                                        robot_id
-                                    ].length(),
-                                )[
-                                    :backtrack_required_count
-                                ]
-
-                        # =====================================================
-                        # C. Shepherd cohort 확보 완료
-                        # =====================================================
-
-                        if captured_ids:
-
-                            backtrack_formation_ids = set(
-                                captured_ids
-                            )
-
-                            # 기존 변수명은 유지하지만
-                            # line formation order가 아니라
-                            # same-cohort ID container로 사용.
-                            backtrack_chain_order = list(
-                                captured_ids
-                            )
-
-                            # =================================================
-                            # 위치 이동 없음.
-                            # 이미 dead-end wall이 만든 자연스러운 대형 그대로
-                            # NORMAL -> SHEPHERD + PUSH.
-                            # =================================================
-
-                            activate_backtracking_shepherds_in_place(
-                                captured_ids,
-                                robots_by_id,
-                                active_branch_id,
-                            )
-
-                            branch_states[
-                                active_branch_id
-                            ][
-                                "backtrack_shepherd_ids"
-                            ] = set(
-                                captured_ids
-                            )
-
-                            # =================================================
-                            # Return direction
-                            # =================================================
-
-                            if backtrack_recruit_from_corner:
-
-                                backtrack_push_yaw_deg = (
-                                    anchor_yaw_deg
-                                )
-
-                                push_source = (
-                                    "AFTER_CORNER"
-                                )
+                                backtrack_seed_id = None
 
                             else:
 
-                                # Dead-end를 보고 있던 방향의 정확히 반대가
-                                # Junction return direction.
-                                backtrack_push_yaw_deg = (
-                                    normalize_angle(
-                                        anchor_yaw_deg
-                                        + 180.0
+                                # =============================================
+                                # 3. Hop 0~2 전체를 Shepherd formation으로 확정
+                                #
+                                # 여기서 required_count로 잘라내지 않는다.
+                                # 0/1/2 hop에 포함된 NORMAL 전체가 Shepherd.
+                                # =============================================
+
+                                formation_ready = (
+                                    start_backtracking_shepherd_formation(
+                                        observation,
+                                        set(cohort_ids),
+                                        robots_by_id,
+                                        backtrack_seed_id,
+                                        active_branch_id,
+                                        backtrack_event_valid,
                                     )
                                 )
 
-                                push_source = (
-                                    "TERMINAL_EVENT"
-                                )
+                                if formation_ready:
 
-                            anchor_yaw_deg = (
-                                backtrack_push_yaw_deg
-                            )
+                                    captured_ids = sorted(
+                                        cohort_ids
+                                    )
 
-                            backtrack_recruit_from_corner = (
-                                False
-                            )
+                                    # =========================================
+                                    # 4. 같은 cohort를 즉시 PUSH mode로 전환
+                                    # =========================================
 
-                            backtrack_reverse_stable_count = (
-                                0
-                            )
+                                    push_ready = (
+                                        prepare_backtracking_shepherd_push(
+                                            observation,
+                                            captured_ids,
+                                            robots_by_id,
+                                            backtrack_seed_id,
+                                            active_branch_id,
+                                        )
+                                    )
 
-                            # 기존 wall / robot 관통 방지 로직 유지.
-                            backtrack_wall_detach_resume_mode = (
-                                "PRESSURE_PUSH"
-                            )
+                                    if not push_ready:
 
-                            anchor_motion_mode = (
-                                "BACKTRACK_WALL_DETACH"
-                            )
+                                        # FORM relay 일부만 성공한 비정상 상황이면
+                                        # 다시 NORMAL로 복구하고 재시도.
+                                        release_shepherd_group(
+                                            set(cohort_ids),
+                                            robots_by_id,
+                                        )
 
-                            print(
-                                "[BacktrackingTopologyCaptured] "
-                                f"branch={active_branch_id} "
-                                f"capture_source={capture_source} "
-                                f"hops="
-                                f"{BACKTRACK_DEAD_END_WALL_HOPS} "
-                                f"hop_counts={hop_counts} "
-                                f"required="
-                                f"{backtrack_required_count} "
-                                f"captured="
-                                f"{len(captured_ids)} "
-                                f"ids={captured_ids} "
-                                "return_yaw="
-                                f"{backtrack_push_yaw_deg:.2f} "
-                                f"source={push_source} "
-                                "position_jump=0 "
-                                "reformation=False"
-                            )
+                                        backtrack_seed_id = None
+
+                                    else:
+
+                                        # =====================================
+                                        # 5. Shepherd membership LOCK
+                                        #
+                                        # 이 시점 이후에는
+                                        # seed / hop / cohort 재선정 금지.
+                                        # =====================================
+
+                                        backtrack_formation_ids = set(
+                                            captured_ids
+                                        )
+
+                                        # 기존 변수명을 유지하지만
+                                        # 더 이상 line order가 아니라
+                                        # locked Shepherd cohort ID container.
+                                        backtrack_chain_order = list(
+                                            captured_ids
+                                        )
+
+                                        branch_states[
+                                            active_branch_id
+                                        ][
+                                            "backtrack_shepherd_ids"
+                                        ] = set(
+                                            captured_ids
+                                        )
+
+                                        backtrack_required_count = (
+                                            len(captured_ids)
+                                        )
+
+                                        # =====================================
+                                        # 6. Junction return direction
+                                        #
+                                        # Terminal event를 바라보고 있던
+                                        # Anchor heading의 정확히 반대 방향.
+                                        # =====================================
+
+                                        backtrack_push_yaw_deg = (
+                                            normalize_angle(
+                                                anchor_yaw_deg
+                                                + 180.0
+                                            )
+                                        )
+
+                                        anchor_yaw_deg = (
+                                            backtrack_push_yaw_deg
+                                        )
+
+                                        backtrack_reverse_stable_count = (
+                                            0
+                                        )
+
+                                        # =====================================
+                                        # 7. 기존 collision / wall recovery 유지
+                                        # =====================================
+
+                                        backtrack_wall_detach_resume_mode = (
+                                            "PRESSURE_PUSH"
+                                        )
+
+                                        anchor_motion_mode = (
+                                            "BACKTRACK_WALL_DETACH"
+                                        )
+
+                                        print(
+                                            "[BacktrackingTopologyCaptured] "
+                                            f"branch={active_branch_id} "
+                                            f"reason={backtrack_trigger_reason} "
+                                            f"seed={backtrack_seed_id} "
+                                            f"hop_counts={hop_counts} "
+                                            f"captured={len(captured_ids)} "
+                                            f"ids={captured_ids} "
+                                            f"return_yaw="
+                                            f"{backtrack_push_yaw_deg:.2f} "
+                                            "topology_locked=True "
+                                            "reformation=False"
+                                        )
 
             elif (
                 anchor_motion_mode
@@ -10671,150 +11262,6 @@ def main() -> None:
                             f"same_shepherd_count="
                             f"{len(backtrack_formation_ids)} "
                             "recruit=False"
-                        )
-
-                # =====================================================
-                # 이전 Shepherd는 모두 NORMAL.
-                #
-                # Anchor만 LiDAR free gap을 따라
-                # 코너를 회전하여 새 corridor로 들어간다.
-                # =====================================================
-
-                target_gap_angle = (
-                    find_branch_free_gap(
-                        observation.lidar_scan
-                    )
-                )
-
-                if (
-                    target_gap_angle
-                    is None
-                ):
-
-                    stop_anchor(
-                        anchor
-                    )
-
-                    backtrack_corner_exit_stable_count = (
-                        0
-                    )
-
-                    role_debug(
-                        "backtrack-corner-gap-wait",
-                        (
-                            "[BacktrackCornerTurnWait] "
-                            f"branch={active_branch_id} "
-                            "reason=NO_FREE_GAP"
-                        ),
-                    )
-
-                else:
-
-                    (
-                        anchor_yaw_deg,
-                        _corner_delta,
-                    ) = (
-                        move_anchor_through_free_gap(
-                            anchor,
-                            observation.lidar_scan,
-                            anchor_yaw_deg,
-                            target_gap_angle,
-                            substep_dt,
-                        )
-                    )
-
-                    corridor_reacquired = (
-                        backtrack_corridor_reacquired(
-                            observation.lidar_scan,
-                            target_gap_angle,
-                        )
-                    )
-
-                    if (
-                        substep_index
-                        == 0
-                    ):
-
-                        if corridor_reacquired:
-
-                            backtrack_corner_exit_stable_count += (
-                                1
-                            )
-
-                        else:
-
-                            backtrack_corner_exit_stable_count = (
-                                0
-                            )
-
-                        print(
-                            "[BacktrackCornerTurn] "
-                            f"branch={active_branch_id} "
-                            "corner_index="
-                            f"{backtrack_corner_count} "
-                            "gap_angle="
-                            f"{target_gap_angle:.2f} "
-                            f"aligned={corridor_reacquired} "
-                            "stable="
-                            f"{backtrack_corner_exit_stable_count}/"
-                            f"{BACKTRACK_CORNER_EXIT_STABLE_SCANS}"
-                        )
-
-                    # =================================================
-                    # 새로운 straight corridor 진입 완료
-                    # → Anchor 정지
-                    # → 주변 NORMAL 다시 모집
-                    # =================================================
-
-                    if (
-                        backtrack_corner_exit_stable_count
-                        >=
-                        BACKTRACK_CORNER_EXIT_STABLE_SCANS
-                    ):
-
-                        stop_anchor(
-                            anchor
-                        )
-
-                        backtrack_required_width = (
-                            estimate_current_corridor_width(
-                                observation.lidar_scan
-                            )
-                        )
-
-                        backtrack_seed_id = (
-                            None
-                        )
-
-                        backtrack_required_count = (
-                            0
-                        )
-
-                        backtrack_recruit_from_corner = (
-                            True
-                        )
-
-                        backtrack_corner_exit_stable_count = (
-                            0
-                        )
-
-                        # 새 straight corridor를 기준으로
-                        # Junction entrance detector도 다시 학습.
-                        reset_junction_entrance_detector(
-                            anchor_lidar
-                        )
-
-                        anchor_motion_mode = (
-                            "BACKTRACK_WAIT_SHEPHERD"
-                        )
-
-                        print(
-                            "[BacktrackCornerExit] "
-                            f"branch={active_branch_id} "
-                            "corner_index="
-                            f"{backtrack_corner_count} "
-                            "corridor_width="
-                            f"{backtrack_required_width:.2f}"
                         )
 
 
@@ -12270,8 +12717,21 @@ def main() -> None:
                         robots_by_id,
                         confirmed_branches,
                         branch_states,
+                        junction_message_received_ids,
                     )
                 )
+                if initial_shepherds_ready:
+
+                    junction_broadcast_active = (
+                        False
+                    )
+
+                    print(
+                        "[AnchorBroadcast] "
+                        "command=JUNCTION_CONFIRMED "
+                        "active=False "
+                        "reason=INITIAL_SHEPHERDS_READY"
+                    )
 
                 if initial_shepherds_ready:
 
