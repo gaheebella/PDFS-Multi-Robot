@@ -349,9 +349,12 @@ ENTRANCE_DEPTH_CAPTURE_MARGIN = (
     5.0 * SIMULATION_LENGTH_SCALE
 )
 
-INITIAL_SHEPHERD_HOPS = 2
+INITIAL_SHEPHERD_HOPS = 3
 
-INITIAL_SHEPHERD_SEED_DEPTH_RATIO = 1.5
+# Branch 안으로 가장 멀리 팽창한 front edge를
+# 한 개의 seed layer로 묶을 depth band.
+# staggered arrangement를 고려해 약 1.5 row 사용.
+INITIAL_SHEPHERD_FRONT_BAND_ROWS = 1.5
 
 INITIAL_SHEPHERD_HOP_DEPTH_TOLERANCE_RATIO = 0.5
 
@@ -3611,12 +3614,11 @@ def collect_initial_shepherd_hop_region(
 ]:
 
     """
-    Branch 내부의 가장 깊은 Shepherd를 Hop 0으로 잡고,
-    Branch entrance 방향으로 communication hop을 센다.
+    Branch entrance 바로 안쪽의 Shepherd를 Hop 0으로 잡고,
+    Branch 내부 방향으로 communication hop을 확장한다.
 
-    2-hop 존재 여부는 freeze trigger로만 사용한다.
-    Branch 내부에 들어온 candidate robot들은 모두 Shepherd membership을
-    유지한다.
+    Hop 0, Hop 1, Hop 2의 3-layer topology를
+    Initial Shepherd formation의 기준으로 사용한다.
     """
 
     local_position_by_id = {
@@ -3643,6 +3645,12 @@ def collect_initial_shepherd_hop_region(
     depth_tolerance = (
         INITIAL_SHEPHERD_HOP_DEPTH_TOLERANCE_RATIO
         * environment.GRID_SPACING
+    )
+    # Branch mouth 바로 앞쪽에 걸쳐 있는 robot도
+    # Hop 0 후보로 인정하기 위한 최소 depth
+    min_hop_depth = -(
+        environment.ROBOT_RADIUS
+        + ENTRANCE_DEPTH_CAPTURE_MARGIN
     )
 
     # =============================================
@@ -3672,8 +3680,10 @@ def collect_initial_shepherd_hop_region(
             axis
         )
 
-        # Branch entrance 안쪽 robot만 hop topology에 사용한다.
-        if depth < 0.0:
+    
+        # Branch mouth를 걸치고 있는 Shepherd까지
+        # Hop topology에 포함한다.
+        if depth < min_hop_depth:
             continue
 
         depth_by_id[robot_id] = depth
@@ -3686,7 +3696,8 @@ def collect_initial_shepherd_hop_region(
     if not depth_by_id:
         return set(), [set()]
     entrance_layer_depth = (
-        environment.GRID_SPACING
+        INITIAL_SHEPHERD_SEED_DEPTH_RATIO
+        * environment.GRID_SPACING
     )
 
     seed_ids = {
@@ -3694,7 +3705,7 @@ def collect_initial_shepherd_hop_region(
         for robot_id, depth
         in depth_by_id.items()
         if (
-            0.0
+            min_hop_depth
             <= depth
             <= entrance_layer_depth
         )
@@ -4124,21 +4135,7 @@ def form_initial_junction_shepherd_boundaries(
                 robot_id
             )
             
-                    # =================================================
-        # 현재 Branch 후보들 중
-        # entrance에서 시작되는 3-hop topology 계산
-        # =================================================
-
-        (
-            hop_region_ids,
-            hop_layers,
-        ) = (
-            collect_initial_shepherd_hop_region(
-                observation,
-                branch,
-                current_ids,
-            )
-        )
+        
 
         previous_ids = set(
             state[
@@ -4183,14 +4180,13 @@ def form_initial_junction_shepherd_boundaries(
             print(
                 "[InitialShepherdAssigned] "
                 f"branch={branch_id} "
-                f"new="
-                f"{sorted(newly_assigned)} "
-                f"current="
-                f"{len(current_ids)}"
+                f"new={sorted(newly_assigned)} "
+                f"current={len(current_ids)}"
             )
 
+
         # =================================================
-        # 현재 Shepherd 위치
+        # 1. 현재 Initial Shepherd 위치
         # =================================================
 
         shepherd_positions = [
@@ -4205,77 +4201,42 @@ def form_initial_junction_shepherd_boundaries(
             in local_position_by_id
         ]
 
-        # =================================================
-        # entrance coverage 검사
-        # =================================================
 
         # =================================================
-        # entrance 폭이 실제로 막혔는지 검사
+        # 2. Branch mouth 전체가 실제로 막혔는지 검사
+        #
+        # 입구 폭 전체에 큰 gap이 없어야 한다.
         # =================================================
 
-        (
-            mouth_sealed,
-            max_gap,
-        ) = (
-            branch_mouth_is_fully_covered(
-                branch,
-                shepherd_positions,
-            )
+        _, max_gap = branch_mouth_is_fully_covered(
+            branch,
+            shepherd_positions,
         )
 
+
         # =================================================
-        # Hop 0, Hop 1, Hop 2 각각
-        # Branch 폭 전체가 채워졌는지 검사
+        # 3. Branch entrance에서 시작하는
+        #    Hop0 -> Hop1 -> Hop2 topology 계산
         # =================================================
 
-        hop_layer_ready = []
-        hop_layer_max_gaps = []
-
-        for hop_index in range(
-            INITIAL_SHEPHERD_HOPS + 1
-        ):
-
-            if hop_index >= len(hop_layers):
-
-                hop_layer_ready.append(
-                    False
-                )
-
-                hop_layer_max_gaps.append(
-                    float("inf")
-                )
-
-                continue
-
-            (
-                layer_ready,
-                layer_max_gap,
-            ) = shepherd_hop_layer_is_fully_covered(
+        hop_region_ids, hop_layers =  collect_initial_shepherd_hop_region(
                 observation,
                 branch,
-                hop_layers[
-                    hop_index
-                ],
+                shepherd_ids,
             )
-
-            hop_layer_ready.append(
-                layer_ready
-            )
-
-            hop_layer_max_gaps.append(
-                layer_max_gap
-            )
+        
 
 
         # =================================================
-        # Branch entrance 기준 3-hop topology가
-        # 모두 실제 robot으로 채워졌는지 확인
+        # 4. 필요한 3개 layer가 모두 존재하는가?
         #
-        # INITIAL_SHEPHERD_HOPS = 2이면:
-        #   Hop 0
-        #   Hop 1
-        #   Hop 2
-        # 총 3개 layer가 필요하다.
+        # INITIAL_SHEPHERD_HOPS = 2
+        #
+        # Hop0
+        # Hop1
+        # Hop2
+        #
+        # 총 3개 layer
         # =================================================
 
         required_layer_count = (
@@ -4286,30 +4247,50 @@ def form_initial_junction_shepherd_boundaries(
         required_hop_ready = (
             len(hop_layers)
             >= required_layer_count
+
             and
+
             all(
-                len(hop_layers[hop_index]) > 0
+                len(
+                    hop_layers[
+                        hop_index
+                    ]
+                )
+                > 0
+
                 for hop_index
-                in range(required_layer_count)
+                in range(
+                    required_layer_count
+                )
             )
         )
 
-        # =================================================
-        # 최종 완료 조건
-        #
-        # Branch 최전방 Hop 0에서 entrance 쪽으로 필요한 hop 수가
-        # 연결되면, 해당 Branch Shepherd 전체를 고정한다.
-        # =================================================
-
-        sealed = (
-            required_hop_ready
-        )
 
         hop_counts = [
             len(layer)
             for layer
             in hop_layers
         ]
+
+
+        # =================================================
+        # 5. Initial Shepherd formation 완료 조건
+        #
+        # Branch mouth 전체 coverage는 요구하지 않는다.
+        #
+        # Hop 0
+        # Hop 1
+        # Hop 2
+        #
+        # 3-hop topology가 형성되는 순간
+        # 해당 Branch의 Initial Shepherd formation 완료.
+        # =================================================
+
+        sealed = (
+
+            required_hop_ready
+        )
+
 
         role_debug(
             f"initial-shepherd-{branch_id}",
@@ -4318,68 +4299,34 @@ def form_initial_junction_shepherd_boundaries(
                 f"branch={branch_id} "
                 f"shepherds={len(shepherd_ids)} "
                 f"hop_counts={hop_counts} "
-                f"mouth_sealed={mouth_sealed} "
-                f"required_hop_ready={required_hop_ready} "
+           
+                f"required_hop_ready="
+                f"{required_hop_ready} "
                 f"max_gap={max_gap:.3f} "
                 f"sealed={sealed}"
             ),
         )
 
-        # 아직 부족하면 freeze하지 않음.
-        # 다음 frame에도 SPH 팽창 계속.
+
+        # =================================================
+        # 아직 입구 봉쇄 + 3-hop이 완성되지 않았으면
+        # 계속 SPH로 formation
+        # =================================================
+
         if not sealed:
             continue
 
-        # =================================================
-        # 지금 이 순간 entrance를 막고 있는
-        # Shepherd들만 즉시 고정
-        # =================================================
 
         # =================================================
-        # 2-hop full coverage 완료
-        #
-        # 지금 이 순간 Branch entrance부터 안쪽에 있는
-        # 모든 NORMAL / SHEPHERD robot을
-        # 해당 Branch SHEPHERD로 확정하고 freeze
+        # 6. 완료 순간
+        #    현재 Initial Shepherd 전체 즉시 freeze
         # =================================================
 
-        entrance_midpoint = (
-            branch["entrance_midpoint"]
+        frozen_ids = set(
+            shepherd_ids
         )
 
-        axis = (
-            branch["branch_axis"]
-        ).normalize()
-
-        tangent = (
-            branch["entrance_tangent"]
-        ).normalize()
-
-        entrance_width = (
-            branch["entrance_b"]
-            - branch["entrance_a"]
-        ).length()
-
-        half_width = (
-            0.5 * entrance_width
-        )
-
-        frozen_ids = set()
-
-        for (
-            robot_id,
-            local_position,
-        ) in zip(
-            observation.robot_ids,
-            observation.relative_positions,
-        ):
-
-            # Anchor 제외
-            if (
-                robot_id
-                == observation.lidar_robot_id
-            ):
-                continue
+        for robot_id in frozen_ids:
 
             robot = (
                 robots_by_id[
@@ -4387,54 +4334,24 @@ def form_initial_junction_shepherd_boundaries(
                 ]
             )
 
-            if robot.role not in (
-                "NORMAL",
-                "SHEPHERD",
-            ):
-                continue
-
-            offset = (
-                local_position
-                - entrance_midpoint
-            )
-
-            depth = (
-                offset.dot(
-                    axis
-                )
-            )
-
-            lateral = (
-                offset.dot(
-                    tangent
-                )
-            )
-
-            # 실제 Branch entrance 이후인가?
-            if depth < 0.0:
-                continue
-
-            # 실제 Branch 폭 안인가?
-            if (
-                abs(lateral)
-                >
-                (
-                    half_width
-                    + environment.ROBOT_RADIUS
-                )
-            ):
-                continue
-
             freeze_role_robot(
                 robot,
                 "SHEPHERD",
                 branch_id,
             )
 
-            frozen_ids.add(
-                robot_id
-            )
+        state[
+            "initial_shepherd_ids"
+        ] = set(
+            frozen_ids
+        )
 
+        state[
+            "initial_sealed"
+        ] = True
+        # =================================================
+        # 7. Branch state 확정
+        # =================================================
 
         state[
             "initial_shepherd_ids"
@@ -4446,29 +4363,16 @@ def form_initial_junction_shepherd_boundaries(
             "initial_sealed"
         ] = True
 
+
         print(
             "[InitialShepherdBoundaryLocked] "
             f"branch={branch_id} "
             f"count={len(frozen_ids)} "
-            f"ids={sorted(frozen_ids)} "
-            f"hop_ready={hop_layer_ready} "
-            f"hop_gaps={hop_layer_max_gaps}"
+            f"hop_counts={hop_counts} "
+            
+            f"max_gap={max_gap:.3f} "
+            f"ids={sorted(frozen_ids)}"
         )
-
-        state[
-            "initial_sealed"
-        ] = True
-
-        print(
-            "[InitialShepherdBoundaryLocked] "
-            f"branch={branch_id} "
-            f"count="
-            f"{len(state['initial_shepherd_ids'])} "
-            f"ids={sorted(state['initial_shepherd_ids'])} "
-            f"max_gap="
-            f"{max_gap:.3f}"
-        )
-
     return all(
         branch_states[
             branch["id"]
@@ -8110,7 +8014,7 @@ def draw_robots(
         endpoint = anchor.position + pygame.Vector2(
             math.cos(radians),
             math.sin(radians),
-        ) * measured_range
+        ) * LIDAR_MAX_RANGE
         pygame.draw.line(
             surface,
             COLORS["open_beam"],
@@ -8860,7 +8764,7 @@ def main() -> None:
 
     # 로봇 수 증가
     environment.ROBOT_COUNT = (
-        650
+        300
     )
 
     environment.ROBOT_RADIUS = (
@@ -8891,7 +8795,7 @@ def main() -> None:
         environment.SMOOTHING_LENGTH
     )
 
-    REFERENCE_DENSITY = 0.065
+    REFERENCE_DENSITY = 0.025
 
     # 이 값은 reference density 계산에는 더 이상 사용하지 않는다.
     # 다른 spacing 관련 로직이 사용할 수 있으므로 삭제하지 않음
@@ -11811,6 +11715,8 @@ def main() -> None:
                 ][
                     "initial_shepherd_ids"
                 ].clear()
+
+                
 
                 branch_states[
                     active_branch_id
