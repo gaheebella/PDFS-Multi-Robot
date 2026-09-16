@@ -34,7 +34,7 @@ import single_junction_sph_dfs_environment as environment
 
 # Keep the complete map (geometry, LiDAR ranges, and motion distances) at
 # 80% of its previous size while preserving its current screen center.
-MAP_SIZE_RATIO = 0.72
+MAP_SIZE_RATIO = 0.576
 BASE_MAP_SCALE = 0.4
 MAP_SCALE = BASE_MAP_SCALE * MAP_SIZE_RATIO
 REFERENCE_MAP_SCALE = 0.5
@@ -354,14 +354,6 @@ FRONT_MOUTH_WIDTH_MIN_RATIO = 0.65
 FRONT_MOUTH_WIDTH_MAX_RATIO = 1.35
 FRONT_MOUTH_LATERAL_TOLERANCE = KNOWN_CORRIDOR_WIDTH * 0.35
 
-DEAD_END_WALL_FORWARD_TOLERANCE = (
-    1.0 * environment.GRID_SPACING
-)
-
-DEAD_END_ENDPOINT_ROBOT_RADIUS = (
-    1.5 * environment.GRID_SPACING
-)
-
 
 # This is selected from the initial deployment's row/column topology, before
 # the simulation begins.  It is not inferred from runtime world positions.
@@ -485,424 +477,6 @@ def extract_lateral_wall_ranges(scan: LidarScan, window_size: int = 5) -> tuple[
     left_range = lateral_median(-90.0)
 
     return left_range, right_range
-
-
-def extract_dead_end_wall_endpoints(
-    scan: LidarScan,
-) -> tuple[
-    pygame.Vector2,
-    pygame.Vector2,
-    float,
-    float,
-] | None:
-    """
-    Anchor가 Dead-end를 정면으로 보고 있을 때
-    LiDAR range + angle로 정면 wall segment의
-    양 끝점을 찾는다.
-
-    반환:
-        wall_left
-        wall_right
-        angle_min
-        angle_max
-
-    모두 Anchor-local frame.
-    """
-
-    if (
-        not scan.angles_deg
-        or not scan.ranges
-    ):
-        return None
-
-    # -------------------------------------------------
-    # 1. 0도에 가장 가까운 ray
-    # -------------------------------------------------
-
-    center_index = min(
-        range(
-            len(scan.angles_deg)
-        ),
-        key=lambda index:
-        abs(
-            normalize_angle(
-                scan.angles_deg[
-                    index
-                ]
-            )
-        ),
-    )
-
-    center_angle = math.radians(
-        scan.angles_deg[
-            center_index
-        ]
-    )
-
-    center_range = (
-        scan.ranges[
-            center_index
-        ]
-    )
-
-    if (
-        not math.isfinite(
-            center_range
-        )
-        or center_range
-        >= scan.max_range
-    ):
-        return None
-
-    # Dead-end front wall의 forward depth.
-    front_wall_x = (
-        center_range
-        * math.cos(
-            center_angle
-        )
-    )
-
-    # -------------------------------------------------
-    # 2. 각 ray point가 같은 front wall 위에 있는지 판정
-    #
-    # front wall이면:
-    #     x = r cos(theta)
-    # 가 거의 일정하다.
-    # -------------------------------------------------
-
-    def ray_is_front_wall(
-        index: int,
-    ) -> bool:
-
-        ray_range = (
-            scan.ranges[
-                index
-            ]
-        )
-
-        if (
-            not math.isfinite(
-                ray_range
-            )
-            or ray_range
-            >= scan.max_range
-        ):
-            return False
-
-        angle_rad = math.radians(
-            scan.angles_deg[
-                index
-            ]
-        )
-
-        point_x = (
-            ray_range
-            * math.cos(
-                angle_rad
-            )
-        )
-
-        return (
-            abs(
-                point_x
-                - front_wall_x
-            )
-            <=
-            DEAD_END_WALL_FORWARD_TOLERANCE
-        )
-
-    # -------------------------------------------------
-    # 3. 정면 ray에서 왼쪽 / 오른쪽으로 확장
-    # -------------------------------------------------
-
-    left_index = center_index
-
-    while (
-        left_index - 1
-        >= 0
-        and ray_is_front_wall(
-            left_index - 1
-        )
-    ):
-        left_index -= 1
-
-    right_index = (
-        center_index
-    )
-
-    while (
-        right_index + 1
-        < len(
-            scan.ranges
-        )
-        and ray_is_front_wall(
-            right_index + 1
-        )
-    ):
-        right_index += 1
-
-    if (
-        left_index
-        == right_index
-    ):
-        return None
-
-    # -------------------------------------------------
-    # 4. 실제 range + angle → endpoint
-    # -------------------------------------------------
-
-    angle_a = (
-        normalize_angle(
-            scan.angles_deg[
-                left_index
-            ]
-        )
-    )
-
-    angle_b = (
-        normalize_angle(
-            scan.angles_deg[
-                right_index
-            ]
-        )
-    )
-
-    range_a = (
-        scan.ranges[
-            left_index
-        ]
-    )
-
-    range_b = (
-        scan.ranges[
-            right_index
-        ]
-    )
-
-    point_a = pygame.Vector2(
-        range_a
-        * math.cos(
-            math.radians(
-                angle_a
-            )
-        ),
-        range_a
-        * math.sin(
-            math.radians(
-                angle_a
-            )
-        ),
-    )
-
-    point_b = pygame.Vector2(
-        range_b
-        * math.cos(
-            math.radians(
-                angle_b
-            )
-        ),
-        range_b
-        * math.sin(
-            math.radians(
-                angle_b
-            )
-        ),
-    )
-
-    angle_min = min(
-        angle_a,
-        angle_b,
-    )
-
-    angle_max = max(
-        angle_a,
-        angle_b,
-    )
-
-    return (
-        point_a,
-        point_b,
-        angle_min,
-        angle_max,
-    )
-
-
-def collect_dead_end_sector_shepherds(
-    observation: LocalObservation,
-    robots_by_id: dict[
-        int,
-        environment.Robot,
-    ],
-) -> tuple[
-    bool,
-    set[int],
-    float,
-    float,
-]:
-    """
-    Dead-end wall endpoints가 만드는 angular sector 안에
-    들어온 모든 NORMAL을 Shepherd 후보로 선택한다.
-
-    hop 수는 사용하지 않는다.
-
-    단,
-    wall의 양 끝점까지 robot이 도달했을 때만
-    cohort를 lock한다.
-    """
-
-    wall_geometry = (
-        extract_dead_end_wall_endpoints(
-            observation.lidar_scan
-        )
-    )
-
-    if wall_geometry is None:
-
-        return (
-            False,
-            set(),
-            0.0,
-            0.0,
-        )
-
-    (
-        wall_left,
-        wall_right,
-        angle_min,
-        angle_max,
-    ) = wall_geometry
-
-    candidate_ids: set[int] = (
-        set()
-    )
-
-    left_endpoint_ready = False
-    right_endpoint_ready = False
-
-    for (
-        robot_id,
-        local_position,
-    ) in zip(
-        observation.robot_ids,
-        observation.relative_positions,
-    ):
-
-        if (
-            robot_id
-            == observation.lidar_robot_id
-        ):
-            continue
-
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
-
-        if (
-            robot.role
-            != "NORMAL"
-        ):
-            continue
-
-        # Anchor 뒤의 robot은 제외
-        if (
-            local_position.x
-            <= 0.0
-        ):
-            continue
-
-        bearing_deg = (
-            normalize_angle(
-                math.degrees(
-                    math.atan2(
-                        local_position.y,
-                        local_position.x,
-                    )
-                )
-            )
-        )
-
-        # =============================================
-        # 핵심:
-        # WL~WR angular sector 안이면
-        # hop 수와 관계없이 전부 후보.
-        # =============================================
-
-        if not (
-            angle_min
-            <= bearing_deg
-            <= angle_max
-        ):
-            continue
-
-        # LiDAR가 본 wall을 넘어간 robot을
-        # 잘못 잡지 않도록 해당 bearing의 wall range 확인.
-        wall_range = (
-            lidar_range_at_local_angle(
-                observation.lidar_scan,
-                bearing_deg,
-            )
-        )
-
-        robot_range = (
-            local_position.length()
-        )
-
-        if (
-            robot_range
-            >
-            wall_range
-            + environment.ROBOT_RADIUS
-        ):
-            continue
-
-        candidate_ids.add(
-            robot_id
-        )
-
-        # =============================================
-        # 양 끝점까지 robot이 실제로 차 있는지 확인
-        # =============================================
-
-        if (
-            local_position.distance_to(
-                wall_left
-            )
-            <=
-            DEAD_END_ENDPOINT_ROBOT_RADIUS
-        ):
-
-            left_endpoint_ready = (
-                True
-            )
-
-        if (
-            local_position.distance_to(
-                wall_right
-            )
-            <=
-            DEAD_END_ENDPOINT_ROBOT_RADIUS
-        ):
-
-            right_endpoint_ready = (
-                True
-            )
-
-    ready = (
-        left_endpoint_ready
-        and right_endpoint_ready
-        and bool(
-            candidate_ids
-        )
-    )
-
-    return (
-        ready,
-        candidate_ids,
-        angle_min,
-        angle_max,
-    )
 
 
 class AnchorLidar:
@@ -10270,7 +9844,8 @@ def main() -> None:
                         captured_ids: list[int] = []
 
                         # =====================================================
-                        # DEAD END
+                        # DEAD_END:
+                        # LiDAR wall WL~WR 전체에 1-hop layer가 찰 때까지 기다림
                         # =====================================================
 
                         if (
@@ -10279,51 +9854,46 @@ def main() -> None:
                         ):
 
                             (
-                                dead_end_sector_ready,
-                                dead_end_sector_ids,
-                                dead_end_angle_min,
-                                dead_end_angle_max,
+                                wall_ready,
+                                wall_robot_ids,
+                                wall_width,
+                                max_gap,
                             ) = (
-                                collect_dead_end_sector_shepherds(
+                                detect_complete_dead_end_wall_layer(
                                     observation,
                                     robots_by_id,
                                 )
                             )
 
                             role_debug(
-                                "dead-end-sector-shepherd",
+                                "dead-end-wall-layer",
                                 (
-                                    "[DeadEndSectorShepherd] "
-                                    f"angle_min="
-                                    f"{dead_end_angle_min:.2f} "
-                                    f"angle_max="
-                                    f"{dead_end_angle_max:.2f} "
-                                    f"count="
-                                    f"{len(dead_end_sector_ids)} "
-                                    f"ready="
-                                    f"{dead_end_sector_ready}"
+                                    "[DeadEndWallLayer] "
+                                    f"width={wall_width:.2f} "
+                                    f"robots={len(wall_robot_ids)} "
+                                    f"max_gap={max_gap:.3f} "
+                                    f"ready={wall_ready}"
                                 ),
                             )
 
-                            # 양 끝점까지 아직 로봇이 안 찼으면
-                            # Anchor는 정지한 채 SPH robot이 계속 들어오도록 기다림.
-                            if (
-                                dead_end_sector_ready
-                            ):
+                            # 아직 WL~WR 전체가 안 찼으면
+                            # Anchor는 계속 정지.
+                            # NORMAL은 SPH로 계속 벽 쪽에 쌓임.
+                            if not wall_ready:
 
-                                # =============================================
+                                captured_ids = []
+
+                            else:
+
                                 # 중요:
-                                # 절대로 [:required_count] 하지 않는다.
-                                #
-                                # sector 안에 들어온 NORMAL 전체를 사용.
-                                # =============================================
-
+                                # 개수만큼 자르지 않는다.
+                                # 실제 wall 1-hop layer 전체를 Shepherd로 사용.
                                 captured_ids = sorted(
-                                    dead_end_sector_ids
+                                    wall_robot_ids
                                 )
 
                         # =====================================================
-                        # MARKER 등 기존 trigger는 기존 방식
+                        # MARKER는 기존 모집 방식 유지
                         # =====================================================
 
                         else:
@@ -10343,18 +9913,17 @@ def main() -> None:
 
                             if (
                                 len(anchor_nearby_ids)
-                                >=
-                                backtrack_required_count
+                                >= backtrack_required_count
                             ):
 
                                 local_position_by_id = {
-                                    robot_id:
-                                    local_position
+                                    robot_id: local_position
 
                                     for (
                                         robot_id,
                                         local_position,
                                     )
+
                                     in zip(
                                         observation.robot_ids,
                                         observation.relative_positions,
