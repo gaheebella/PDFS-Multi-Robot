@@ -192,7 +192,7 @@ ANCHOR_MAX_TURN_RATE_DEG = 140.0
 
 ANCHOR_MIN_EXPLORE_SPEED = 3.0 * SIMULATION_LENGTH_SCALE
 
-DEAD_END_CONFIRM_FRAMES = 8
+DEAD_END_CONFIRM_FRAMES = 3
 
 # =========================================================
 # Anchor - swarm front following during branch exploration
@@ -254,7 +254,7 @@ BACKTRACK_CORNER_EXIT_ANGLE_DEG = 12.0
 BACKTRACK_CORNER_EXIT_STABLE_SCANS = 3
 
 # 기존보다 강하게 밀기
-BACKTRACK_PUSH_SPEED_RATIO = 0.80
+BACKTRACK_PUSH_SPEED_RATIO = 1.00
 # Shepherd cohort가 wall 때문에 return 방향으로 진행할 수 없을 때
 # 전체 topology를 유지한 채 lateral 방향으로 이동하는 속도.
 BACKTRACK_WALL_DETACH_SPEED_RATIO = 0.35
@@ -264,9 +264,51 @@ BACKTRACK_WALL_DETACH_SPEED_RATIO = 0.35
 #
 # NORMAL에게 Junction 방향 goal force를 주는 것이 아니라
 # robot-to-robot collision response이다.
-BACKTRACK_CONTACT_ACCEL_RATIO = 1.0
+BACKTRACK_CONTACT_ACCEL_RATIO = 2.5
+# =========================================================
+# Dead-end wall Shepherd
+# =========================================================
 
+# Dead-end wall에서 첫 번째 robot layer로 인정할 깊이.
+# wall과 거의 붙어 있는 한 층만 사용.
+BACKTRACK_DEAD_END_ONE_HOP_DEPTH = (
+    environment.ROBOT_RADIUS
+    + 0.5 * environment.GRID_SPACING
+)
 
+# WL~WR coverage에서 허용할 아주 작은 수치 오차.
+BACKTRACK_DEAD_END_GAP_TOLERANCE = (
+    0.25 * environment.ROBOT_RADIUS
+)
+
+# =========================================================
+# Dead-end wall based Shepherd recruitment
+# =========================================================
+
+# wall-contact seed에서 몇 robot-hop까지 Shepherd로 포함할지.
+#
+# 1:
+#   wall 바로 앞 layer + 그 뒤 1-hop
+#
+# 2:
+#   wall 바로 앞 layer + 1-hop + 2-hop
+#
+# 우선 1로 시작.
+BACKTRACK_DEAD_END_WALL_HOPS = 1
+
+# LiDAR wall과 robot center 사이의 여유가
+# 이 정도 이내이면 wall-contact seed로 본다.
+BACKTRACK_WALL_SEED_GAP = (
+    environment.ROBOT_RADIUS
+    + 1.0 * environment.GRID_SPACING
+)
+
+# robot-hop 판정용 물리적 이웃 거리.
+# COMM_RANGE 전체를 쓰지 않는다.
+BACKTRACK_WALL_HOP_RADIUS = max(
+    2.2 * environment.ROBOT_RADIUS,
+    1.6 * environment.GRID_SPACING,
+)
 
 # =========================================================
 # Pressure Push -> Flow Backtracking transition
@@ -290,9 +332,9 @@ BACKTRACK_REVERSE_MIN_ROBOTS = 8
 
 # reverse flow가 연속 몇 frame 유지되어야
 # FLOW_BACKTRACK으로 넘어가는지.
-BACKTRACK_REVERSE_STABLE_SCANS = 8
+BACKTRACK_REVERSE_STABLE_SCANS = 3
 
-SWARM_RETURN_STABLE_SCANS = 8
+SWARM_RETURN_STABLE_SCANS = 3
 
 # Shepherd wall 뒤쪽 몇 communication range까지
 # reverse-flow 평가 대상으로 볼 것인지.
@@ -311,6 +353,14 @@ FRONT_EDGE_SEARCH_DEG = 60.0
 FRONT_MOUTH_WIDTH_MIN_RATIO = 0.65
 FRONT_MOUTH_WIDTH_MAX_RATIO = 1.35
 FRONT_MOUTH_LATERAL_TOLERANCE = KNOWN_CORRIDOR_WIDTH * 0.35
+
+DEAD_END_WALL_FORWARD_TOLERANCE = (
+    1.0 * environment.GRID_SPACING
+)
+
+DEAD_END_ENDPOINT_ROBOT_RADIUS = (
+    1.5 * environment.GRID_SPACING
+)
 
 
 # This is selected from the initial deployment's row/column topology, before
@@ -435,6 +485,424 @@ def extract_lateral_wall_ranges(scan: LidarScan, window_size: int = 5) -> tuple[
     left_range = lateral_median(-90.0)
 
     return left_range, right_range
+
+
+def extract_dead_end_wall_endpoints(
+    scan: LidarScan,
+) -> tuple[
+    pygame.Vector2,
+    pygame.Vector2,
+    float,
+    float,
+] | None:
+    """
+    Anchor가 Dead-end를 정면으로 보고 있을 때
+    LiDAR range + angle로 정면 wall segment의
+    양 끝점을 찾는다.
+
+    반환:
+        wall_left
+        wall_right
+        angle_min
+        angle_max
+
+    모두 Anchor-local frame.
+    """
+
+    if (
+        not scan.angles_deg
+        or not scan.ranges
+    ):
+        return None
+
+    # -------------------------------------------------
+    # 1. 0도에 가장 가까운 ray
+    # -------------------------------------------------
+
+    center_index = min(
+        range(
+            len(scan.angles_deg)
+        ),
+        key=lambda index:
+        abs(
+            normalize_angle(
+                scan.angles_deg[
+                    index
+                ]
+            )
+        ),
+    )
+
+    center_angle = math.radians(
+        scan.angles_deg[
+            center_index
+        ]
+    )
+
+    center_range = (
+        scan.ranges[
+            center_index
+        ]
+    )
+
+    if (
+        not math.isfinite(
+            center_range
+        )
+        or center_range
+        >= scan.max_range
+    ):
+        return None
+
+    # Dead-end front wall의 forward depth.
+    front_wall_x = (
+        center_range
+        * math.cos(
+            center_angle
+        )
+    )
+
+    # -------------------------------------------------
+    # 2. 각 ray point가 같은 front wall 위에 있는지 판정
+    #
+    # front wall이면:
+    #     x = r cos(theta)
+    # 가 거의 일정하다.
+    # -------------------------------------------------
+
+    def ray_is_front_wall(
+        index: int,
+    ) -> bool:
+
+        ray_range = (
+            scan.ranges[
+                index
+            ]
+        )
+
+        if (
+            not math.isfinite(
+                ray_range
+            )
+            or ray_range
+            >= scan.max_range
+        ):
+            return False
+
+        angle_rad = math.radians(
+            scan.angles_deg[
+                index
+            ]
+        )
+
+        point_x = (
+            ray_range
+            * math.cos(
+                angle_rad
+            )
+        )
+
+        return (
+            abs(
+                point_x
+                - front_wall_x
+            )
+            <=
+            DEAD_END_WALL_FORWARD_TOLERANCE
+        )
+
+    # -------------------------------------------------
+    # 3. 정면 ray에서 왼쪽 / 오른쪽으로 확장
+    # -------------------------------------------------
+
+    left_index = center_index
+
+    while (
+        left_index - 1
+        >= 0
+        and ray_is_front_wall(
+            left_index - 1
+        )
+    ):
+        left_index -= 1
+
+    right_index = (
+        center_index
+    )
+
+    while (
+        right_index + 1
+        < len(
+            scan.ranges
+        )
+        and ray_is_front_wall(
+            right_index + 1
+        )
+    ):
+        right_index += 1
+
+    if (
+        left_index
+        == right_index
+    ):
+        return None
+
+    # -------------------------------------------------
+    # 4. 실제 range + angle → endpoint
+    # -------------------------------------------------
+
+    angle_a = (
+        normalize_angle(
+            scan.angles_deg[
+                left_index
+            ]
+        )
+    )
+
+    angle_b = (
+        normalize_angle(
+            scan.angles_deg[
+                right_index
+            ]
+        )
+    )
+
+    range_a = (
+        scan.ranges[
+            left_index
+        ]
+    )
+
+    range_b = (
+        scan.ranges[
+            right_index
+        ]
+    )
+
+    point_a = pygame.Vector2(
+        range_a
+        * math.cos(
+            math.radians(
+                angle_a
+            )
+        ),
+        range_a
+        * math.sin(
+            math.radians(
+                angle_a
+            )
+        ),
+    )
+
+    point_b = pygame.Vector2(
+        range_b
+        * math.cos(
+            math.radians(
+                angle_b
+            )
+        ),
+        range_b
+        * math.sin(
+            math.radians(
+                angle_b
+            )
+        ),
+    )
+
+    angle_min = min(
+        angle_a,
+        angle_b,
+    )
+
+    angle_max = max(
+        angle_a,
+        angle_b,
+    )
+
+    return (
+        point_a,
+        point_b,
+        angle_min,
+        angle_max,
+    )
+
+
+def collect_dead_end_sector_shepherds(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> tuple[
+    bool,
+    set[int],
+    float,
+    float,
+]:
+    """
+    Dead-end wall endpoints가 만드는 angular sector 안에
+    들어온 모든 NORMAL을 Shepherd 후보로 선택한다.
+
+    hop 수는 사용하지 않는다.
+
+    단,
+    wall의 양 끝점까지 robot이 도달했을 때만
+    cohort를 lock한다.
+    """
+
+    wall_geometry = (
+        extract_dead_end_wall_endpoints(
+            observation.lidar_scan
+        )
+    )
+
+    if wall_geometry is None:
+
+        return (
+            False,
+            set(),
+            0.0,
+            0.0,
+        )
+
+    (
+        wall_left,
+        wall_right,
+        angle_min,
+        angle_max,
+    ) = wall_geometry
+
+    candidate_ids: set[int] = (
+        set()
+    )
+
+    left_endpoint_ready = False
+    right_endpoint_ready = False
+
+    for (
+        robot_id,
+        local_position,
+    ) in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # Anchor 뒤의 robot은 제외
+        if (
+            local_position.x
+            <= 0.0
+        ):
+            continue
+
+        bearing_deg = (
+            normalize_angle(
+                math.degrees(
+                    math.atan2(
+                        local_position.y,
+                        local_position.x,
+                    )
+                )
+            )
+        )
+
+        # =============================================
+        # 핵심:
+        # WL~WR angular sector 안이면
+        # hop 수와 관계없이 전부 후보.
+        # =============================================
+
+        if not (
+            angle_min
+            <= bearing_deg
+            <= angle_max
+        ):
+            continue
+
+        # LiDAR가 본 wall을 넘어간 robot을
+        # 잘못 잡지 않도록 해당 bearing의 wall range 확인.
+        wall_range = (
+            lidar_range_at_local_angle(
+                observation.lidar_scan,
+                bearing_deg,
+            )
+        )
+
+        robot_range = (
+            local_position.length()
+        )
+
+        if (
+            robot_range
+            >
+            wall_range
+            + environment.ROBOT_RADIUS
+        ):
+            continue
+
+        candidate_ids.add(
+            robot_id
+        )
+
+        # =============================================
+        # 양 끝점까지 robot이 실제로 차 있는지 확인
+        # =============================================
+
+        if (
+            local_position.distance_to(
+                wall_left
+            )
+            <=
+            DEAD_END_ENDPOINT_ROBOT_RADIUS
+        ):
+
+            left_endpoint_ready = (
+                True
+            )
+
+        if (
+            local_position.distance_to(
+                wall_right
+            )
+            <=
+            DEAD_END_ENDPOINT_ROBOT_RADIUS
+        ):
+
+            right_endpoint_ready = (
+                True
+            )
+
+    ready = (
+        left_endpoint_ready
+        and right_endpoint_ready
+        and bool(
+            candidate_ids
+        )
+    )
+
+    return (
+        ready,
+        candidate_ids,
+        angle_min,
+        angle_max,
+    )
 
 
 class AnchorLidar:
@@ -828,6 +1296,69 @@ def lidar_range_at_local_angle(scan: LidarScan, target_angle: float) -> float:
     )
     return float(scan.ranges[index])
 
+def extract_dead_end_wall_segment(
+    scan: LidarScan,
+) -> tuple[
+    pygame.Vector2,
+    pygame.Vector2,
+] | None:
+    """
+    Dead-end에서 Anchor-local 좌표로
+    전방 wall의 왼쪽/오른쪽 끝점을 생성한다.
+
+    +x = Anchor forward
+    -y = left
+    +y = right
+    """
+
+    front_range = (
+        lidar_range_at_local_angle(
+            scan,
+            0.0,
+        )
+    )
+
+    (
+        left_range,
+        right_range,
+    ) = (
+        extract_lateral_wall_ranges(
+            scan
+        )
+    )
+
+    if (
+        not math.isfinite(front_range)
+        or not math.isfinite(left_range)
+        or not math.isfinite(right_range)
+    ):
+        return None
+
+    if (
+        front_range
+        >= scan.max_range - 1.0
+        or left_range
+        >= scan.max_range - 1.0
+        or right_range
+        >= scan.max_range - 1.0
+    ):
+        return None
+
+    # Anchor-local dead-end wall endpoints
+    wall_left = pygame.Vector2(
+        front_range,
+        -left_range,
+    )
+
+    wall_right = pygame.Vector2(
+        front_range,
+        right_range,
+    )
+
+    return (
+        wall_left,
+        wall_right,
+    )
 
 def reset_junction_entrance_detector(
     lidar: AnchorLidar,
@@ -2241,6 +2772,130 @@ def move_anchor_with_backtracking_shepherds(
         new_yaw,
         anchor_delta,
         True,
+    )
+
+def trim_backtracking_shepherds_to_corridor(
+    observation: LocalObservation,
+    active_shepherd_ids: set[int],
+    robots_by_id: dict[int, environment.Robot],
+) -> tuple[set[int], set[int]]:
+    """
+    Anchor가 새 corridor 방향을 바라본 뒤,
+    LiDAR로 측정한 corridor 폭에 들어오지 못하는
+    바깥쪽 Shepherd를 NORMAL로 해제한다.
+
+    Returns
+    -------
+    kept_ids:
+        계속 Shepherd로 유지할 IDs
+
+    released_ids:
+        NORMAL로 해제한 IDs
+    """
+
+    if not active_shepherd_ids:
+        return set(), set()
+
+    # -----------------------------------------------------
+    # 1. 새 corridor의 좌/우 wall range
+    # -----------------------------------------------------
+
+    left_range = lidar_range_at_local_angle(
+        observation.lidar_scan,
+        +90.0,
+    )
+
+    right_range = lidar_range_at_local_angle(
+        observation.lidar_scan,
+        -90.0,
+    )
+
+    # Anchor가 완전히 중앙이 아닐 수 있으므로
+    # 더 좁은 쪽을 기준으로 안전한 half-width를 만든다.
+    safe_half_width = (
+        min(
+            left_range,
+            right_range,
+        )
+        - environment.ROBOT_RADIUS
+        - 0.5 * environment.GRID_SPACING
+    )
+
+    safe_half_width = max(
+        environment.ROBOT_RADIUS,
+        safe_half_width,
+    )
+
+    # -----------------------------------------------------
+    # 2. Anchor-local robot positions
+    # -----------------------------------------------------
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    kept_ids: set[int] = set()
+    released_ids: set[int] = set()
+
+    # -----------------------------------------------------
+    # 3. 새 corridor 폭 안에 들어오는 Shepherd만 유지
+    # -----------------------------------------------------
+
+    for robot_id in active_shepherd_ids:
+
+        local_position = (
+            local_position_by_id.get(
+                robot_id
+            )
+        )
+
+        if local_position is None:
+            # 관측에서 사라진 경우에는 일단 유지
+            kept_ids.add(robot_id)
+            continue
+
+        if (
+            abs(local_position.y)
+            <= safe_half_width
+        ):
+            kept_ids.add(robot_id)
+
+        else:
+            released_ids.add(robot_id)
+
+    # -----------------------------------------------------
+    # 4. 폭 밖 Shepherd → NORMAL
+    # -----------------------------------------------------
+
+    for robot_id in released_ids:
+
+        robot = robots_by_id[
+            robot_id
+        ]
+
+        release_robot_to_normal(
+            robot
+        )
+
+    print(
+        "[BacktrackCorridorTrim] "
+        f"left={left_range:.2f} "
+        f"right={right_range:.2f} "
+        f"safe_half_width={safe_half_width:.2f} "
+        f"before={len(active_shepherd_ids)} "
+        f"kept={len(kept_ids)} "
+        f"released={len(released_ids)} "
+        f"released_ids={sorted(released_ids)}"
+    )
+
+    return (
+        kept_ids,
+        released_ids,
     )
 
 def detect_backtrack_corner(
@@ -3682,7 +4337,7 @@ def form_initial_junction_shepherd_boundaries(
         # =================================================
 
         sealed = (
-            required_hop_ready
+             mouth_sealed
         )
 
         hop_counts = [
@@ -3784,6 +4439,545 @@ def get_anchor_nearby_backtracking_normals(
         )
 
     return nearby_ids
+
+def detect_complete_dead_end_wall_layer(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+) -> tuple[
+    bool,
+    set[int],
+    float,
+    float,
+]:
+    """
+    LiDAR가 얻은 dead-end wall WL~WR를 기준으로,
+
+    1. wall 바로 앞 1-hop depth 안에 있는 NORMAL을 찾고
+    2. 그 robot body가 WL~WR 전체 폭을 실제로 덮는지 검사한다.
+
+    Returns:
+        ready
+        wall_robot_ids
+        wall_width
+        max_gap
+    """
+
+    wall_segment = (
+        extract_dead_end_wall_segment(
+            observation.lidar_scan
+        )
+    )
+
+    if wall_segment is None:
+
+        return (
+            False,
+            set(),
+            0.0,
+            float("inf"),
+        )
+
+    (
+        wall_left,
+        wall_right,
+    ) = wall_segment
+
+    wall_vector = (
+        wall_right
+        - wall_left
+    )
+
+    wall_width = (
+        wall_vector.length()
+    )
+
+    if (
+        wall_width
+        <= environment.EPSILON
+    ):
+
+        return (
+            False,
+            set(),
+            wall_width,
+            float("inf"),
+        )
+
+    # WL -> WR 방향 unit vector
+    tangent = (
+        wall_vector
+        / wall_width
+    )
+
+    local_position_by_id = {
+        robot_id: local_position
+
+        for (
+            robot_id,
+            local_position,
+        )
+
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    wall_robot_ids: set[int] = set()
+
+    intervals: list[
+        tuple[
+            float,
+            float,
+        ]
+    ] = []
+
+    # =====================================================
+    # Wall 바로 앞 1-hop layer만 선택
+    # =====================================================
+
+    for (
+        robot_id,
+        position,
+    ) in local_position_by_id.items():
+
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # ---------------------------------------------
+        # WL 기준 wall tangent 방향 위치
+        # ---------------------------------------------
+
+        relative = (
+            position
+            - wall_left
+        )
+
+        along_wall = (
+            relative.dot(
+                tangent
+            )
+        )
+
+        # wall segment 좌우 바깥 robot 제외
+        if (
+            along_wall
+            <
+            -environment.ROBOT_RADIUS
+            or
+            along_wall
+            >
+            wall_width
+            + environment.ROBOT_RADIUS
+        ):
+            continue
+
+        # ---------------------------------------------
+        # robot center와 wall line 사이 수직거리
+        # ---------------------------------------------
+
+        projected_point = (
+            wall_left
+            + tangent
+            * min(
+                wall_width,
+                max(
+                    0.0,
+                    along_wall,
+                ),
+            )
+        )
+
+        distance_from_wall = (
+            position
+            - projected_point
+        ).length()
+
+        # wall 바로 앞 1-hop layer만.
+        if (
+            distance_from_wall
+            >
+            BACKTRACK_DEAD_END_ONE_HOP_DEPTH
+        ):
+            continue
+
+        wall_robot_ids.add(
+            robot_id
+        )
+
+        # ---------------------------------------------
+        # 이 robot body가 wall 폭에서 덮는 interval
+        # ---------------------------------------------
+
+        left = max(
+            0.0,
+            along_wall
+            - environment.ROBOT_RADIUS,
+        )
+
+        right = min(
+            wall_width,
+            along_wall
+            + environment.ROBOT_RADIUS,
+        )
+
+        if (
+            right
+            >= left
+        ):
+
+            intervals.append(
+                (
+                    left,
+                    right,
+                )
+            )
+
+    # =====================================================
+    # WL -> WR 전체 coverage 검사
+    # =====================================================
+
+    if not intervals:
+
+        return (
+            False,
+            wall_robot_ids,
+            wall_width,
+            wall_width,
+        )
+
+    intervals.sort()
+
+    covered_until = 0.0
+    max_gap = 0.0
+
+    for (
+        left,
+        right,
+    ) in intervals:
+
+        if (
+            left
+            > covered_until
+        ):
+
+            max_gap = max(
+                max_gap,
+                left
+                - covered_until,
+            )
+
+        covered_until = max(
+            covered_until,
+            right,
+        )
+
+    # 마지막 robot -> WR 끝점까지 gap
+    if (
+        covered_until
+        < wall_width
+    ):
+
+        max_gap = max(
+            max_gap,
+            wall_width
+            - covered_until,
+        )
+
+    ready = (
+        max_gap
+        <=
+        BACKTRACK_DEAD_END_GAP_TOLERANCE
+    )
+
+    return (
+        ready,
+        wall_robot_ids,
+        wall_width,
+        max_gap,
+    )
+
+def collect_dead_end_wall_shepherd_cohort(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    max_hops: int,
+) -> tuple[
+    set[int],
+    list[set[int]],
+]:
+    """
+    Dead-end LiDAR wall 바로 앞에 자연스럽게 쌓인 NORMAL을
+    seed layer로 잡고, 그 layer로부터 max_hops만큼
+    robot-to-robot physical adjacency를 확장한다.
+
+    사용 정보:
+        - Anchor-local robot relative position
+        - Anchor-local LiDAR wall range
+        - robot-to-robot relative distance
+
+    global/map robot position은 사용하지 않는다.
+    """
+
+    local_position_by_id = {
+        robot_id: local_position
+
+        for (
+            robot_id,
+            local_position,
+        )
+
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    # =====================================================
+    # 1. Dead-end wall 바로 앞 NORMAL = seed layer
+    # =====================================================
+
+    wall_seed_ids: set[int] = set()
+
+    for (
+        robot_id,
+        local_position,
+    ) in local_position_by_id.items():
+
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # Dead-end를 바라보고 있는 Anchor 기준
+        # 앞쪽 robot만 후보.
+        if (
+            local_position.x
+            <= 0.0
+        ):
+            continue
+
+        # 현재 corridor 폭 바깥 robot 제외.
+        if (
+            abs(local_position.y)
+            >
+            (
+                0.5
+                * KNOWN_CORRIDOR_WIDTH
+                + environment.GRID_SPACING
+            )
+        ):
+            continue
+
+        robot_distance = (
+            local_position.length()
+        )
+
+        if (
+            robot_distance
+            <= environment.EPSILON
+        ):
+            continue
+
+        # Anchor에서 해당 robot이 보이는 local bearing.
+        robot_bearing_deg = (
+            math.degrees(
+                math.atan2(
+                    local_position.y,
+                    local_position.x,
+                )
+            )
+        )
+
+        # 뒤쪽 robot은 제외.
+        if (
+            abs(robot_bearing_deg)
+            >
+            ANCHOR_EXPLORE_HALF_FOV_DEG
+        ):
+            continue
+
+        # 같은 bearing 방향으로 LiDAR가 본 실제 wall 거리.
+        wall_range = (
+            lidar_range_at_local_angle(
+                observation.lidar_scan,
+                robot_bearing_deg,
+            )
+        )
+
+        # robot center에서 wall까지 남은 local 거리.
+        wall_gap = (
+            wall_range
+            - robot_distance
+        )
+
+        # LiDAR가 본 wall 바로 앞에 있는 NORMAL이면
+        # wall-contact seed.
+        if (
+            -environment.ROBOT_RADIUS
+            <= wall_gap
+            <= BACKTRACK_WALL_SEED_GAP
+        ):
+
+            wall_seed_ids.add(
+                robot_id
+            )
+
+    if not wall_seed_ids:
+
+        return (
+            set(),
+            [],
+        )
+
+    # =====================================================
+    # 2. seed layer에서 robot-hop 확장
+    # =====================================================
+
+    layers: list[
+        set[int]
+    ] = [
+        set(
+            wall_seed_ids
+        )
+    ]
+
+    selected_ids = set(
+        wall_seed_ids
+    )
+
+    frontier = set(
+        wall_seed_ids
+    )
+
+    for _hop in range(
+        1,
+        max_hops + 1,
+    ):
+
+        next_frontier: set[int] = set()
+
+        for source_id in frontier:
+
+            source_position = (
+                local_position_by_id[
+                    source_id
+                ]
+            )
+
+            for (
+                candidate_id,
+                candidate_position,
+            ) in local_position_by_id.items():
+
+                if (
+                    candidate_id
+                    in selected_ids
+                ):
+                    continue
+
+                if (
+                    candidate_id
+                    == observation.lidar_robot_id
+                ):
+                    continue
+
+                candidate_robot = (
+                    robots_by_id[
+                        candidate_id
+                    ]
+                )
+
+                if (
+                    candidate_robot.role
+                    != "NORMAL"
+                ):
+                    continue
+
+                # Anchor 앞쪽의 dead-end compressed crowd만.
+                if (
+                    candidate_position.x
+                    <= 0.0
+                ):
+                    continue
+
+                if (
+                    abs(candidate_position.y)
+                    >
+                    (
+                        0.5
+                        * KNOWN_CORRIDOR_WIDTH
+                        + environment.GRID_SPACING
+                    )
+                ):
+                    continue
+
+                relative_position = (
+                    candidate_position
+                    - source_position
+                )
+
+                if (
+                    relative_position.length()
+                    <= BACKTRACK_WALL_HOP_RADIUS
+                ):
+
+                    next_frontier.add(
+                        candidate_id
+                    )
+
+        if not next_frontier:
+            break
+
+        layers.append(
+            next_frontier
+        )
+
+        selected_ids.update(
+            next_frontier
+        )
+
+        frontier = (
+            next_frontier
+        )
+
+    return (
+        selected_ids,
+        layers,
+    )
 
 
 def find_backtracking_seed(
@@ -4058,7 +5252,7 @@ def required_backtracking_crowd_count(
     # Anchor 주변에 충분한 crowd가 형성되었다고 보는 최소 수.
     return max(
         2,
-        full_width_count // 2,
+        full_width_count,
     )
 
 
@@ -5784,9 +6978,7 @@ def branch_swarm_return_complete(
             )
 
     complete = (
-        len(remaining_normals)
-        == 0
-        and
+       
         len(remaining_backtrack)
         == 0
     )
@@ -9075,65 +10267,133 @@ def main() -> None:
                     # 코너 RELEASE 전까지 membership은 다시 선정하지 않는다.
                     if not backtrack_formation_ids:
 
-                        anchor_nearby_ids = (
-                            get_anchor_nearby_backtracking_normals(
-                                observation,
-                                robots_by_id,
-                            )
-                        )
+                        captured_ids: list[int] = []
 
-                        backtrack_required_count = (
-                            required_backtracking_crowd_count(
-                                backtrack_required_width
-                            )
-                        )
+                        # =====================================================
+                        # DEAD END
+                        # =====================================================
 
                         if (
-                            len(anchor_nearby_ids)
-                            < backtrack_required_count
+                            backtrack_trigger_reason
+                            == "DEAD_END"
                         ):
 
+                            (
+                                dead_end_sector_ready,
+                                dead_end_sector_ids,
+                                dead_end_angle_min,
+                                dead_end_angle_max,
+                            ) = (
+                                collect_dead_end_sector_shepherds(
+                                    observation,
+                                    robots_by_id,
+                                )
+                            )
+
                             role_debug(
-                                "backtrack-anchor-crowd-wait",
+                                "dead-end-sector-shepherd",
                                 (
-                                    "[BacktrackAnchorCrowdWait] "
-                                    "nearby="
-                                    f"{len(anchor_nearby_ids)} "
-                                    "required="
-                                    f"{backtrack_required_count}"
+                                    "[DeadEndSectorShepherd] "
+                                    f"angle_min="
+                                    f"{dead_end_angle_min:.2f} "
+                                    f"angle_max="
+                                    f"{dead_end_angle_max:.2f} "
+                                    f"count="
+                                    f"{len(dead_end_sector_ids)} "
+                                    f"ready="
+                                    f"{dead_end_sector_ready}"
                                 ),
                             )
 
+                            # 양 끝점까지 아직 로봇이 안 찼으면
+                            # Anchor는 정지한 채 SPH robot이 계속 들어오도록 기다림.
+                            if (
+                                dead_end_sector_ready
+                            ):
+
+                                # =============================================
+                                # 중요:
+                                # 절대로 [:required_count] 하지 않는다.
+                                #
+                                # sector 안에 들어온 NORMAL 전체를 사용.
+                                # =============================================
+
+                                captured_ids = sorted(
+                                    dead_end_sector_ids
+                                )
+
+                        # =====================================================
+                        # MARKER 등 기존 trigger는 기존 방식
+                        # =====================================================
+
                         else:
 
-                            local_position_by_id = {
-                                robot_id: local_position
-                                for robot_id, local_position
-                                in zip(
-                                    observation.robot_ids,
-                                    observation.relative_positions,
+                            anchor_nearby_ids = (
+                                get_anchor_nearby_backtracking_normals(
+                                    observation,
+                                    robots_by_id,
                                 )
-                            }
+                            )
 
-                            captured_ids = sorted(
-                                anchor_nearby_ids,
-                                key=lambda robot_id:
-                                local_position_by_id[
-                                    robot_id
-                                ].length(),
-                            )[:backtrack_required_count]
+                            backtrack_required_count = (
+                                required_backtracking_crowd_count(
+                                    backtrack_required_width
+                                )
+                            )
+
+                            if (
+                                len(anchor_nearby_ids)
+                                >=
+                                backtrack_required_count
+                            ):
+
+                                local_position_by_id = {
+                                    robot_id:
+                                    local_position
+
+                                    for (
+                                        robot_id,
+                                        local_position,
+                                    )
+                                    in zip(
+                                        observation.robot_ids,
+                                        observation.relative_positions,
+                                    )
+                                }
+
+                                captured_ids = sorted(
+                                    anchor_nearby_ids,
+                                    key=lambda robot_id:
+                                    local_position_by_id[
+                                        robot_id
+                                    ].length(),
+                                )[
+                                    :backtrack_required_count
+                                ]
+
+                        # =====================================================
+                        # C. Shepherd cohort 확보 완료
+                        # =====================================================
+
+                        if captured_ids:
 
                             backtrack_formation_ids = set(
                                 captured_ids
                             )
 
-                            # 이제 chain이 아니다.
-                            # 기존 변수명을 최소 수정하기 위해 ID container로만 유지.
+                            # 기존 변수명은 유지하지만
+                            # line formation order가 아니라
+                            # same-cohort ID container로 사용.
                             backtrack_chain_order = list(
                                 captured_ids
                             )
 
-                            # 위치 변화 없이 즉시 Shepherd + PUSH.
+                            # =================================================
+                            # 위치 이동 없음.
+                            # 이미 dead-end wall이 만든 자연스러운 대형 그대로
+                            # NORMAL -> SHEPHERD + PUSH.
+                            # =================================================
+
                             activate_backtracking_shepherds_in_place(
                                 captured_ids,
                                 robots_by_id,
@@ -9142,40 +10402,54 @@ def main() -> None:
 
                             branch_states[
                                 active_branch_id
-                            ]["backtrack_shepherd_ids"] = set(
+                            ][
+                                "backtrack_shepherd_ids"
+                            ] = set(
                                 captured_ids
                             )
 
-                            # =========================================
-                            # Anchor가 return direction을 결정한다.
-                            # =========================================
+                            # =================================================
+                            # Return direction
+                            # =================================================
 
                             if backtrack_recruit_from_corner:
-                                # 코너를 돈 Anchor는 이미 Junction 방향을 보고 있다.
+
                                 backtrack_push_yaw_deg = (
                                     anchor_yaw_deg
                                 )
-                                push_source = "AFTER_CORNER"
+
+                                push_source = (
+                                    "AFTER_CORNER"
+                                )
 
                             else:
-                                # Dead-end에서 처음 backtracking:
-                                # 탐색 방향에서 정확히 180도 회전.
+
+                                # Dead-end를 보고 있던 방향의 정확히 반대가
+                                # Junction return direction.
                                 backtrack_push_yaw_deg = (
                                     normalize_angle(
-                                        anchor_yaw_deg + 180.0
+                                        anchor_yaw_deg
+                                        + 180.0
                                     )
                                 )
-                                push_source = "TERMINAL_EVENT"
 
-                            # Anchor 자신도 같은 return heading을 사용.
+                                push_source = (
+                                    "TERMINAL_EVENT"
+                                )
+
                             anchor_yaw_deg = (
                                 backtrack_push_yaw_deg
                             )
 
-                            backtrack_recruit_from_corner = False
-                            backtrack_reverse_stable_count = 0
+                            backtrack_recruit_from_corner = (
+                                False
+                            )
 
-                            # 먼저 wall clearance를 확보한 뒤 PUSH한다.
+                            backtrack_reverse_stable_count = (
+                                0
+                            )
+
+                            # 기존 wall / robot 관통 방지 로직 유지.
                             backtrack_wall_detach_resume_mode = (
                                 "PRESSURE_PUSH"
                             )
@@ -9187,9 +10461,14 @@ def main() -> None:
                             print(
                                 "[BacktrackingTopologyCaptured] "
                                 f"branch={active_branch_id} "
-                                f"nearby={len(anchor_nearby_ids)} "
-                                f"required={backtrack_required_count} "
-                                f"captured={len(captured_ids)} "
+                                f"capture_source={capture_source} "
+                                f"hops="
+                                f"{BACKTRACK_DEAD_END_WALL_HOPS} "
+                                f"hop_counts={hop_counts} "
+                                f"required="
+                                f"{backtrack_required_count} "
+                                f"captured="
+                                f"{len(captured_ids)} "
                                 f"ids={captured_ids} "
                                 "return_yaw="
                                 f"{backtrack_push_yaw_deg:.2f} "
@@ -9334,9 +10613,7 @@ def main() -> None:
                         "PRESSURE_PUSH"
                     )
 
-                    backtrack_reverse_stable_count = (
-                        0
-                    )
+
 
                     backtrack_wall_detach_direction = (
                         None
