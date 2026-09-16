@@ -4451,7 +4451,7 @@ def collect_backtracking_seed_one_two_hop(
 
         if (
             (candidate_position - seed_position).length()
-            <= environment.COMM_RANGE
+            <= 3.0 * environment.COMM_RANGE
         ):
             one_hop.add(candidate_id)
 
@@ -4514,6 +4514,7 @@ def collect_backtracking_seed_one_two_hop(
         ],
     )
 
+# Anchor 주변에 충분한 backtracking crowd가 형성되었다고 보는 최소 robot 수
 def required_backtracking_crowd_count(
     corridor_width: float,
 ) -> int:
@@ -9407,30 +9408,94 @@ def main() -> None:
 
                                 backtrack_seed_id = None
 
+                            if not cohort_ids:
+
+                                backtrack_seed_id = None
+
                             else:
 
                                 # =============================================
-                                # 3. Hop 0~2 전체를 Shepherd formation으로 확정
-                                #
-                                # 0/1/2 hop에 포함된 NORMAL 전체가 Shepherd.
+                                # 3. 아직 Shepherd로 바꾸지 않고
+                                #    Anchor 뒤쪽 swarm이 충분히 모였는지 확인
                                 # =============================================
 
-                                formation_ready = (
-                                    start_backtracking_shepherd_formation(
-                                        observation,
-                                        set(cohort_ids),
-                                        robots_by_id,
-                                        backtrack_seed_id,
-                                        active_branch_id,
-                                        backtrack_event_valid,
+                                required_count = (
+                                    required_backtracking_crowd_count(
+                                        backtrack_required_width
                                     )
                                 )
 
-                                if formation_ready:
+                                hop0_ready = (
+                                    len(hop_layers) >= 1
+                                    and len(hop_layers[0]) > 0
+                                )
 
-                                    captured_ids = sorted(
-                                        cohort_ids
+                                hop1_ready = (
+                                    len(hop_layers) >= 2
+                                    and len(hop_layers[1]) > 0
+                                )
+
+                                hop2_ready = (
+                                    len(hop_layers) >= 3
+                                    and len(hop_layers[2]) > 0
+                                )
+
+                                crowd_ready = (
+                                    hop0_ready
+                                    and hop1_ready
+                                    and hop2_ready
+                                    and len(cohort_ids) >= required_count
+                                )
+
+                                role_debug(
+                                    "backtrack-crowd-ready",
+                                    (
+                                        "[BacktrackingCrowdCheck] "
+                                        f"branch={active_branch_id} "
+                                        f"seed={backtrack_seed_id} "
+                                        f"hop_counts={hop_counts} "
+                                        f"cohort={len(cohort_ids)} "
+                                        f"required={required_count} "
+                                        f"ready={crowd_ready}"
+                                    ),
+                                )
+
+                                if crowd_ready:
+
+                                    # =========================================
+                                    # 충분히 밀집된 순간에만
+                                    # 실제 Backtracking Shepherd 확정
+                                    # =========================================
+
+                                    formation_ids = (
+                                        select_backtracking_formation_cohort(
+                                            observation,
+                                            set(cohort_ids),
+                                            backtrack_seed_id,
+                                            required_count,
+                                        )
                                     )
+
+                                    formation_ready = (
+                                        start_backtracking_shepherd_formation(
+                                            observation,
+                                            formation_ids,
+                                            robots_by_id,
+                                            backtrack_seed_id,
+                                            active_branch_id,
+                                            backtrack_event_valid,
+                                        )
+                                    )
+
+                                    if formation_ready:
+
+                                        captured_ids = sorted(
+                                            formation_ids
+                                        )
+
+                                        # ↓ 여기 아래의 기존
+                                        # "4. Shepherd membership LOCK"
+                                        # 코드부터는 그대로 이어짐
 
                                     # =========================================
                                     # 4. Shepherd membership LOCK
