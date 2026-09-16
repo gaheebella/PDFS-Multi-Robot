@@ -124,10 +124,10 @@ W_TAU_BOUNDARY_SEARCH_DEG = 6.0
 W_TAU_GRADIENT_MAD_SCALE = 4.0
 W_TAU_MIN_GRADIENT_THRESHOLD = 0.05
 ANCHOR_YAW_DEG = -90.0
-ANCHOR_FORWARD_SPEED = 18.0 * SIMULATION_LENGTH_SCALE
+ANCHOR_FORWARD_SPEED = 24.0 * SIMULATION_LENGTH_SCALE
 
 # Junction center로 들어가는 최대 전후 속도
-ANCHOR_CENTERING_SPEED = 28.0 * SIMULATION_LENGTH_SCALE
+ANCHOR_CENTERING_SPEED = 48.0 * SIMULATION_LENGTH_SCALE
 
 ANCHOR_BRANCH_ENTRY_MARGIN = 5.0 * SIMULATION_LENGTH_SCALE
 
@@ -139,17 +139,17 @@ ANCHOR_MAX_LATERAL_SPEED = 6.0 * SIMULATION_LENGTH_SCALE
 ANCHOR_CENTER_MAX_LATERAL_SPEED = 10.0 * SIMULATION_LENGTH_SCALE
 
 # Junction center로 접근할 때 local position error gain
-ANCHOR_LOCAL_CENTER_GAIN = 4.0
+ANCHOR_LOCAL_CENTER_GAIN = 7.0
 
 ANCHOR_LOCAL_CENTER_TOLERANCE = 1.00 * SIMULATION_LENGTH_SCALE
-ANCHOR_CENTER_STABLE_SCANS = 8
+ANCHOR_CENTER_STABLE_SCANS = 3
 
 
-ANCHOR_ENTRANCE_STATIONARY_SCANS = 16
+ANCHOR_ENTRANCE_STATIONARY_SCANS = 5
 LATERAL_BASELINE_SAMPLES = 10
 TAU = LIDAR_MAX_RANGE * W_TAU_NOISE_FRACTION
 LATERAL_RANGE_JUMP_THRESHOLD = 2.0 * TAU
-STATIONARY_MIN_PERSISTENT_OBSERVATIONS = 72
+STATIONARY_MIN_PERSISTENT_OBSERVATIONS = 24
 STATIONARY_PERSISTENCE_RATIO = 0.60
 STATIONARY_ASSOCIATION_TOLERANCE_DEG = max(
     2.0 * W_TAU_MERGE_GAP_DEG,
@@ -194,7 +194,22 @@ ANCHOR_MIN_EXPLORE_SPEED = 3.0 * SIMULATION_LENGTH_SCALE
 
 DEAD_END_CONFIRM_FRAMES = 8
 
+# =========================================================
+# Anchor - swarm front following during branch exploration
+# =========================================================
 
+# Anchor가 가장 앞선 NORMAL보다
+# 몇 GRID_SPACING 앞에 있도록 할 것인지.
+ANCHOR_FRONT_TARGET_GAP_ROWS = 2.0
+
+# 거리 오차를 Anchor 속도 보정으로 바꾸는 gain.
+ANCHOR_FRONT_GAP_GAIN = 1.5
+
+# 현재 Branch corridor로 볼 lateral 범위.
+ANCHOR_FRONT_LATERAL_MARGIN_ROWS = 1.0
+
+# 너무 멀리 있는 robot은 현재 front 후보에서 제외.
+ANCHOR_FRONT_OBSERVATION_HOPS = 2.0
 
 # =========================================================
 # Marker detection
@@ -1065,9 +1080,272 @@ def follow_backtrack_corridor_with_comm_guard(
     dt: float,
 ) -> pygame.Vector2:
     """
-    Anchor가 return corridor를 따라가되,
-    captured Shepherd 전원과 direct COMM_RANGE를 유지한다.
+    Backtracking 중 Anchor는 혼자 선행하지 않는다.
+
+    1. Anchor-local 관측에서 NORMAL swarm의 선두 cohort를 찾음
+    2. 선두의 실제 observed velocity에 맞춰 전진
+    3. 선두와 목표 간격보다 가까워지면 Anchor 전진 억제
+    4. LiDAR lateral centering은 계속 사용
+    5. captured Shepherd와 direct COMM_RANGE도 유지
+
+    global/world robot position 기반 navigation은 사용하지 않는다.
     """
+
+    # =====================================================
+    # 1. 이동 전 Anchor-local observation
+    # =====================================================
+
+    observation = (
+        LocalObservationBuilder.build(
+            anchor,
+            robots,
+            lidar,
+            yaw_degrees,
+        )
+    )
+
+    robots_by_id = {
+        robot.robot_id: robot
+        for robot in robots
+    }
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    local_velocity_by_id = {
+        robot_id: local_velocity
+        for robot_id, local_velocity
+        in zip(
+            observation.robot_ids,
+            observation.velocities,
+        )
+    }
+
+    # =====================================================
+    # 2. 현재 return corridor 안의 NORMAL robot만 사용
+    #
+    # Backtracking frame:
+    # +x = Junction 복귀 방향
+    # -x = Dead-end 방향
+    # =====================================================
+
+    half_width = (
+        0.5 * KNOWN_CORRIDOR_WIDTH
+        + environment.GRID_SPACING
+    )
+
+    normal_candidates: list[
+        tuple[
+            int,
+            pygame.Vector2,
+        ]
+    ] = []
+
+    for (
+        robot_id,
+        local_position,
+    ) in local_position_by_id.items():
+
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = robots_by_id[
+            robot_id
+        ]
+
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # 현재 corridor 폭 안의 swarm만.
+        if (
+            abs(local_position.y)
+            > half_width
+        ):
+            continue
+
+        # Anchor에서 너무 멀리 떨어진 다른 영역 robot 제외.
+        if (
+            abs(local_position.x)
+            >
+            BACKTRACK_FLOW_EVAL_HOPS
+            * environment.COMM_RANGE
+        ):
+            continue
+
+        normal_candidates.append(
+            (
+                robot_id,
+                local_position,
+            )
+        )
+
+    # NORMAL이 없다면 Anchor 혼자 가지 않는다.
+    if not normal_candidates:
+
+        stop_anchor(
+            anchor
+        )
+
+        role_debug(
+            "backtrack-anchor-front-hold",
+            (
+                "[BacktrackAnchorFrontHold] "
+                "reason=NO_NORMAL_SWARM"
+            ),
+        )
+
+        return pygame.Vector2()
+
+    # =====================================================
+    # 3. Swarm 선두 추출
+    #
+    # 단일 가장 앞 robot 하나를 쓰면 outlier에 민감하므로
+    # 가장 앞쪽 NORMAL 몇 대를 cohort로 사용한다.
+    # =====================================================
+
+    normal_candidates.sort(
+        key=lambda item:
+        item[1].x,
+        reverse=True,
+    )
+
+    front_count = min(
+        len(normal_candidates),
+        max(
+            3,
+            len(normal_candidates) // 5,
+        ),
+    )
+
+    front_cohort = (
+        normal_candidates[
+            :front_count
+        ]
+    )
+
+    front_x_values = sorted(
+        local_position.x
+        for _, local_position
+        in front_cohort
+    )
+
+    # 한 대의 튀는 robot이 아니라
+    # 선두 cohort의 median longitudinal position.
+    front_x = (
+        front_x_values[
+            len(front_x_values) // 2
+        ]
+    )
+
+    front_speed_values = sorted(
+        max(
+            0.0,
+            local_velocity_by_id[
+                robot_id
+            ].x,
+        )
+        for robot_id, _
+        in front_cohort
+    )
+
+    front_speed = (
+        front_speed_values[
+            len(front_speed_values) // 2
+        ]
+    )
+
+    # =====================================================
+    # 4. Anchor가 swarm 선두와 함께 가도록 longitudinal 제어
+    #
+    # front_x:
+    #   > 0 : swarm 선두가 Anchor보다 앞
+    #   < 0 : Anchor가 이미 swarm보다 앞
+    #
+    # Anchor는 선두보다 일정 거리 뒤를 유지.
+    # =====================================================
+
+    target_front_gap = max(
+        2.0
+        * environment.ROBOT_RADIUS,
+        environment.GRID_SPACING,
+    )
+
+    front_gap_error = (
+        front_x
+        - target_front_gap
+    )
+
+    # Anchor가 이미 선두에 너무 가까이 있거나
+    # 선두보다 앞서 있으면 앞으로 가지 않는다.
+    if (
+        front_gap_error
+        <= 0.0
+    ):
+
+        forward_speed = 0.0
+
+    else:
+
+        # 군집 선두의 실제 속도를 기본으로 사용.
+        #
+        # Anchor가 뒤처진 경우에만 gap 오차만큼
+        # 약간 catch-up 허용.
+        catchup_speed = (
+            1.5
+            * front_gap_error
+        )
+
+        forward_speed = min(
+            ANCHOR_FORWARD_SPEED,
+            front_speed
+            + catchup_speed,
+        )
+
+        forward_speed = max(
+            0.0,
+            forward_speed,
+        )
+
+    # =====================================================
+    # 5. Lateral control은 기존 LiDAR corridor centering 사용
+    # =====================================================
+
+    (
+        left_range,
+        right_range,
+    ) = extract_lateral_wall_ranges(
+        observation.lidar_scan
+    )
+
+    lateral_error = (
+        right_range
+        - left_range
+    )
+
+    lateral_speed = max(
+        -ANCHOR_MAX_LATERAL_SPEED,
+        min(
+            ANCHOR_MAX_LATERAL_SPEED,
+            ANCHOR_LATERAL_GAIN
+            * lateral_error,
+        ),
+    )
+
+    # =====================================================
+    # 6. Anchor 실제 이동
+    # =====================================================
 
     before_position = (
         anchor.position.copy()
@@ -1078,18 +1356,20 @@ def follow_backtrack_corridor_with_comm_guard(
     )
 
     local_delta = (
-        follow_corridor_locally(
+        integrate_anchor_local_command(
             anchor,
-            LocalObservationBuilder.build(
-                anchor,
-                robots,
-                lidar,
-                yaw_degrees,
+            pygame.Vector2(
+                forward_speed,
+                lateral_speed,
             ),
             yaw_degrees,
             dt,
         )
     )
+
+    # =====================================================
+    # 7. 이동 후 captured Shepherd와 communication 검사
+    # =====================================================
 
     post_observation = (
         LocalObservationBuilder.build(
@@ -1100,12 +1380,9 @@ def follow_backtrack_corridor_with_comm_guard(
         )
     )
 
-    local_by_id = {
+    post_local_by_id = {
         robot_id: local_position
-        for (
-            robot_id,
-            local_position,
-        )
+        for robot_id, local_position
         in zip(
             post_observation.robot_ids,
             post_observation.relative_positions,
@@ -1114,25 +1391,26 @@ def follow_backtrack_corridor_with_comm_guard(
 
     active_shepherd_ids = {
         robot_id
-        for robot_id in shepherd_ids
+        for robot_id
+        in shepherd_ids
         if (
-            robot_id in local_by_id
-            and next(
-                robot
-                for robot
-                in robots
-                if robot.robot_id
-                == robot_id
-            ).role
+            robot_id
+            in post_local_by_id
+            and robot_id
+            in robots_by_id
+            and robots_by_id[
+                robot_id
+            ].role
             == "SHEPHERD"
         )
     }
 
     communication_ok = (
-        active_shepherd_ids
-        and
-        all(
-            local_by_id[
+        bool(
+            active_shepherd_ids
+        )
+        and all(
+            post_local_by_id[
                 robot_id
             ].length()
             <= environment.COMM_RANGE
@@ -1142,34 +1420,51 @@ def follow_backtrack_corridor_with_comm_guard(
         )
     )
 
-    if communication_ok:
-        return local_delta
+    if not communication_ok:
 
-    # 이 이동으로 통신이 끊겼다면 Anchor 이동만 취소.
-    anchor.position.update(
-        before_position
-    )
+        # Anchor 이동만 되돌린다.
+        anchor.position.update(
+            before_position
+        )
 
-    anchor.previous_position.update(
-        before_previous
-    )
+        anchor.previous_position.update(
+            before_previous
+        )
 
-    stop_anchor(
-        anchor
-    )
+        stop_anchor(
+            anchor
+        )
+
+        role_debug(
+            "backtrack-anchor-comm-hold",
+            (
+                "[BacktrackAnchorCommHold] "
+                f"shepherds="
+                f"{len(active_shepherd_ids)} "
+                "reason=COMM_RANGE"
+            ),
+        )
+
+        return pygame.Vector2()
 
     role_debug(
-        "backtrack-anchor-comm-hold",
+        "backtrack-anchor-front-follow",
         (
-            "[BacktrackAnchorCommHold] "
-            f"shepherds="
-            f"{len(active_shepherd_ids)} "
-            "reason=COMM_RANGE"
+            "[BacktrackAnchorFrontFollow] "
+            f"front_count="
+            f"{front_count} "
+            f"front_x="
+            f"{front_x:.2f} "
+            f"target_gap="
+            f"{target_front_gap:.2f} "
+            f"front_speed="
+            f"{front_speed:.2f} "
+            f"anchor_speed="
+            f"{forward_speed:.2f}"
         ),
     )
 
-    return pygame.Vector2()
-
+    return local_delta
 
 def anchor_can_command_group(
     observation: LocalObservation,
@@ -1368,12 +1663,210 @@ def find_branch_free_gap(
         )
     )
 
+def compute_branch_explore_anchor_speed_cap(
+    observation: LocalObservation,
+    robots_by_id: dict[
+        int,
+        environment.Robot,
+    ],
+    corridor_width: float,
+) -> tuple[
+    float,
+    int | None,
+    float,
+    float,
+]:
+    """
+    Branch exploration 중 Anchor가
+    swarm의 가장 앞선 NORMAL보다 일정 거리 앞에서
+    함께 움직이도록 전진 속도 상한을 계산한다.
+
+    사용 정보:
+        Anchor-relative robot position
+        Anchor-relative observed velocity
+
+    global/map robot position은 사용하지 않는다.
+
+    return:
+        speed_cap
+        front_robot_id
+        front_gap
+        front_robot_speed
+    """
+
+    half_width = (
+        0.5 * corridor_width
+        + ANCHOR_FRONT_LATERAL_MARGIN_ROWS
+        * environment.GRID_SPACING
+    )
+
+    observation_depth = (
+        ANCHOR_FRONT_OBSERVATION_HOPS
+        * environment.COMM_RANGE
+    )
+
+    candidates: list[
+        tuple[
+            int,
+            pygame.Vector2,
+            pygame.Vector2,
+        ]
+    ] = []
+
+    for (
+        robot_id,
+        local_position,
+        local_velocity,
+    ) in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+        observation.velocities,
+    ):
+
+        # Anchor 자신 제외
+        if (
+            robot_id
+            == observation.lidar_robot_id
+        ):
+            continue
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        # swarm front는 NORMAL만 본다.
+        if (
+            robot.role
+            != "NORMAL"
+        ):
+            continue
+
+        # 현재 Branch corridor 폭 밖은 제외.
+        if (
+            abs(local_position.y)
+            > half_width
+        ):
+            continue
+
+        # 현재 Anchor와 너무 멀리 떨어진 다른 영역 제외.
+        if (
+            abs(local_position.x)
+            > observation_depth
+        ):
+            continue
+
+        candidates.append(
+            (
+                robot_id,
+                local_position,
+                local_velocity,
+            )
+        )
+
+    # =====================================================
+    # 주변에 NORMAL swarm이 없다면
+    # Anchor 혼자 전진하지 않는다.
+    # =====================================================
+
+    if not candidates:
+
+        return (
+            0.0,
+            None,
+            float("inf"),
+            0.0,
+        )
+
+    # =====================================================
+    # +x가 Anchor 진행 방향.
+    #
+    # 따라서 local x가 가장 큰 NORMAL =
+    # 현재 swarm의 가장 앞선 robot.
+    # =====================================================
+
+    (
+        front_robot_id,
+        front_position,
+        front_velocity,
+    ) = max(
+        candidates,
+        key=lambda item:
+        item[1].x,
+    )
+
+    # Anchor 뒤에 있으면 양수 gap.
+    #
+    # 예:
+    # front x = -4
+    # → Anchor가 4만큼 앞에 있음.
+    front_gap = (
+        -front_position.x
+    )
+
+    target_gap = max(
+        3.0 * environment.ROBOT_RADIUS,
+        ANCHOR_FRONT_TARGET_GAP_ROWS
+        * environment.GRID_SPACING,
+    )
+
+    # NORMAL 선두가 실제 앞으로 움직이는 속도.
+    front_speed = max(
+        0.0,
+        front_velocity.x,
+    )
+
+    # =====================================================
+    # Anchor longitudinal controller
+    #
+    # target:
+    #
+    #     front robot x = -target_gap
+    #
+    # Anchor가 너무 앞:
+    #     front_gap > target_gap
+    #     → 속도 감소
+    #
+    # 너무 가까움:
+    #     front_gap < target_gap
+    #     → 속도 증가
+    # =====================================================
+
+    gap_error = (
+        target_gap
+        - front_gap
+    )
+
+    speed_cap = (
+        front_speed
+        + ANCHOR_FRONT_GAP_GAIN
+        * gap_error
+    )
+
+    speed_cap = max(
+        0.0,
+        min(
+            ANCHOR_FORWARD_SPEED,
+            speed_cap,
+        ),
+    )
+
+    return (
+        speed_cap,
+        front_robot_id,
+        front_gap,
+        front_speed,
+    )
+
+
 def move_anchor_through_free_gap(
     anchor: environment.Robot,
     scan: LidarScan,
     yaw_degrees: float,
     target_local_angle: float,
     dt: float,
+    max_forward_speed: float | None = None,
 ) -> tuple[float, pygame.Vector2]:
     """
     LiDAR free gap 방향으로 Anchor heading을
@@ -1459,6 +1952,27 @@ def move_anchor_through_free_gap(
             * speed_ratio
         )
 
+    # =====================================================
+    # Branch exploration에서 swarm front가 따라오는 속도보다
+    # Anchor가 혼자 빨리 가지 못하도록 전진 속도 제한.
+    #
+    # LiDAR가 정한 안전 속도를 증가시키지는 않고,
+    # 필요할 때 감소시키기만 한다.
+    # =====================================================
+
+    if (
+        max_forward_speed
+        is not None
+    ):
+
+        forward_speed = min(
+            forward_speed,
+            max(
+                0.0,
+                max_forward_speed,
+            ),
+        )
+
     local_delta = (
         integrate_anchor_local_command(
             anchor,
@@ -1476,6 +1990,258 @@ def move_anchor_through_free_gap(
         local_delta,
     )
 
+
+def move_anchor_with_backtracking_shepherds(
+    anchor: environment.Robot,
+    scan: LidarScan,
+    shepherd_ids: set[int],
+    robots_by_id: dict[int, environment.Robot],
+    yaw_degrees: float,
+    target_local_angle: float,
+    dt: float,
+) -> tuple[
+    float,
+    pygame.Vector2,
+    bool,
+]:
+    """
+    Backtracking corner에서 Anchor의 translation + rotation을
+    동일 Shepherd cohort가 그대로 복사한다.
+
+    Shepherd ID 재선정 없음.
+    상대 대형 그대로 유지.
+    """
+
+    active_ids = {
+        robot_id
+        for robot_id in shepherd_ids
+        if (
+            robots_by_id[robot_id].role
+            == "SHEPHERD"
+            and getattr(
+                robots_by_id[robot_id],
+                "shepherd_mode",
+                None,
+            )
+            == "PUSH"
+        )
+    }
+
+    if not active_ids:
+
+        stop_anchor(anchor)
+
+        return (
+            yaw_degrees,
+            pygame.Vector2(),
+            False,
+        )
+
+    # =====================================================
+    # 1. 이동 전 Anchor pose
+    # =====================================================
+
+    old_anchor_position = (
+        anchor.position.copy()
+    )
+
+    old_anchor_previous = (
+        anchor.previous_position.copy()
+    )
+
+    old_yaw = (
+        yaw_degrees
+    )
+
+    # =====================================================
+    # 2. Shepherd들의 현재 Anchor-local offset 저장
+    #
+    # 이것이 capture topology다.
+    # =====================================================
+
+    local_offsets = {}
+
+    old_shepherd_positions = {}
+
+    for robot_id in active_ids:
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        old_shepherd_positions[
+            robot_id
+        ] = robot.position.copy()
+
+        local_offsets[
+            robot_id
+        ] = (
+            world_offset_to_anchor_local(
+                robot.position
+                - old_anchor_position,
+                old_yaw,
+            )
+        )
+
+    # =====================================================
+    # 3. Anchor가 기존 LiDAR controller로 코너링
+    # =====================================================
+
+    (
+        new_yaw,
+        anchor_delta,
+    ) = (
+        move_anchor_through_free_gap(
+            anchor,
+            scan,
+            old_yaw,
+            target_local_angle,
+            dt,
+        )
+    )
+
+    new_anchor_position = (
+        anchor.position.copy()
+    )
+
+    # =====================================================
+    # 4. 동일 Shepherd가 새로운 Anchor pose를 그대로 복사
+    #
+    # old local offset을 new yaw로 회전시킨다.
+    # =====================================================
+
+    target_positions = {}
+
+    for robot_id in active_ids:
+
+        target_position = (
+            new_anchor_position
+            + anchor_local_to_world(
+                local_offsets[
+                    robot_id
+                ],
+                new_yaw,
+            )
+        )
+
+        # Shepherd가 벽을 통과해야 하는 motion이면
+        # 이번 Anchor motion 자체를 취소.
+        if not physical_is_walkable(
+            target_position,
+            robots_by_id[
+                robot_id
+            ].radius,
+        ):
+
+            anchor.position.update(
+                old_anchor_position
+            )
+
+            anchor.previous_position.update(
+                old_anchor_previous
+            )
+
+            stop_anchor(
+                anchor
+            )
+
+            role_debug(
+                "backtrack-corner-rigid-block",
+                (
+                    "[BacktrackCornerRigidBlock] "
+                    f"robot_id={robot_id}"
+                ),
+            )
+
+            return (
+                old_yaw,
+                pygame.Vector2(),
+                False,
+            )
+
+        target_positions[
+            robot_id
+        ] = target_position
+
+    # =====================================================
+    # 5. 실제 Shepherd rigid motion 적용
+    # =====================================================
+
+    for robot_id in active_ids:
+
+        robot = (
+            robots_by_id[
+                robot_id
+            ]
+        )
+
+        old_position = (
+            old_shepherd_positions[
+                robot_id
+            ]
+        )
+
+        target_position = (
+            target_positions[
+                robot_id
+            ]
+        )
+
+        robot.previous_position.update(
+            old_position
+        )
+
+        robot.position.update(
+            target_position
+        )
+
+        realized_velocity = (
+            (
+                target_position
+                - old_position
+            )
+            / max(
+                dt,
+                environment.EPSILON,
+            )
+        )
+
+        robot.velocity.update(
+            realized_velocity
+        )
+
+        robot.observed_velocity.update(
+            realized_velocity
+        )
+
+        robot.commanded_velocity.update(
+            realized_velocity
+        )
+
+        robot.acceleration.update(
+            0.0,
+            0.0,
+        )
+
+    role_debug(
+        "backtrack-anchor-copy",
+        (
+            "[BacktrackAnchorCopy] "
+            f"count={len(active_ids)} "
+            f"yaw={old_yaw:.2f}"
+            f"->{new_yaw:.2f} "
+            f"anchor_move="
+            f"{anchor_delta.length():.4f}"
+        ),
+    )
+
+    return (
+        new_yaw,
+        anchor_delta,
+        True,
+    )
 
 def detect_backtrack_corner(
     scan: LidarScan,
@@ -6357,7 +7123,7 @@ def create_staggered_grid_robots(
 
     anchor_index = min(
         len(used_rows) - 1,
-        center_index + 12,
+        center_index + 16,
     )
 
     anchor_row = (
@@ -6958,16 +7724,22 @@ def main() -> None:
     ) = None
 
     confirmed_branches: list[
-        dict
+    dict
     ] = []
 
     branch_states: dict = {}
+
+    # =====================================================
+    # Initial Junction formation runtime state
+    # =====================================================
 
     initial_shepherds_ready = (
         False
     )
 
-    markers_ready = False
+    markers_ready = (
+        False
+    )
 
     branch_order: list[str] = []
 
@@ -8100,6 +8872,74 @@ def main() -> None:
                             0
                         )
 
+                        # =====================================================
+                        # Swarm의 가장 앞선 NORMAL을 찾고,
+                        # 그 robot보다 일정 거리 앞을 유지하도록
+                        # Anchor의 전진 속도를 결정한다.
+                        # =====================================================
+
+                        (
+                            anchor_front_speed_cap,
+                            front_robot_id,
+                            front_gap,
+                            front_robot_speed,
+                        ) = (
+                            compute_branch_explore_anchor_speed_cap(
+                                observation,
+                                robots_by_id,
+                                KNOWN_CORRIDOR_WIDTH,
+                            )
+                        )
+
+                        if (
+                            front_robot_id
+                            is None
+                        ):
+
+                            role_debug(
+                                "branch-anchor-front-follow",
+                                (
+                                    "[BranchAnchorFrontFollow] "
+                                    f"branch={active_branch_id} "
+                                    "front_robot=None "
+                                    "anchor_speed_cap=0.000 "
+                                    "action=WAIT_FOR_SWARM"
+                                ),
+                            )
+
+                        else:
+
+                            target_gap = max(
+                                3.0
+                                * environment.ROBOT_RADIUS,
+                                ANCHOR_FRONT_TARGET_GAP_ROWS
+                                * environment.GRID_SPACING,
+                            )
+
+                            role_debug(
+                                "branch-anchor-front-follow",
+                                (
+                                    "[BranchAnchorFrontFollow] "
+                                    f"branch={active_branch_id} "
+                                    f"front_robot="
+                                    f"{front_robot_id} "
+                                    f"front_gap="
+                                    f"{front_gap:.3f} "
+                                    f"target_gap="
+                                    f"{target_gap:.3f} "
+                                    f"front_speed="
+                                    f"{front_robot_speed:.3f} "
+                                    f"anchor_speed_cap="
+                                    f"{anchor_front_speed_cap:.3f}"
+                                ),
+                            )
+
+                        # =====================================================
+                        # 기존 LiDAR free-gap navigation은 그대로 사용.
+                        #
+                        # 단, 실제 전진 속도만 swarm front 상태에 따라 제한.
+                        # =====================================================
+
                         (
                             anchor_yaw_deg,
                             explore_delta,
@@ -8110,13 +8950,14 @@ def main() -> None:
                                 anchor_yaw_deg,
                                 target_gap_angle,
                                 substep_dt,
+                                max_forward_speed=
+                                anchor_front_speed_cap,
                             )
                         )
 
                         branch_explore_traveled += (
                             explore_delta.length()
                         )
-
 
             elif (
                 anchor_motion_mode
@@ -8366,6 +9207,7 @@ def main() -> None:
                         ),
                     )
 
+
             elif (
                 anchor_motion_mode
                 == "PRESSURE_PUSH"
@@ -8386,7 +9228,11 @@ def main() -> None:
                         "PRESSURE_PUSH without backtrack push heading."
                     )
 
-                    pressure_wall_blockers = (
+                # =============================================
+                # forward PUSH 전에 wall blocker 확인
+                # =============================================
+
+                pressure_wall_blockers = (
                     backtracking_forward_wall_blockers(
                         backtrack_chain_order,
                         robots_by_id,
@@ -8397,14 +9243,17 @@ def main() -> None:
 
                 if pressure_wall_blockers:
 
+                    # 벽에 걸렸으면 현재 PUSH 중지
                     stop_anchor(
                         anchor
                     )
 
+                    # detach 완료 후 다시 PRESSURE_PUSH로 복귀
                     backtrack_wall_detach_resume_mode = (
                         "PRESSURE_PUSH"
                     )
 
+                    # detach 중에는 reverse-flow stable count 초기화
                     backtrack_reverse_stable_count = (
                         0
                     )
@@ -8423,6 +9272,7 @@ def main() -> None:
 
                 else:
 
+                    # 벽 문제가 없을 때만 실제 Pressure Push 실행
                     backtrack_contact_accelerations = (
                         update_pressure_push(
                             observation,
@@ -8433,6 +9283,7 @@ def main() -> None:
                         )
                     )
 
+                    # Anchor도 Shepherd와 함께 return corridor 이동
                     follow_backtrack_corridor_with_comm_guard(
                         anchor,
                         robots,
@@ -8441,7 +9292,6 @@ def main() -> None:
                         anchor_yaw_deg,
                         substep_dt,
                     )
-
 
 
             elif (
@@ -8620,70 +9470,39 @@ def main() -> None:
                         is not None
                     ):
 
-                        # 이 frame에서는 기존 방향으로 Shepherd를
-                        # 더 밀지 않는다.
+                        # =====================================================
+                        # 코너에서도 기존 Shepherd를 절대 release하지 않는다.
+                        #
+                        # 동일 ID / 동일 topology 유지.
+                        # Anchor의 motion을 그대로 복사하면서 코너링한다.
+                        # =====================================================
+
                         stop_anchor(
                             anchor
                         )
 
-                        current_shepherd_ids = set(
-                            backtrack_formation_ids
+                        backtrack_corner_exit_stable_count = (
+                            0
                         )
 
-                        if not anchor_can_command_group(
-                            observation,
-                            current_shepherd_ids,
-                        ):
+                        backtrack_corner_count += (
+                            1
+                        )
 
-                            stop_anchor(
-                                anchor
-                            )
+                        anchor_motion_mode = (
+                            "BACKTRACK_CORNER_TURN"
+                        )
 
-                            role_debug(
-                                "corner-release-comm-wait",
-                                (
-                                    "[BacktrackCornerReleaseWait] "
-                                    f"branch={active_branch_id} "
-                                    "reason=ANCHOR_COMM_RANGE"
-                                ),
-                            )
-
-                        else:
-
-                            release_shepherd_group(
-                                current_shepherd_ids,
-                                robots_by_id,
-                            )
-
-                            print(
-                                "[BacktrackCornerDetected] "
-                                f"branch={active_branch_id} "
-                                "corner_angle="
-                                f"{backtrack_corner_angle:.2f} "
-                                "released="
-                                f"{len(current_shepherd_ids)}"
-                            )
-
-                            branch_states[
-                                active_branch_id
-                            ][
-                                "backtrack_shepherd_ids"
-                            ].clear()
-
-                            backtrack_formation_ids.clear()
-                            backtrack_chain_order.clear()
-
-                            backtrack_seed_id = None
-                            backtrack_push_yaw_deg = None
-                            backtrack_reverse_stable_count = 0
-                            backtrack_corner_exit_stable_count = 0
-
-                            backtrack_corner_count += 1
-
-                            anchor_motion_mode = (
-                                "BACKTRACK_CORNER_TURN"
-                            )
-
+                        print(
+                            "[BacktrackCornerDetected] "
+                            f"branch={active_branch_id} "
+                            f"corner_angle="
+                            f"{backtrack_corner_angle:.2f} "
+                            f"shepherd_count="
+                            f"{len(backtrack_formation_ids)} "
+                            "release=False "
+                            "same_cohort=True"
+                        )
                     # =========================================
                     # STRAIGHT CORRIDOR
                     # Shepherd가 계속 밀고 Anchor는 LiDAR로
@@ -8692,9 +9511,16 @@ def main() -> None:
 
                     else:
 
-                        backtrack_contact_accelerations = (
-                            update_pressure_push(
-                                observation,
+                        # =========================================
+                        # STRAIGHT CORRIDOR
+                        #
+                        # FLOW_BACKTRACK 중에도 Shepherd가
+                        # wall에 다시 걸릴 수 있으므로
+                        # forward PUSH 전에 wall blocker 확인.
+                        # =========================================
+
+                        flow_wall_blockers = (
+                            backtracking_forward_wall_blockers(
                                 backtrack_chain_order,
                                 robots_by_id,
                                 backtrack_push_yaw_deg,
@@ -8702,20 +9528,217 @@ def main() -> None:
                             )
                         )
 
-                        follow_backtrack_corridor_with_comm_guard(
-                            anchor,
-                            robots,
-                            anchor_lidar,
-                            set(backtrack_formation_ids),
-                            anchor_yaw_deg,
-                            substep_dt,
-                        )
+                        if flow_wall_blockers:
 
+                            # 현재 return 이동 중지
+                            stop_anchor(
+                                anchor
+                            )
+
+                            # detach 완료 후 다시 FLOW_BACKTRACK으로 복귀
+                            backtrack_wall_detach_resume_mode = (
+                                "FLOW_BACKTRACK"
+                            )
+
+                            anchor_motion_mode = (
+                                "BACKTRACK_WALL_DETACH"
+                            )
+
+                            print(
+                                "[FlowBacktrackWallRecovery] "
+                                f"branch={active_branch_id} "
+                                "blocked_ids="
+                                f"{sorted(flow_wall_blockers)} "
+                                "resume=FLOW_BACKTRACK"
+                            )
+
+                        else:
+
+                            # 벽 문제가 없으면 기존 physical push 계속
+                            backtrack_contact_accelerations = (
+                                update_pressure_push(
+                                    observation,
+                                    backtrack_chain_order,
+                                    robots_by_id,
+                                    backtrack_push_yaw_deg,
+                                    substep_dt,
+                                )
+                            )
+
+                            # Anchor도 Shepherd와 함께 Junction 방향 이동
+                            follow_backtrack_corridor_with_comm_guard(
+                                anchor,
+                                robots,
+                                anchor_lidar,
+                                set(backtrack_formation_ids),
+                                anchor_yaw_deg,
+                                substep_dt,
+                            )
 
             elif (
                 anchor_motion_mode
                 == "BACKTRACK_CORNER_TURN"
             ):
+
+                # =====================================================
+                # SAME Shepherd cohort가 Anchor의 코너링을 그대로 복사.
+                #
+                # release 없음
+                # re-recruit 없음
+                # ID 변경 없음
+                # =====================================================
+
+                target_gap_angle = (
+                    find_branch_free_gap(
+                        observation.lidar_scan
+                    )
+                )
+
+                if (
+                    target_gap_angle
+                    is None
+                ):
+
+                    stop_anchor(
+                        anchor
+                    )
+
+                    backtrack_corner_exit_stable_count = (
+                        0
+                    )
+
+                    role_debug(
+                        "backtrack-corner-gap-wait",
+                        (
+                            "[BacktrackCornerTurnWait] "
+                            f"branch={active_branch_id} "
+                            "reason=NO_FREE_GAP"
+                        ),
+                    )
+
+                else:
+
+                    (
+                        new_anchor_yaw,
+                        _corner_delta,
+                        corner_motion_ok,
+                    ) = (
+                        move_anchor_with_backtracking_shepherds(
+                            anchor,
+                            observation.lidar_scan,
+                            set(
+                                backtrack_formation_ids
+                            ),
+                            robots_by_id,
+                            anchor_yaw_deg,
+                            target_gap_angle,
+                            substep_dt,
+                        )
+                    )
+
+                    if corner_motion_ok:
+
+                        anchor_yaw_deg = (
+                            new_anchor_yaw
+                        )
+
+                    # 현재 heading 기준으로
+                    # 새로운 straight corridor에 정렬됐는지 확인.
+                    corridor_reacquired = (
+                        backtrack_corridor_reacquired(
+                            observation.lidar_scan,
+                            target_gap_angle,
+                        )
+                    )
+
+                    if (
+                        substep_index
+                        == 0
+                    ):
+
+                        if (
+                            corridor_reacquired
+                            and
+                            corner_motion_ok
+                        ):
+
+                            backtrack_corner_exit_stable_count += (
+                                1
+                            )
+
+                        else:
+
+                            backtrack_corner_exit_stable_count = (
+                                0
+                            )
+
+                        print(
+                            "[BacktrackCornerTurn] "
+                            f"branch={active_branch_id} "
+                            f"corner_index="
+                            f"{backtrack_corner_count} "
+                            f"gap_angle="
+                            f"{target_gap_angle:.2f} "
+                            f"yaw="
+                            f"{anchor_yaw_deg:.2f} "
+                            f"aligned="
+                            f"{corridor_reacquired} "
+                            f"motion_ok="
+                            f"{corner_motion_ok} "
+                            f"stable="
+                            f"{backtrack_corner_exit_stable_count}/"
+                            f"{BACKTRACK_CORNER_EXIT_STABLE_SCANS} "
+                            f"same_shepherds="
+                            f"{len(backtrack_formation_ids)}"
+                        )
+
+                    # =================================================
+                    # 코너 통과 완료
+                    #
+                    # 기존 Shepherd 그대로.
+                    # 새 heading만 다음 PUSH 방향으로 갱신.
+                    # =================================================
+
+                    if (
+                        backtrack_corner_exit_stable_count
+                        >=
+                        BACKTRACK_CORNER_EXIT_STABLE_SCANS
+                    ):
+
+                        # 코너 이후 새로운 Junction 복귀 방향
+                        backtrack_push_yaw_deg = (
+                            anchor_yaw_deg
+                        )
+
+                        backtrack_corner_exit_stable_count = (
+                            0
+                        )
+
+                        # 새로운 corridor 기준으로
+                        # Junction entrance detector를 다시 학습.
+                        reset_junction_entrance_detector(
+                            anchor_lidar
+                        )
+
+                        # 핵심:
+                        # BACKTRACK_WAIT_SHEPHERD로 가지 않는다.
+                        #
+                        # 기존 Shepherd 그대로 FLOW_BACKTRACK 재개.
+                        anchor_motion_mode = (
+                            "FLOW_BACKTRACK"
+                        )
+
+                        print(
+                            "[BacktrackCornerExit] "
+                            f"branch={active_branch_id} "
+                            f"corner_index="
+                            f"{backtrack_corner_count} "
+                            f"new_return_yaw="
+                            f"{backtrack_push_yaw_deg:.2f} "
+                            f"same_shepherd_count="
+                            f"{len(backtrack_formation_ids)} "
+                            "recruit=False"
+                        )
 
                 # =====================================================
                 # 이전 Shepherd는 모두 NORMAL.
