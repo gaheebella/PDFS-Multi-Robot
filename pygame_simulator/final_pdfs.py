@@ -9457,7 +9457,10 @@ def main() -> None:
                                     and bool(hop_layers[1])
                                     and bool(hop_layers[2])
                                 )
+<<<<<<< HEAD
                                 
+=======
+>>>>>>> 6b218c2 (class anchor lidar 설명 전)
 
                                 role_debug(
                                     "backtrack-topology-ready",
