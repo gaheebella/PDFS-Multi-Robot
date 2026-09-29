@@ -1,0 +1,1680 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import pygame
+
+import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+
+from pygame_simulator.modules.config import (
+    ADAPTIVE_W_MARGIN_RATIO,
+    ANCHOR_EXPLORE_HALF_FOV_DEG,
+    ANCHOR_MIN_FREE_GAP_WIDTH_DEG,
+    ANCHOR_TRAVERSABLE_RANGE,
+    LATERAL_BASELINE_SAMPLES,
+    LATERAL_RANGE_JUMP_THRESHOLD,
+    LIDAR_MAX_RANGE,
+    LIDAR_RAYS,
+    STATIONARY_ASSOCIATION_TOLERANCE_DEG,
+    STATIONARY_MIN_PERSISTENT_OBSERVATIONS,
+    STATIONARY_PERSISTENCE_RATIO,
+    W_TAU_ALPHA,
+    W_TAU_NOISE_FRACTION,
+)
+
+from pygame_simulator.modules.map_geometry import (
+    KNOWN_CORRIDOR_WIDTH,
+    KNOWN_JUNCTION_DEPTH,
+    LIDAR_WALL_SEGMENTS,
+)
+
+from pygame_simulator.modules.geometry import (
+    circular_error,
+    diagonal_segment_intersection,
+    normalize_angle,
+    world_offset_to_anchor_local,
+)
+
+
+
+
+
+# left_range, right_range
+#         ↓
+# compute_adaptive_worst_wall_range()
+#         ↓
+# adaptive_worst_wall_range
+#         ↓
+# select_adaptive_w_tau_threshold(adaptive_w)
+#         ↓
+# 최종 adaptive threshold T
+
+
+
+# 좌·우 벽까지의 LiDAR 거리로 현재 통로 폭을 반영한 worst wall range를 계산
+# 이 값은 고정 임계값 대신 환경에 맞게 LiDAR의 adaptive threshold를 설정하는 기준으로 사용됨
+# 입력 거리값이 유효하지 않으면 None을 반환
+def compute_adaptive_worst_wall_range(
+    left_range: float | None,
+    right_range: float | None,
+) -> float | None:
+    if (
+        left_range is None
+        or right_range is None
+        or not math.isfinite(left_range)
+        or not math.isfinite(right_range)
+        or left_range <= 0.0
+        or right_range <= 0.0
+    ):
+        return None
+    # 앵커로부터 좌우 벽 거리의 합과 더 먼 쪽 벽 거리를 이용해 피타고라스 방식으로 worst wall range 계산
+    return math.hypot(left_range + right_range, max(left_range, right_range))
+
+
+
+
+
+# 현재 통로에서 계산된 adaptive_w를 이용해
+# Opening 판별에 사용할 최종 LiDAR 거리 임계값 T를 계산한다.
+#
+# 1. adaptive_w가 없으면 현재 벽 구조에 기반한 임계값을 만들 수 없으므로 None 반환
+# 2. lower는 adaptive_w에 margin을 추가한 값으로,
+#    정상적인 벽의 LiDAR 측정값이 Opening으로 잘못 분류되는 것을 방지하기 위한 하한값
+# 3. upper는 LiDAR 최대 측정거리에서 최대거리 부근의 noise 영역을 제외한 상한값
+# 4. lower >= upper이면 유효한 threshold 선택 구간이 존재하지 않으므로 None 반환
+# 5. 최종 threshold T는 lower와 upper 사이에서 W_TAU_ALPHA(α)의 비율로 선택
+#
+#    T = lower + α(upper - lower)
+#
+#    α가 0에 가까울수록 threshold는 lower에 가까워지고,
+#    α가 1에 가까울수록 threshold는 upper에 가까워진다.
+#    따라서 고정된 threshold가 아니라 현재 통로의 벽 거리 구조를 반영한
+#    adaptive threshold를 생성하여 이후 LiDAR ray의 Opening 여부 판별에 사용한다.
+def select_adaptive_w_tau_threshold(adaptive_w: float | None) -> float | None:
+
+    # adaptive_w를 계산하지 못한 경우 threshold 계산 불가
+    if adaptive_w is None:
+        return None
+
+    # 정상적인 벽 거리보다 일정 비율의 margin을 추가하여
+    # threshold가 선택될 수 있는 최소값(lower)을 설정
+    lower = adaptive_w * (1.0 + ADAPTIVE_W_MARGIN_RATIO)
+
+    # LiDAR 최대 측정거리 부근의 noise 영역을 제외하여
+    # threshold가 선택될 수 있는 최대값(upper)을 설정
+    upper = LIDAR_MAX_RANGE * (1.0 - W_TAU_NOISE_FRACTION)
+
+    # lower가 upper 이상이면 유효한 threshold 범위가 존재하지 않음
+    if lower >= upper:
+        return None
+
+    # lower와 upper 사이에서 α 비율만큼 이동한 위치를
+    # 최종 adaptive LiDAR threshold T로 선택
+    #
+    # T = lower + α(upper - lower)
+    return lower + W_TAU_ALPHA * (upper - lower)
+
+
+
+
+
+# 한 번의 LiDAR scan 결과를 저장하는 데이터 구조이다.
+# 각 ray의 Anchor 기준 상대 각도(angles_deg)와 측정 거리(ranges),
+# 그리고 LiDAR의 최대 측정 거리(max_range)를 하나의 객체로 묶어 관리한다.
+# map의 절대 좌표를 저장하지 않고 Anchor-local 관측값만 저장한다.
+#
+# frozen=True이므로 생성된 scan 데이터는 이후 수정할 수 없으며,
+# 하나의 시점에서 얻은 LiDAR 관측값을 고정된 상태로 유지한다.
+@dataclass(frozen=True)
+class LidarScan:
+    """Anchor-local angle/range observation, independent of map coordinates."""
+
+    # 각 LiDAR ray의 Anchor 기준 상대 각도 [degree]
+    angles_deg: tuple[float, ...]
+
+    # 각 각도에서 측정된 벽/장애물까지의 거리
+    # angles_deg와 같은 index끼리 하나의 LiDAR ray를 구성
+    ranges: tuple[float, ...]
+
+    # LiDAR가 측정할 수 있는 최대 거리
+    max_range: float
+
+
+
+
+
+# 한 시점에서 로봇 군집이 관측한 로컬 상태를 하나로 묶어 저장하는 데이터 구조이다.
+# 각 로봇의 ID, 상대 위치, 속도와 함께 현재 LiDAR 담당 Anchor의 ID 및 LiDAR scan을 저장한다.
+# 절대 map 좌표가 아니라 로봇 간 상대 위치와 Anchor-local LiDAR 정보만을 사용하므로,
+# 이후 Junction/Branch 인식과 군집 상태 판단에 필요한 runtime observation으로 사용된다.
+#
+# frozen=True이므로 한 번 생성된 관측 데이터는 이후 수정되지 않는다.
+@dataclass(frozen=True)
+class LocalObservation:
+    """The runtime boundary: relative swarm state plus one Anchor LiDAR scan."""
+
+    # 해당 관측 데이터가 생성된 시점
+    timestamp: float
+
+    # 현재 관측에 포함된 로봇들의 ID
+    robot_ids: tuple[int, ...]
+
+    # 각 로봇의 상대 위치
+    # robot_ids와 같은 index끼리 대응됨
+    relative_positions: tuple[pygame.Vector2, ...]
+
+    # 각 로봇의 현재 속도 벡터
+    # robot_ids와 같은 index끼리 대응됨
+    velocities: tuple[pygame.Vector2, ...]
+
+    # 현재 LiDAR scan을 수행한 Anchor 로봇의 ID
+    lidar_robot_id: int
+
+    # 해당 Anchor가 측정한 한 시점의 LiDAR scan 데이터
+    lidar_scan: LidarScan
+
+
+
+
+
+# LiDAR의 각 ray 거리값에 원형 이동평균(Circular Moving Average)을 적용하여
+# 순간적인 거리 측정 noise와 작은 변동을 완화하고 부드러운 range profile을 생성한다.
+# 360° LiDAR는 첫 번째 ray와 마지막 ray가 서로 인접하므로,
+# % 연산을 사용하여 배열의 양 끝도 연결된 것처럼 처리한다.
+# 이렇게 smoothing된 거리값은 이후 wall boundary의 급격한 변화와
+# Opening Candidate를 보다 안정적으로 검출하는 데 사용된다.
+def smooth_ranges(
+    ranges: tuple[float, ...] | list[float],
+    window_size: int = 5,
+) -> tuple[float, ...]:
+
+    # 이동평균 window는 중심값을 기준으로 좌우에 같은 개수의 값을 사용해야 하므로
+    # 0보다 큰 홀수만 허용한다.
+    if window_size <= 0 or window_size % 2 == 0:
+        raise ValueError("window_size must be a positive odd integer")
+
+    # 중심 ray를 기준으로 좌우 몇 개의 ray를 평균에 포함할지 계산
+    # 예: window_size=5이면 half=2 → [i-2, i-1, i, i+1, i+2] 사용
+    half = window_size // 2
+
+    # 전체 LiDAR ray 개수
+    count = len(ranges)
+
+    # 각 ray를 중심으로 주변 window_size개의 거리값을 평균낸다.
+    # (index + offset) % count를 사용하여 마지막 ray 다음을 첫 번째 ray로 연결하므로
+    # 360° LiDAR의 원형 구조를 유지한 채 moving average를 계산한다.
+    return tuple(
+        sum(
+            ranges[(index + offset) % count]
+            for offset in range(-half, half + 1)
+        )
+        / window_size
+        for index in range(count)
+    )
+
+
+
+
+
+
+# 360° LiDAR의 인접한 두 ray 사이의 거리 변화량(range gradient)을 계산한다.
+# 현재 ray의 거리값을 다음 ray의 거리값에서 빼서,
+# 벽의 끝이나 Opening 시작/끝에서 나타나는 급격한 거리 변화를 찾는 데 사용한다.
+#
+# gradient > 0 : 다음 ray에서 측정 거리가 갑자기 증가
+#                → 가까운 벽이 끝나고 먼 공간/Opening이 시작될 가능성
+# gradient < 0 : 다음 ray에서 측정 거리가 갑자기 감소
+#                → 먼 공간/Opening이 끝나고 가까운 벽이 시작될 가능성
+#
+# 마지막 ray와 첫 번째 ray도 서로 인접한 360° scan이므로
+# % count를 사용하여 원형(circular)으로 gradient를 계산한다.
+def circular_range_gradient(scan: LidarScan) -> tuple[float, ...]:
+
+    # 전체 LiDAR ray 개수
+    count = len(scan.angles_deg)
+
+    # 각 ray와 바로 다음 ray의 거리 차이를 계산
+    # Δr[i] = range[i+1] - range[i]
+    # 마지막 index에서는 다음 index를 0으로 연결하여 360° 경계를 처리
+    return tuple(
+        scan.ranges[(index + 1) % count] - scan.ranges[index]
+        for index in range(count)
+    )
+
+
+
+
+
+
+
+# LiDAR scan에서 로봇 진행 방향 기준 좌측(-90°)과 우측(+90°) 벽까지의 대표 거리를 추출한다.
+# 먼저 전체 range에 moving-average smoothing을 적용하여 LiDAR noise를 줄인다.
+# 정확히 한 개의 ray만 사용하는 대신 목표 각도 ±2° 범위의 여러 ray를 선택하고,
+# 그 거리값들의 중앙값(median)을 사용하여 좌·우 벽 거리를 안정적으로 계산한다.
+# 이렇게 얻은 left_range와 right_range는 이후 현재 통로의 폭/벽 구조를 반영한
+# adaptive worst wall range와 adaptive threshold를 계산하는 입력값으로 사용된다.
+def extract_lateral_wall_ranges(
+    scan: LidarScan,
+    window_size: int = 5,
+) -> tuple[float, float]:
+
+    # Raw LiDAR range에 원형 이동평균을 적용하여 거리 측정 noise를 완화
+    smoothed = smooth_ranges(scan.ranges, window_size)
+
+    def lateral_median(target_angle: float) -> float:
+
+        # 목표 방향(target_angle)을 중심으로 ±2° 이내에 있는 LiDAR ray들의 smoothing된 거리값만 선택한다.
+        # 각도 차이는 360° wrap-around를 고려하여 -180°~180° 범위로 계산한다.
+        nearby = [
+            measured_range
+            for angle, measured_range in zip(scan.angles_deg, smoothed)
+            if abs(((angle - target_angle + 180.0) % 360.0) - 180.0) <= 2.0
+        ]
+
+        # 선택된 여러 거리값을 정렬한 뒤 중앙값을 대표 거리로 사용하여
+        # 개별 ray의 순간적인 이상값에 덜 민감하도록 한다.
+        return sorted(nearby)[len(nearby) // 2]
+
+    # 로봇 진행 방향 기준 +90° 방향의 오른쪽 벽 거리 추출
+    right_range = lateral_median(90.0)
+
+    # 로봇 진행 방향 기준 -90° 방향의 왼쪽 벽 거리 추출
+    left_range = lateral_median(-90.0)
+
+    # 좌측 및 우측 벽까지의 대표 거리 반환
+    return left_range, right_range
+
+
+
+
+# Mobile Anchor가 사용하는 360° LiDAR의 전체 처리 과정을 담당하는 클래스
+# 360° ray 생성 → 벽까지 거리 측정 → 좌우 벽 거리 추출 → adaptive threshold 계산
+# → threshold보다 먼 ray를 Opening 후보로 분류 → gradient로 Opening 경계 보정
+# → 각 Opening의 방향과 입구 geometry를 계산한다.
+class AnchorLidar:
+    """Local 360-degree LiDAR adapted from the attached LiDAR simulator."""
+
+    def __init__(self) -> None:
+
+        # 360°를 LIDAR_RAYS 개수만큼 균등하게 나누어
+        # Anchor 기준 -180° ~ +180°의 LiDAR ray 각도를 생성한다.
+        self.angles = tuple(
+            -180.0 + 360.0 * index / LIDAR_RAYS
+            for index in range(LIDAR_RAYS)
+        )
+
+        # 각 ray의 초기 측정 거리를 LiDAR 최대 측정거리로 설정
+        self.ranges = [LIDAR_MAX_RANGE] * LIDAR_RAYS
+
+        # 각 ray가 Opening 영역으로 판정되었는지를 저장
+        # True = Opening을 지지하는 ray, False = 벽 영역
+        self.open_support = [False] * LIDAR_RAYS
+
+        # 연속된 Opening ray들을 하나의 Opening으로 묶어 저장
+        self.opening_groups: list[dict] = []
+
+        # 마지막으로 정상적으로 측정된 좌측/우측 벽 거리 저장
+        # 현재 scan에서 벽 거리 계산이 불가능할 때 이전 유효값을 사용할 수 있다.
+        self.last_valid_left_wall_range: float | None = None
+        self.last_valid_right_wall_range: float | None = None
+
+        # 마지막으로 정상적으로 계산된 adaptive worst wall range
+        self.last_valid_adaptive_w: float | None = None
+
+        # 현재 Opening 판별에 실제 사용 중인 adaptive_w
+        self.active_adaptive_w: float | None = None
+
+        # adaptive_w를 이용하여 계산된 현재 Opening 판별 threshold T
+        self.selected_w_tau_threshold: float | None = None
+
+        # 현재 threshold를 계산할 수 있는 유효한 범위가 존재하는지 저장
+        self.threshold_interval_valid = False
+
+        # Junction 접근 과정에서 threshold를 고정해서 사용할지 여부
+        self.threshold_locked = False
+
+        # threshold가 lock되었을 때 유지할 threshold와 adaptive_w
+        self.locked_w_tau_threshold: float | None = None
+        self.locked_adaptive_w: float | None = None
+
+        # 현재 LiDAR 관측에서 Junction으로 볼 수 있는 Opening 증거가 있는지 저장
+        self.junction_evidence = False
+
+        # 좌우 벽 거리의 시간에 따른 관측 기록
+        self.lateral_range_history: list[tuple[float, float]] = []
+
+        # 정상 통로에서 기준으로 사용할 좌우 벽 거리
+        self.lateral_baseline_left: float | None = None
+        self.lateral_baseline_right: float | None = None
+
+        # Anchor가 정지한 상태에서 누적한 LiDAR 관측 횟수
+        self.stationary_samples = 0
+
+        # 정지 관측 동안 지속적으로 확인되는 Opening track 저장
+        self.stationary_tracks: list[dict] = []
+
+        # 최초 LiDAR scan 상태 생성
+        self.last_scan = LidarScan(
+            self.angles,
+            tuple(self.ranges),
+            LIDAR_MAX_RANGE,
+        )
+
+    @staticmethod
+    def _ray_hit(
+        origin: pygame.Vector2,
+        direction: pygame.Vector2,
+        segment: tuple[pygame.Vector2, pygame.Vector2],
+    ) -> float | None:
+
+        # 하나의 LiDAR ray와 하나의 벽 선분이 교차하는지 계산하고,
+        # 교차한다면 ray 시작점에서 교차점까지의 거리를 반환한다.
+        # 교차하지 않거나 서로 평행하면 None을 반환한다.
+
+        # 벽 선분의 시작점과 끝점
+        start, end = segment
+
+        # 벽 선분의 방향 벡터
+        edge = end - start
+
+        # ray 방향과 벽 방향의 2D cross product
+        # 0에 가까우면 두 선이 평행하므로 교차점을 계산할 수 없다.
+        denominator = direction.x * edge.y - direction.y * edge.x
+
+        if abs(denominator) < 1.0e-10:
+            return None
+
+        # LiDAR ray 시작점에서 벽 시작점까지의 벡터
+        offset = start - origin
+
+        # ray를 따라 얼마나 이동하면 교차점에 도달하는지 계산
+        ray_t = (
+            offset.x * edge.y - offset.y * edge.x
+        ) / denominator
+
+        # 교차점이 벽 선분 내부의 어느 위치에 있는지 계산
+        # 0 <= segment_t <= 1이어야 실제 벽 선분 위에 존재한다.
+        segment_t = (
+            offset.x * direction.y - offset.y * direction.x
+        ) / denominator
+
+        # ray의 앞쪽에 있고 동시에 실제 벽 선분 내부에 교차점이 존재하면
+        # LiDAR ray에서 교차점까지의 거리 ray_t 반환
+        if (
+            ray_t >= 0.0
+            and -1.0e-9 <= segment_t <= 1.0 + 1.0e-9
+        ):
+            return ray_t
+
+        return None
+
+    def scan(
+        self,
+        position: pygame.Vector2,
+        yaw_degrees: float,
+    ) -> LidarScan:
+        """Measure wall ranges using only the Anchor's local pose and rays."""
+
+        # =====================================================
+        # 1. 360° LiDAR ray casting
+        # =====================================================
+
+        ranges: list[float] = []
+
+        for angle in self.angles:
+
+            # Anchor의 현재 yaw와 각 LiDAR ray의 상대각도를 합쳐
+            # 해당 ray가 향하는 방향 벡터를 계산
+            radians = math.radians(yaw_degrees + angle)
+
+            direction = pygame.Vector2(
+                math.cos(radians),
+                math.sin(radians),
+            )
+
+            # 현재 ray와 모든 벽 선분의 교차 여부를 검사
+            hits = (
+                self._ray_hit(
+                    position,
+                    direction,
+                    wall,
+                )
+                for wall in LIDAR_WALL_SEGMENTS
+            )
+
+            # 여러 벽과 교차했다면 Anchor에서 가장 가까운 벽을
+            # 실제 LiDAR 측정거리로 사용
+            nearest = min(
+                (
+                    hit
+                    for hit in hits
+                    if hit is not None
+                ),
+                default=LIDAR_MAX_RANGE,
+            )
+
+            # 최대 측정거리보다 먼 값은 LIDAR_MAX_RANGE로 제한
+            ranges.append(
+                min(LIDAR_MAX_RANGE, nearest)
+            )
+
+        # 현재 360° LiDAR 거리 측정 결과 저장
+        self.ranges = ranges
+
+        self.last_scan = LidarScan(
+            self.angles,
+            tuple(ranges),
+            LIDAR_MAX_RANGE,
+        )
+
+        # =====================================================
+        # 2. 좌·우 벽 거리 추출
+        # =====================================================
+
+        # Anchor 진행방향 기준 -90°/+90° 주변 ray를 이용해
+        # 현재 통로의 좌측/우측 벽까지의 대표 거리를 계산
+        left_range, right_range = (
+            extract_lateral_wall_ranges(
+                self.last_scan,
+                window_size=5,
+            )
+        )
+
+        # =====================================================
+        # 3. Adaptive worst wall range 계산
+        # =====================================================
+
+        current_w = None
+
+        # 좌우 모두 실제 벽을 관측하고 있을 때만
+        # 현재 통로 구조에 대한 adaptive_w를 계산한다.
+        if (
+            left_range < LIDAR_MAX_RANGE - 1.0
+            and right_range < LIDAR_MAX_RANGE - 1.0
+        ):
+            current_w = (
+                compute_adaptive_worst_wall_range(
+                    left_range,
+                    right_range,
+                )
+            )
+
+        # threshold가 아직 lock되지 않았다면
+        # 현재 정상적으로 계산된 좌우 벽 거리와 adaptive_w를 저장
+        if (
+            not self.threshold_locked
+            and current_w is not None
+        ):
+            self.last_valid_left_wall_range = left_range
+            self.last_valid_right_wall_range = right_range
+            self.last_valid_adaptive_w = current_w
+
+        # =====================================================
+        # 4. Adaptive threshold 결정
+        # =====================================================
+
+        if self.threshold_locked:
+
+            # threshold가 이미 lock된 경우 Junction 접근 중 측정값 변화에 따라
+            # threshold가 계속 바뀌지 않도록 기존 값을 그대로 사용
+            self.active_adaptive_w = (
+                self.locked_adaptive_w
+            )
+            self.selected_w_tau_threshold = (
+                self.locked_w_tau_threshold
+            )
+
+        else:
+
+            # 현재 adaptive_w가 정상적으로 계산되면 현재 값을 사용하고,
+            # 계산되지 않으면 마지막으로 유효했던 값을 유지한다.
+            self.active_adaptive_w = (
+                current_w
+                if current_w is not None
+                else self.last_valid_adaptive_w
+            )
+
+            # adaptive_w를 이용하여 Opening 판별용
+            # 최종 adaptive threshold T를 계산
+            self.selected_w_tau_threshold = (
+                select_adaptive_w_tau_threshold(
+                    self.active_adaptive_w
+                )
+            )
+
+        # threshold가 정상적으로 계산되었는지 확인
+        self.threshold_interval_valid = (
+            self.selected_w_tau_threshold
+            is not None
+        )
+
+        # =====================================================
+        # 5. Opening 검출
+        # =====================================================
+
+        # threshold와 LiDAR range profile을 이용하여
+        # 연속적인 Opening sector를 검출
+        self._classify_openings()
+
+        # 유효한 threshold가 존재하고 Opening이 3개 이상 관측되면
+        # 현재 scan에 Junction 구조의 증거가 있다고 판단
+        self.junction_evidence = (
+            self.threshold_interval_valid
+            and len(self.opening_groups) >= 3
+        )
+
+        # 이번 시점의 LiDAR scan 반환
+        return self.last_scan
+
+    def _classify_openings(self) -> None:
+        """Infer opening sectors solely from the Anchor's local scan."""
+
+        # =====================================================
+        # 1. LiDAR range smoothing
+        # =====================================================
+
+        # Raw LiDAR range에 원형 이동평균을 적용하여
+        # 작은 noise와 순간적인 거리 변동을 완화
+        smoothed = smooth_ranges(
+            self.last_scan.ranges,
+            window_size=5,
+        )
+
+        # 현재 adaptive threshold T
+        threshold = self.selected_w_tau_threshold
+
+        # threshold를 계산할 수 없으면 Opening 판별을 수행하지 않는다.
+        if threshold is None:
+            self.open_support = [False] * LIDAR_RAYS
+            self.opening_groups = []
+            return
+
+        # =====================================================
+        # 2. Threshold 기반 Opening ray 분류
+        # =====================================================
+
+        # smoothing된 측정거리가 threshold 이상이면
+        # 해당 ray를 "Opening을 지지하는 ray"로 분류
+        #
+        # True  → Opening 후보
+        # False → 일반 벽 영역
+        self.open_support = [
+            value >= threshold
+            for value in smoothed
+        ]
+
+        # =====================================================
+        # 3. 인접 ray 사이의 range gradient 계산
+        # =====================================================
+
+        # Δr[i] = r[i+1] - r[i]
+        #
+        # 큰 양수 gradient → 가까운 벽에서 먼 공간으로 변화
+        # 큰 음수 gradient → 먼 공간에서 가까운 벽으로 변화
+        # 이를 이용해 Opening의 시작/끝 경계를 더 정확하게 찾는다.
+        gradients = [
+            smoothed[(index + 1) % LIDAR_RAYS]
+            - smoothed[index]
+            for index in range(LIDAR_RAYS)
+        ]
+
+        self.opening_groups = []
+
+        # =====================================================
+        # 4. 연속된 Opening ray를 하나의 Opening으로 grouping
+        # =====================================================
+
+        for start in range(LIDAR_RAYS):
+
+            # 현재 ray가 Opening이고 바로 이전 ray는 Opening이 아닐 때만
+            # 새로운 Opening sector의 시작점으로 판단
+            if (
+                not self.open_support[start]
+                or self.open_support[
+                    (start - 1) % LIDAR_RAYS
+                ]
+            ):
+                continue
+
+            indices = [start]
+
+            cursor = (
+                start + 1
+            ) % LIDAR_RAYS
+
+            # 연속적으로 threshold 이상인 ray들을 하나의 그룹으로 묶는다.
+            while (
+                self.open_support[cursor]
+                and cursor != start
+            ):
+                indices.append(cursor)
+                cursor = (
+                    cursor + 1
+                ) % LIDAR_RAYS
+
+            # 너무 적은 ray로 구성된 영역은
+            # 작은 noise일 가능성이 있으므로 Opening 후보에서 제외
+            if len(indices) < 5:
+                continue
+
+            # =================================================
+            # 5. Range gradient를 이용한 Opening 경계 보정
+            # =================================================
+
+            # threshold 기반으로 얻은 대략적인 Opening 시작/끝 index
+            coarse_start = (
+                indices[0] - 1
+            ) % LIDAR_RAYS
+
+            coarse_end = (
+                indices[-1]
+            ) % LIDAR_RAYS
+
+            # 대략적인 시작 경계 주변 ±6 ray를 후보로 설정
+            start_candidates = [
+                (coarse_start + delta)
+                % LIDAR_RAYS
+                for delta in range(-6, 7)
+            ]
+
+            # 대략적인 끝 경계 주변 ±6 ray를 후보로 설정
+            end_candidates = [
+                (coarse_end + delta)
+                % LIDAR_RAYS
+                for delta in range(-6, 7)
+            ]
+
+            # 거리값이 가장 크게 증가하는 위치를
+            # Opening의 실제 시작 wall boundary로 선택
+            start_index = max(
+                start_candidates,
+                key=lambda index: gradients[index],
+            )
+
+            # 거리값이 가장 크게 감소하는 위치를
+            # Opening의 실제 끝 wall boundary로 선택
+            end_index = (
+                min(
+                    end_candidates,
+                    key=lambda index: gradients[index],
+                )
+                + 1
+            ) % LIDAR_RAYS
+
+            # =================================================
+            # 6. Opening의 각도와 폭 계산
+            # =================================================
+
+            start_angle = self.angles[start_index]
+            end_angle = self.angles[end_index]
+
+            # Opening의 angular width 계산
+            # % 360을 사용하여 -180°/+180° 경계도 처리
+            width = (
+                end_angle - start_angle
+            ) % 360.0
+
+            # 지나치게 작은 영역이나 거의 360° 전체인 영역은 제거
+            if (
+                width < 5.0
+                or width >= 359.0
+            ):
+                continue
+
+            # Opening 중앙 방향 계산
+            center_angle = (
+                (
+                    start_angle
+                    + width / 2.0
+                    + 180.0
+                )
+                % 360.0
+            ) - 180.0
+
+            # =================================================
+            # 7. Opening mouth의 양쪽 끝점 계산
+            # =================================================
+
+            start_rad = math.radians(
+                start_angle
+            )
+            end_rad = math.radians(
+                end_angle
+            )
+
+            # Opening 시작 경계의 거리와 각도를
+            # Anchor 기준 2D 상대좌표로 변환
+            mouth_a = pygame.Vector2(
+                smoothed[start_index]
+                * math.cos(start_rad),
+                smoothed[start_index]
+                * math.sin(start_rad),
+            )
+
+            # Opening 끝 경계 역시 Anchor 기준
+            # 2D 상대좌표로 변환
+            mouth_b = pygame.Vector2(
+                smoothed[end_index]
+                * math.cos(end_rad),
+                smoothed[end_index]
+                * math.sin(end_rad),
+            )
+
+            # Opening 입구를 가로지르는 벡터
+            mouth_vector = (
+                mouth_b - mouth_a
+            )
+
+            # 두 mouth endpoint가 사실상 동일하면
+            # 유효한 입구 방향을 정의할 수 없으므로 제외
+            if (
+                mouth_vector.length_squared()
+                <= environment.EPSILON
+            ):
+                continue
+
+            # =================================================
+            # 8. Branch-local 좌표축 생성
+            # =================================================
+
+            # mouth_a → mouth_b 방향의 단위벡터
+            # 즉 Branch 입구를 가로지르는 tangent 방향
+            mouth_tangent = (
+                mouth_vector.normalize()
+            )
+
+            # mouth tangent에 수직인 벡터를 만들어
+            # Branch 내부로 향하는 axis 후보 생성
+            branch_axis = pygame.Vector2(
+                -mouth_tangent.y,
+                mouth_tangent.x,
+            )
+
+            # LiDAR에서 관측된 Opening 중앙 방향 벡터
+            center_rad = math.radians(
+                center_angle
+            )
+
+            opening_direction = pygame.Vector2(
+                math.cos(center_rad),
+                math.sin(center_rad),
+            )
+
+            # branch_axis가 Opening 반대 방향을 가리키고 있다면
+            # 방향을 뒤집어 실제 Branch 내부 방향과 일치시킨다.
+            if (
+                branch_axis.dot(
+                    opening_direction
+                )
+                < 0.0
+            ):
+                branch_axis *= -1.0
+
+            # =================================================
+            # 9. 최종 Opening descriptor 저장
+            # =================================================
+
+            # 검출된 Branch 입구의 각도와 geometry를 저장한다.
+            # 모든 좌표는 Anchor 기준 상대 geometry이다.
+            self.opening_groups.append(
+                {
+                    "start_angle": start_angle,
+                    "end_angle": end_angle,
+                    "center_angle": center_angle,
+
+                    # Branch 입구의 양쪽 wall endpoint
+                    "mouth_a": mouth_a,
+                    "mouth_b": mouth_b,
+
+                    # Branch 입구 중앙점
+                    "mouth_midpoint":
+                        (mouth_a + mouth_b) * 0.5,
+
+                    # Branch 입구를 가로지르는 방향
+                    "mouth_tangent":
+                        mouth_tangent,
+
+                    # Branch 내부로 향하는 방향
+                    "branch_axis":
+                        branch_axis,
+                }
+            )
+
+
+
+
+# 현재 시점의 로봇 군집 상태를 Anchor 기준의 LocalObservation으로 생성한다.
+# 각 로봇의 world 좌표 자체를 저장하지 않고,
+# Anchor와 각 로봇 사이의 위치 차이 및 속도를 Anchor 기준 로컬 좌표계로 변환하여 저장한다.
+# 여기에 Anchor의 ID와 가장 최근 360° LiDAR scan을 함께 묶어,
+# 이후 Junction/Branch 인식 및 로봇 군집 제어가 사용하는 로컬 관측 데이터를 만든다.
+def build_local_observation(
+    anchor: environment.Robot,
+    robots: list[environment.Robot],
+    lidar: AnchorLidar,
+    anchor_yaw_degrees: float,
+) -> LocalObservation:
+
+    # 현재 simulation 시점의 모든 로컬 관측 정보를 하나의 LocalObservation으로 생성
+    return LocalObservation(
+
+        # 현재 관측이 생성된 simulation 시간
+        timestamp=environment.simulation_time,
+
+        # 현재 관측 대상인 모든 로봇의 ID 저장
+        # 이후 상대 위치/속도와 동일한 index로 대응된다.
+        robot_ids=tuple(
+            robot.robot_id
+            for robot in robots
+        ),
+
+        # 각 로봇의 위치에서 Anchor 위치를 빼서
+        # "Anchor → 해당 로봇"의 상대 위치 벡터를 계산한다.
+        #
+        # 이후 world_offset_to_anchor_local()을 통해
+        # world 방향으로 표현된 상대 벡터를
+        # Anchor 기준 (전방/후방, 우측/좌측) 좌표로 변환한다.
+        relative_positions=tuple(
+            world_offset_to_anchor_local(
+                robot.position - anchor.position,
+                anchor_yaw_degrees,
+            )
+            for robot in robots
+        ),
+
+        # 각 로봇의 관측 속도 벡터도 Anchor 기준 로컬 좌표계로 변환한다.
+        # 따라서 로봇이 Anchor 기준으로 어느 방향으로 움직이고 있는지를
+        # 로컬 정보만으로 판단할 수 있다.
+        velocities=tuple(
+            world_offset_to_anchor_local(
+                robot.observed_velocity,
+                anchor_yaw_degrees,
+            )
+            for robot in robots
+        ),
+
+        # 현재 LiDAR 관측을 수행하고 있는 Anchor 로봇의 ID
+        lidar_robot_id=anchor.robot_id,
+
+        # Anchor가 가장 최근에 측정한 360° LiDAR scan
+        lidar_scan=lidar.last_scan,
+    )
+
+
+
+
+
+# 시뮬레이터 내부의 실제 로봇 상태를 알고리즘이 사용할 수 있는
+# Anchor 기준 LocalObservation으로 변환하는 명확한 경계(interface) 역할을 하는 클래스이다.
+# 실제 변환 작업은 build_local_observation()에 위임하며,
+# 이후 알고리즘이 simulator의 world 상태에 직접 접근하지 않고
+# LocalObservation만 전달받도록 구조를 분리하는 역할을 한다.
+class LocalObservationBuilder:
+    """Explicit simulator-ground-truth to local-runtime observation boundary."""
+
+    @staticmethod
+    def build(
+        anchor: environment.Robot,
+        robots: list[environment.Robot],
+        lidar: AnchorLidar,
+        anchor_yaw_degrees: float,
+    ) -> LocalObservation:
+
+        # 별도의 객체 생성 없이 호출할 수 있는 static method로,
+        # Anchor와 전체 로봇 상태, LiDAR, Anchor yaw를 전달하여
+        # Anchor-relative LocalObservation을 생성하고 반환한다.
+        return build_local_observation(
+            anchor,
+            robots,
+            lidar,
+            anchor_yaw_degrees,
+        )
+
+
+
+
+
+# Adaptive W-τ 기반 LiDAR detector가 현재 관측에서 Junction 증거를 검출했는지 반환한다.
+# AnchorLidar.scan() 과정에서 adaptive threshold로 Opening들을 검출하고,
+# 유효한 threshold가 존재하면서 필요한 Opening 조건이 만족되면
+# lidar.junction_evidence가 True가 된다.
+# 이 함수는 해당 판정 결과만 가져와 Junction 검출 여부를 True/False로 반환한다.
+def lidar_detects_junction(lidar: AnchorLidar) -> bool:
+
+    # AnchorLidar에서 이미 계산된 Junction evidence를 boolean 값으로 반환
+    return bool(lidar.junction_evidence)
+
+
+
+
+# LiDAR scan에서 원하는 로컬 각도(target_angle)에 가장 가까운 ray를 찾아
+# 해당 방향에서 측정된 LiDAR 거리값을 반환한다.
+# circular_error()를 사용하므로 -180°/+180° 경계를 포함한 360° 원형 각도를 올바르게 비교한다.
+# 정확히 target_angle과 일치하는 ray가 없어도 가장 가까운 LiDAR ray의 측정값을 사용할 수 있다.
+def lidar_range_at_local_angle(scan: LidarScan, target_angle: float) -> float:
+    # 모든 LiDAR ray 중 target_angle과의 원형 각도 차이가 가장 작은 ray의 index를 선택
+    index = min(
+        range(len(scan.angles_deg)),
+        key=lambda item: circular_error(
+            scan.angles_deg[item],
+            target_angle,
+        ),
+    )
+
+    # 선택된 ray에서 측정된 거리값 반환
+    return float(scan.ranges[index])
+
+
+
+
+# Dead-end에서 Anchor의 로컬 LiDAR 관측만을 이용하여
+# 전방 막힌 벽(dead-end wall)의 왼쪽/오른쪽 끝점을 Anchor-local 좌표로 생성한다.
+# 전방 0° 거리와 좌·우 ±90° 벽 거리를 이용하며,
+# +x는 Anchor 전방, -y는 왼쪽, +y는 오른쪽을 의미한다.
+# 유효한 벽 거리값을 얻지 못하면 None을 반환한다.
+# 생성된 wall_left와 wall_right는 이후 Dead-end wall의 위치/폭을 표현하고,
+# wall 앞의 로봇 분포를 확인하거나 Backtracking Shepherd 형성에 사용할 수 있다.
+def extract_dead_end_wall_segment(
+    scan: LidarScan,
+) -> tuple[
+    pygame.Vector2,
+    pygame.Vector2,
+] | None:
+
+    # Anchor 정면(0°) LiDAR ray의 거리값을 가져와
+    # Dead-end 전방 벽까지의 거리를 얻는다.
+    front_range = (
+        lidar_range_at_local_angle(
+            scan,
+            0.0,
+        )
+    )
+
+    # Anchor 기준 좌측(-90°)과 우측(+90°) 벽까지의
+    # 대표 거리값을 추출한다.
+    (
+        left_range,
+        right_range,
+    ) = (
+        extract_lateral_wall_ranges(
+            scan
+        )
+    )
+
+    # 전방/좌측/우측 거리 중 하나라도
+    # NaN 또는 무한대 등 유효하지 않은 값이면
+    # Dead-end wall geometry를 만들 수 없으므로 None 반환
+    if (
+        not math.isfinite(front_range)
+        or not math.isfinite(left_range)
+        or not math.isfinite(right_range)
+    ):
+        return None
+
+    # 전방/좌측/우측 중 하나라도 LiDAR 최대 측정거리에 가까우면
+    # 해당 방향에서 실제 벽을 안정적으로 관측했다고 볼 수 없으므로
+    # Dead-end wall segment를 생성하지 않는다.
+    if (
+        front_range
+        >= scan.max_range - 1.0
+        or left_range
+        >= scan.max_range - 1.0
+        or right_range
+        >= scan.max_range - 1.0
+    ):
+        return None
+
+    # Anchor-local 좌표에서 Dead-end 전방 벽의 왼쪽 끝점 생성
+    #
+    # x = front_range → Anchor 전방의 벽까지 거리
+    # y = -left_range → Anchor 기준 왼쪽 방향
+    #
+    # wall_left = (전방 거리, 왼쪽 거리)
+    wall_left = pygame.Vector2(
+        front_range,
+        -left_range,
+    )
+
+    # Anchor-local 좌표에서 Dead-end 전방 벽의 오른쪽 끝점 생성
+    #
+    # x = front_range → 왼쪽 끝점과 동일한 전방 벽 위치
+    # y = +right_range → Anchor 기준 오른쪽 방향
+    #
+    # wall_right = (전방 거리, 오른쪽 거리)
+    wall_right = pygame.Vector2(
+        front_range,
+        right_range,
+    )
+
+    # Dead-end wall을 구성하는 왼쪽/오른쪽 끝점을 반환
+    return (
+        wall_left,
+        wall_right,
+    )
+
+
+
+
+# 새로운 corridor에 진입했을 때 Junction entrance 검출을 새로 시작할 수 있도록
+# 이전 corridor에서 누적한 좌·우 lateral LiDAR 거리 기록과 baseline을 초기화한다.
+# 이전 통로의 폭/벽 거리 기준이 새로운 통로의 Junction 검출에 영향을 주는 것을 방지한다.
+# world/map상의 절대 위치는 사용하지 않고 LiDAR의 local lateral 관측 상태만 reset한다.
+def reset_junction_entrance_detector(
+    lidar: AnchorLidar,
+) -> None:
+
+    # 이전 corridor에서 누적한 좌·우 벽 거리 관측 기록 삭제
+    lidar.lateral_range_history.clear()
+
+    # 이전 corridor에서 설정된 좌측 벽 거리 baseline 제거
+    lidar.lateral_baseline_left = None
+
+    # 이전 corridor에서 설정된 우측 벽 거리 baseline 제거
+    lidar.lateral_baseline_right = None
+
+
+
+
+
+# Anchor가 corridor를 이동하는 동안 ±90° LiDAR 거리 변화를 추적하여 Junction entrance 도달 여부를 판단한다.
+# 최근 lateral 거리의 중앙값을 현재 corridor의 좌·우 baseline으로 사용하고,
+# 현재 거리와 baseline의 차이(delta)가 양쪽 모두 threshold를 초과하면 통로가 양쪽으로 넓어진 것으로 판단한다.
+def update_junction_entrance_detector(
+    lidar: AnchorLidar,
+) -> tuple[bool, float, float, float, float]:
+
+    # 현재 Anchor 기준 왼쪽(-90°), 오른쪽(+90°) 벽 거리 측정
+    left = lidar_range_at_local_angle(lidar.last_scan, -90.0)
+    right = lidar_range_at_local_angle(lidar.last_scan, 90.0)
+    history = lidar.lateral_range_history
+
+    # baseline 계산에 필요한 lateral 관측값이 충분하지 않으면 현재 값을 누적
+    if len(history) < LATERAL_BASELINE_SAMPLES:
+        history.append((left, right))
+        return False, left, right, 0.0, 0.0
+
+    # 최근 lateral 관측값을 사용하여 현재 corridor의 좌·우 벽 거리 baseline 계산
+    window = history[-LATERAL_BASELINE_SAMPLES:]
+    baseline_left = sorted(value[0] for value in window)[LATERAL_BASELINE_SAMPLES // 2]
+    baseline_right = sorted(value[1] for value in window)[LATERAL_BASELINE_SAMPLES // 2]
+
+    # 현재 좌·우 벽 거리가 평소 corridor보다 얼마나 멀어졌는지 계산
+    delta_left, delta_right = left - baseline_left, right - baseline_right
+
+    # 좌우 벽 거리가 동시에 threshold 이상 증가하면 Junction entrance에 도달했다고 판단
+    reached = (
+        delta_left > LATERAL_RANGE_JUMP_THRESHOLD
+        and delta_right > LATERAL_RANGE_JUMP_THRESHOLD
+    )
+
+    if reached:
+        # Junction entrance 검출 당시의 corridor baseline 저장
+        lidar.lateral_baseline_left = baseline_left
+        lidar.lateral_baseline_right = baseline_right
+    else:
+        # 아직 Junction이 아니면 현재 값을 추가하여 baseline을 계속 갱신
+        history.append((left, right))
+        if len(history) > 30:
+            del history[:-30]  # 최근 30개의 관측값만 유지
+
+    # Junction 도달 여부, 현재 좌우 거리, baseline 대비 좌우 거리 변화량 반환
+    return reached, left, right, delta_left, delta_right
+
+
+
+
+# Junction entrance가 검출되어 Anchor가 정지하면, 직전 corridor의 좌·우 baseline을 이용해
+# adaptive_w와 W-τ threshold를 다시 계산하고 고정한다.
+# 정지 후 Junction 내부의 넓어진 거리값 때문에 threshold가 변하는 것을 방지하여,
+# 동일한 기준으로 stationary LiDAR scan을 누적하고 Opening들을 검증하기 위해 사용한다.
+def freeze_stationary_threshold(lidar: AnchorLidar) -> None:
+
+    # Junction 진입 직전 corridor의 좌·우 baseline으로 adaptive worst wall range 계산
+    adaptive_w = compute_adaptive_worst_wall_range(
+        lidar.lateral_baseline_left,
+        lidar.lateral_baseline_right,
+    )
+
+    # 계산된 adaptive_w를 이용해 stationary Opening 검출에 사용할 W-τ threshold 계산
+    threshold = select_adaptive_w_tau_threshold(adaptive_w)
+
+    # 유효한 corridor baseline이 없어 threshold를 만들 수 없으면 실행 중단
+    if adaptive_w is None or threshold is None:
+        raise RuntimeError("Missing lateral corridor baseline.")
+
+    # 이후 LiDAR scan에서 threshold가 다시 계산되지 않도록 현재 값을 고정
+    lidar.threshold_locked = True
+    lidar.locked_adaptive_w = lidar.active_adaptive_w = adaptive_w
+    lidar.locked_w_tau_threshold = lidar.selected_w_tau_threshold = threshold
+
+    # 새로운 stationary verification을 시작하기 위해 이전 누적 상태 초기화
+    lidar.stationary_samples = 0
+    lidar.stationary_tracks.clear()
+
+
+
+
+
+# Anchor가 Junction entrance에서 정지한 동안 반복적으로 검출되는 Opening을 추적하여
+# 일시적인 LiDAR noise가 아닌 지속적인 Branch Opening인지 확인하고 Junction을 최종 확정한다.
+# 각 Opening의 center angle을 이전 track과 매칭하여 관측 횟수와 persistence ratio를 계산하고,
+# 지속 조건을 만족하는 Opening track이 3개 이상이면 Junction으로 확인한다.
+def update_stationary_junction_confirmation(
+    lidar: AnchorLidar,
+) -> bool:
+
+    # Anchor 정지 후 수행된 LiDAR 관측 횟수 증가
+    lidar.stationary_samples += 1
+
+    # 현재 scan에서 검출된 각 Opening을 기존 stationary track과 비교
+    for opening in lidar.opening_groups:
+        center = opening["center_angle"]
+
+        # center angle이 허용 오차 이내인 기존 track을 찾아 같은 Opening으로 association
+        match = next(
+            (
+                track
+                for track in lidar.stationary_tracks
+                if circular_error(center, track["center"])
+                <= STATIONARY_ASSOCIATION_TOLERANCE_DEG
+            ),
+            None,
+        )
+
+        # 대응되는 기존 track이 없으면 새로운 Opening track 생성
+        if match is None:
+            lidar.stationary_tracks.append(
+                {
+                    "center": center,
+                    "observations": 1,
+                }
+            )
+
+        # 기존 track과 매칭되면 해당 Opening의 반복 관측 횟수 증가
+        else:
+            match["observations"] += 1
+
+    # 충분한 횟수로 관측되었고 전체 stationary scan 중 일정 비율 이상 계속 나타난
+    # Opening만 persistent Opening으로 인정
+    persistent_tracks = [
+        track
+        for track in lidar.stationary_tracks
+        if (
+            track["observations"] >= STATIONARY_MIN_PERSISTENT_OBSERVATIONS
+            and
+            track["observations"] / lidar.stationary_samples
+            >= STATIONARY_PERSISTENCE_RATIO
+        )
+    ]
+
+    # 10 scan마다 현재 threshold, 좌/정면/우 거리, Opening 및 track 상태를 출력하여 디버깅
+    if lidar.stationary_samples % 10 == 0:
+        left_range = lidar_range_at_local_angle(lidar.last_scan, -90.0)
+        front_range = lidar_range_at_local_angle(lidar.last_scan, 0.0)
+        right_range = lidar_range_at_local_angle(lidar.last_scan, 90.0)
+
+        print(
+            "[StationaryJunctionDebug] "
+            f"samples={lidar.stationary_samples} "
+            f"T={lidar.selected_w_tau_threshold:.2f} "
+            f"ranges=L:{left_range:.2f},F:{front_range:.2f},R:{right_range:.2f} "
+            f"opening_count={len(lidar.opening_groups)} "
+            f"opening_angles={[round(o['center_angle'], 1) for o in lidar.opening_groups]} "
+            f"tracks={[(round(t['center'], 1), t['observations']) for t in lidar.stationary_tracks]} "
+            f"persistent={len(persistent_tracks)}"
+        )
+
+    # 지속적으로 관측되는 Opening이 3개 이상이면 실제 Junction으로 최종 확인
+    return len(persistent_tracks) >= 3
+
+
+
+
+# Anchor 전방 반구의 LiDAR에서 충분히 멀리 열린 ray들이 연속되는 free gap을 찾고,
+# 실제 진행 가능한 폭을 가진 gap 중 가장 적합한 하나를 선택하여 그 중심 각도를 진행 방향으로 반환한다.
+def find_branch_free_gap(
+    scan: LidarScan,
+) -> float | None:
+
+    # LiDAR range의 순간적인 변동을 줄이기 위해 먼저 smoothing
+    smoothed = smooth_ranges(scan.ranges, window_size=5)
+
+    # 전체 360° scan 중 Anchor가 탐색할 전방 FOV 안의 LiDAR ray만 추출
+    samples = [
+        (angle, measured_range)
+        for angle, measured_range in zip(scan.angles_deg, smoothed)
+        if -ANCHOR_EXPLORE_HALF_FOV_DEG <= angle <= ANCHOR_EXPLORE_HALF_FOV_DEG
+    ]
+
+    gaps: list[list[tuple[float, float]]] = []
+    current_gap: list[tuple[float, float]] = []
+
+    # 측정 거리가 traversable threshold 이상인 연속 ray들을 하나의 free gap으로 grouping
+    for angle, measured_range in samples:
+        if measured_range >= ANCHOR_TRAVERSABLE_RANGE:
+            current_gap.append((angle, measured_range))
+        else:
+            if current_gap:
+                gaps.append(current_gap)
+                current_gap = []
+
+    # 마지막까지 열린 상태로 끝난 gap도 저장
+    if current_gap:
+        gaps.append(current_gap)
+
+    # 각도 폭이 너무 좁은 gap은 Anchor가 통과하기 어렵다고 보고 제외
+    valid_gaps = [
+        gap for gap in gaps
+        if gap[-1][0] - gap[0][0] >= ANCHOR_MIN_FREE_GAP_WIDTH_DEG
+    ]
+
+    # 실제 진행 가능한 free gap이 없으면 탐색 방향 없음
+    if not valid_gaps:
+        return None
+
+    # 각 free gap의 폭, 평균 LiDAR 거리, 정면과의 각도 차이를 이용해 우선순위 계산
+    def gap_score(gap):
+        start_angle = gap[0][0]
+        end_angle = gap[-1][0]
+        width = end_angle - start_angle
+        center_angle = 0.5 * (start_angle + end_angle)
+        mean_range = sum(measured_range for _, measured_range in gap) / len(gap)
+
+        # max() 기준: 넓은 gap → 평균 거리가 먼 gap → 정면에 가까운 gap 순으로 우선
+        return (width, mean_range, -abs(center_angle))
+
+    # 가장 높은 우선순위를 가진 free gap 선택
+    best_gap = max(valid_gaps, key=gap_score)
+
+    # 선택된 free gap의 중심 각도를 Anchor-local 진행 목표 방향으로 반환
+    return 0.5 * (best_gap[0][0] + best_gap[-1][0])
+
+
+
+
+# 사각형 Junction 입구에서 Anchor의 360° LiDAR Opening 정보를 이용해
+# 정면 Branch 입구의 양쪽 벽 모서리(corner)를 LiDAR range profile로부터 찾아 Anchor-local 좌표로 반환한다.
+# 이후 Base 쪽 입구의 두 corner와 함께 Junction center를 추정하는 데 사용한다.
+def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pygame.Vector2] | None:
+
+    # Junction이라면 최소 LEFT / FRONT / RIGHT의 3개 Opening이 필요하다.
+    if len(lidar.opening_groups) < 3:
+        print("[FrontCornerFail] " f"reason=NOT_ENOUGH_OPENINGS " f"count={len(lidar.opening_groups)}")
+        return None
+
+    scan = lidar.last_scan
+
+    # LiDAR range noise 때문에 잘못된 corner가 선택되는 것을 줄이기 위해 range profile을 smoothing한다.
+    smoothed = smooth_ranges(scan.ranges, window_size=5)
+
+    # =====================================================
+    # 1. LEFT / FRONT / RIGHT Opening 구분
+    # =====================================================
+
+    # Anchor 정면 0°에 가장 가까운 Opening을 FRONT로 선택
+    front_opening = min(
+        lidar.opening_groups,
+        key=lambda opening: abs(normalize_angle(opening["center_angle"])),
+    )
+
+    # -90°에 가장 가까운 Opening을 LEFT로 선택
+    left_opening = min(
+        lidar.opening_groups,
+        key=lambda opening: circular_error(opening["center_angle"], -90.0),
+    )
+
+    # +90°에 가장 가까운 Opening을 RIGHT로 선택
+    right_opening = min(
+        lidar.opening_groups,
+        key=lambda opening: circular_error(opening["center_angle"], 90.0),
+    )
+
+    # 같은 Opening이 두 방향으로 중복 선택되면 정상적인 L/F/R 구조로 볼 수 없으므로 실패
+    if front_opening is left_opening or front_opening is right_opening or left_opening is right_opening:
+        print("[FrontCornerFail] reason=DUPLICATED_OPENING")
+        return None
+
+    # 이후 corner 탐색에 사용할 각 Opening의 Anchor-local 중심각
+    left_angle = normalize_angle(left_opening["center_angle"])
+    front_angle = normalize_angle(front_opening["center_angle"])
+    right_angle = normalize_angle(right_opening["center_angle"])
+
+    # =====================================================
+    # 2. 두 Opening 사이의 실제 Junction corner 탐색
+    # =====================================================
+
+    # 두 Opening 중심각 사이의 LiDAR ray 중 range가 가장 짧은 지점을 찾는다.
+    # Opening 사이에는 Junction 벽 모서리가 존재하므로 가장 가까운 wall point를
+    # 두 Branch 사이의 물리적인 Junction corner로 사용한다.
+    def find_corner_between(angle_a: float, angle_b: float) -> tuple[pygame.Vector2, float, float] | None:
+
+        lower = min(angle_a, angle_b)
+        upper = max(angle_a, angle_b)
+
+        # 두 Opening 중심각 사이에 포함되는 LiDAR ray만 선택
+        indices = [
+            index for index, angle in enumerate(scan.angles_deg)
+            if lower <= angle <= upper
+        ]
+
+        if not indices:
+            return None
+
+        # 해당 angular interval에서 가장 가까운 wall point를 corner로 선택
+        corner_index = min(indices, key=lambda index: smoothed[index])
+
+        corner_angle = scan.angles_deg[corner_index]
+        corner_range = smoothed[corner_index]
+        radians = math.radians(corner_angle)
+
+        # polar LiDAR 측정값 (angle, range)을 Anchor-local Cartesian 좌표로 변환
+        corner = pygame.Vector2(
+            corner_range * math.cos(radians),
+            corner_range * math.sin(radians),
+        )
+
+        return corner, corner_angle, corner_range
+
+    # LEFT Opening과 FRONT Opening 사이의 Junction corner
+    left_result = find_corner_between(left_angle, front_angle)
+
+    # FRONT Opening과 RIGHT Opening 사이의 Junction corner
+    right_result = find_corner_between(front_angle, right_angle)
+
+    # 양쪽 corner를 모두 찾지 못하면 FRONT mouth geometry를 만들 수 없음
+    if left_result is None or right_result is None:
+        print("[FrontCornerFail] reason=NO_CORNER")
+        return None
+
+    front_left, front_left_angle, front_left_range = left_result
+    front_right, front_right_angle, front_right_range = right_result
+
+    # local y값을 기준으로 두 corner의 순서를 일관되게 정렬
+    if front_left.y > front_right.y:
+        front_left, front_right = front_right, front_left
+        front_left_angle, front_right_angle = front_right_angle, front_left_angle
+        front_left_range, front_right_range = front_right_range, front_left_range
+
+    # 검출된 Opening 방향과 실제 Junction corner 위치를 diagnostic으로 출력
+    print(
+        "[FrontMouthCorners] "
+        f"opening_angles=L:{left_angle:.1f},F:{front_angle:.1f},R:{right_angle:.1f} "
+        f"corner_angles=FL:{front_left_angle:.1f},FR:{front_right_angle:.1f} "
+        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+        f"ranges={front_left_range:.2f},{front_right_range:.2f}"
+    )
+
+    # FRONT Branch mouth 양쪽의 물리적 Junction corner를 Anchor-local 좌표로 반환
+    return front_left, front_right
+
+
+
+
+# 이미 탐색 순서가 정해졌으므로, 정해진 Branch 방향을 target_angle로 받아
+# 실제 LiDAR가 검출한 Opening 중 해당 방향에 가장 가까운 Opening을 선택한다.
+# target_angle과 ±60° 이내에 있는 Opening만 후보로 인정하고,
+# 그중 target_angle과 중심각 차이가 가장 작은 Opening을 선택한다.
+def get_lateral_opening(lidar: AnchorLidar, target_angle: float) -> dict | None:
+
+    # target_angle 주변 ±60° 범위에 들어오는 Opening만 후보로 선택
+    candidates = [
+        opening for opening in lidar.opening_groups
+        if abs(normalize_angle(opening["center_angle"] - target_angle)) <= 60.0
+    ]
+
+    # 해당 방향에서 Opening을 찾지 못하면 None 반환
+    if not candidates:
+        return None
+
+    # 후보 중 target_angle과 중심각이 가장 가까운 Opening을 최종 선택
+    return min(
+        candidates,
+        key=lambda opening: abs(normalize_angle(opening["center_angle"] - target_angle)),
+    )
+
+
+
+
+# 정지한 Anchor의 좌·우 Opening geometry를 이용해
+# Anchor가 Junction으로 들어온 Base 쪽 입구의 좌·우 corner를 추출한다.
+# 추출한 두 corner는 FRONT 쪽 corner와 함께 Junction center를 추정하는 데 사용한다.
+def extract_base_entrance_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pygame.Vector2] | None:
+
+    # 정해진 좌(-90°), 우(+90°) 방향에 가장 가까운 lateral Opening을 각각 선택
+    left_opening = get_lateral_opening(lidar, -90.0)
+    right_opening = get_lateral_opening(lidar, 90.0)
+
+    # 좌·우 Opening 중 하나라도 찾지 못하면 Base 입구 corner를 결정할 수 없음
+    if left_opening is None or right_opening is None:
+        return None
+
+    # LEFT Opening의 두 mouth 끝점 중 local x가 더 작은 점을 Base 입구의 한쪽 corner로 선택
+    base_left = min(
+        (left_opening["mouth_a"], left_opening["mouth_b"]),
+        key=lambda point: point.x,
+    ).copy()
+
+    # RIGHT Opening에서도 local x가 더 작은 mouth 끝점을 반대쪽 Base corner로 선택
+    base_right = min(
+        (right_opening["mouth_a"], right_opening["mouth_b"]),
+        key=lambda point: point.x,
+    ).copy()
+
+    # local y 기준으로 두 점의 좌·우 순서를 일관되게 정렬
+    if base_left.y > base_right.y:
+        base_left, base_right = base_right, base_left
+
+    # 두 corner 사이 거리 = 검출된 Base 입구 폭
+    base_width = (base_right - base_left).length()
+
+    # 두 corner의 중점 = Base 입구의 중심 위치
+    base_midpoint = (base_left + base_right) * 0.5
+
+    # 검출된 입구 폭이 알려진 corridor width와 지나치게 다르면 잘못된 corner로 판단
+    if not (KNOWN_CORRIDOR_WIDTH * 0.65 <= base_width <= KNOWN_CORRIDOR_WIDTH * 1.35):
+        print("[RejectBaseCorners] " f"reason=width width={base_width:.2f}")
+        return None
+
+    # Base 입구의 중점이 Anchor-local x=0 부근에 있어야 하므로
+    # 너무 앞/뒤로 떨어져 있으면 잘못된 Base corner 조합으로 판단
+    if abs(base_midpoint.x) > 8.0:
+        print("[RejectBaseCorners] " f"reason=depth mid_x={base_midpoint.x:.2f}")
+        return None
+
+    # 검증을 통과한 Base 쪽 입구의 두 corner 반환
+    return base_left, base_right
+
+
+
+
+# Base 쪽 2개 corner와 Front 쪽 2개 corner로 Junction의 두 대각선을 만들고,
+# 두 대각선의 교차점을 Anchor-local 좌표계의 Junction center로 추정한다.
+def estimate_local_junction_center(
+    base_left: pygame.Vector2,
+    base_right: pygame.Vector2,
+    front_left: pygame.Vector2,
+    front_right: pygame.Vector2,
+) -> pygame.Vector2 | None:
+
+    # BL→FR 대각선과 BR→FL 대각선의 교차점을 계산
+    # 사각형 Junction에서는 이 두 대각선의 교차점을 Junction center로 사용
+    center = diagonal_segment_intersection(
+        base_left,
+        front_right,
+        base_right,
+        front_left,
+    )
+
+    # 두 대각선이 실제 선분 범위 안에서 만나지 않으면
+    # 정상적인 Junction center를 추정할 수 없으므로 실패
+    if center is None:
+        print(
+            "[JunctionCenterFail] "
+            "reason=DIAGONALS_DO_NOT_INTERSECT "
+            f"BL={base_left} "
+            f"BR={base_right} "
+            f"FL={front_left} "
+            f"FR={front_right}"
+        )
+        return None
+
+    # 검출된 네 corner와 최종 Junction center를 diagnostic으로 출력
+    print(
+        "[JunctionDiagonalGeometry] "
+        f"BL=({base_left.x:.2f},{base_left.y:.2f}) "
+        f"BR=({base_right.x:.2f},{base_right.y:.2f}) "
+        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+        f"C=({center.x:.2f},{center.y:.2f})"
+    )
+
+    # Anchor에서 바라본 Junction center의 local 좌표 반환
+    return center
+
+
+
+
+
+
+# Corridor Width Estimation
+# LiDAR로 측정한 좌·우 side wall 거리를 이용해 현재 corridor 폭을 추정한다.
+# Junction opening 등으로 측정값이 비정상적이면 기본 corridor 폭을 사용한다.
+def estimate_current_corridor_width(
+    scan: LidarScan,
+) -> float:
+
+    # LiDAR에서 현재 로봇의 좌측/우측 벽까지의 거리 추출
+    left_range, right_range = extract_lateral_wall_ranges(scan)
+
+    # 양쪽 모두 실제 side wall로 측정 가능한 유효한 거리인지 확인
+    if (
+        math.isfinite(left_range)
+        and math.isfinite(right_range)
+        and left_range < scan.max_range - 1.0
+        and right_range < scan.max_range - 1.0
+    ):
+
+        # 좌측 벽 거리 + 우측 벽 거리로 현재 corridor 폭 추정
+        width = left_range + right_range
+
+        # Junction의 lateral opening을 벽으로 잘못 사용하지 않도록
+        # 알려진 corridor 폭의 75~125% 범위에 있는 측정값만 인정
+        if (
+            0.75 * KNOWN_CORRIDOR_WIDTH
+            <= width
+            <= 1.25 * KNOWN_CORRIDOR_WIDTH
+        ):
+            return width
+
+    # 정상적인 좌·우 side wall pair를 얻지 못하면 기본 corridor 폭 사용
+    return KNOWN_CORRIDOR_WIDTH
+
+
+
+
+
+# Outgoing Branch Registration
+# LiDAR로 opening 방향을 찾고 → 뒤쪽 parent corridor를 제외하고 → 나머지 opening마다 Branch ID와 입구 geometry를 만드는 함수
+# Junction 중앙에서 검출된 LiDAR opening들을 이용해 각 outgoing Branch의 Anchor-local entrance geometry를 생성한다.
+def register_outgoing_branches(
+    lidar: AnchorLidar,
+) -> list[dict]:
+
+    # 검출된 opening이 없으면 등록할 Branch 없음
+    if not lidar.opening_groups:
+        return []
+
+    # 현재 Junction에서 검출된 모든 opening 가져오기
+    openings = list(lidar.opening_groups)
+
+    # 검출된 opening의 중심각과 angular sector 출력
+    print(
+        "[CenterOpeningGroups] "
+        + " ".join(
+            f"center={opening['center_angle']:.1f} "
+            f"sector={opening['start_angle']:.1f}~{opening['end_angle']:.1f}"
+            for opening in openings
+        )
+    )
+
+    # Anchor 뒤쪽(180° ±45°) opening을 parent corridor 후보로 탐색
+    rear_candidates = [
+        opening for opening in openings
+        if circular_error(opening["center_angle"], 180.0) <= 45.0
+    ]
+
+    # 실제 rear opening이 있으면 180°에 가장 가까운 opening을 parent corridor로 판단하여 제외
+    if rear_candidates:
+        parent = min(
+            rear_candidates,
+            key=lambda opening: circular_error(opening["center_angle"], 180.0),
+        )
+        outgoing_openings = [opening for opening in openings if opening is not parent]
+
+        print(
+            "[ParentOpeningDetected] "
+            f"center={parent['center_angle']:.1f}"
+        )
+
+    # Root Junction처럼 rear opening이 검출되지 않으면 모든 opening을 outgoing으로 유지
+    else:
+        outgoing_openings = openings
+        print("[ParentOpeningNotVisible] keep_all_current_openings=True")
+
+    # Branch ID를 일관되게 부여하기 위해 local bearing 순서로 정렬
+    outgoing_openings.sort(
+        key=lambda opening: normalize_angle(opening["center_angle"])
+    )
+
+    branches: list[dict] = []
+
+    # 각 outgoing opening을 하나의 Branch로 등록
+    for index, opening in enumerate(outgoing_openings):
+        branch = dict(opening)
+        branch["id"] = f"B{index}"
+
+        # LiDAR opening center angle로 Branch 진행방향 axis 생성
+        center_rad = math.radians(branch["center_angle"])
+        axis = pygame.Vector2(
+            math.cos(center_rad),
+            math.sin(center_rad),
+        ).normalize()
+
+        # Branch axis에 수직인 entrance 횡방향 tangent 생성
+        tangent = pygame.Vector2(-axis.y, axis.x)
+
+        # Junction 중앙에서 Branch entrance까지의 거리와 entrance 반폭 설정
+        half_junction_depth = 0.5 * KNOWN_JUNCTION_DEPTH
+        half_corridor_width = 0.5 * KNOWN_CORRIDOR_WIDTH
+
+        # Junction 중앙 기준 Branch entrance 중심 계산
+        entrance_midpoint = axis * half_junction_depth
+
+        # entrance 중심에서 tangent 양쪽으로 이동하여 실제 입구 양 끝점 생성
+        entrance_a = entrance_midpoint - tangent * half_corridor_width
+        entrance_b = entrance_midpoint + tangent * half_corridor_width
+
+        # 생성한 Anchor-local Branch geometry 저장
+        branch["branch_axis"] = axis
+        branch["entrance_tangent"] = tangent
+        branch["entrance_midpoint"] = entrance_midpoint
+        branch["entrance_a"] = entrance_a
+        branch["entrance_b"] = entrance_b
+
+        # 등록된 Branch entrance geometry 출력
+        print(
+            "[TrueBranchEntrance] "
+            f"id={branch['id']} "
+            f"center_angle={branch['center_angle']:.1f} "
+            f"A=({entrance_a.x:.2f},{entrance_a.y:.2f}) "
+            f"B=({entrance_b.x:.2f},{entrance_b.y:.2f})"
+        )
+
+        branches.append(branch)
+
+    # 등록된 모든 outgoing Branch 반환
+    return branches
+
+

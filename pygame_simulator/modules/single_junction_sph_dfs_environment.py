@@ -13543,8 +13543,15 @@ def reset_dfs_state():
 
 def initialize_simulation():
     reset_dfs_state()
-    run_diagonal_local_guard_synthetic_validation()
-    robots = create_grid_robots(ROBOT_COUNT) if SPAWN_MODE == "grid" else create_random_robots(ROBOT_COUNT)
+
+    if os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1":
+        run_diagonal_local_guard_synthetic_validation()
+
+    robots = (
+        create_grid_robots(ROBOT_COUNT)
+        if SPAWN_MODE == "grid"
+        else create_random_robots(ROBOT_COUNT)
+    )
     if not robots:
         raise RuntimeError("No robots were created.")
     grid = build_spatial_grid(robots)

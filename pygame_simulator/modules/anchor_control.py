@@ -1,0 +1,796 @@
+from __future__ import annotations
+
+import math
+
+import pygame
+
+import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+
+from pygame_simulator.modules.config import (
+    ANCHOR_FORWARD_SPEED,
+    ANCHOR_LATERAL_GAIN,
+    ANCHOR_MAX_LATERAL_SPEED,
+    ANCHOR_FRONT_GAP_GAIN,
+    ANCHOR_FRONT_LATERAL_MARGIN_ROWS,
+    ANCHOR_FRONT_OBSERVATION_HOPS,
+    ANCHOR_FRONT_TARGET_GAP_ROWS,
+    ANCHOR_MAX_TURN_RATE_DEG,
+    ANCHOR_MIN_EXPLORE_SPEED,
+    ANCHOR_TRAVERSABLE_RANGE,
+    BACKTRACK_FLOW_EVAL_HOPS,
+    BACKTRACK_CORNER_MIN_TURN_DEG,
+    BACKTRACK_CORNER_EXIT_ANGLE_DEG,
+    ANCHOR_CENTERING_SPEED,
+    ANCHOR_CENTER_MAX_LATERAL_SPEED,
+    ANCHOR_LOCAL_CENTER_GAIN,
+    ANCHOR_LOCAL_CENTER_TOLERANCE,
+)
+
+from pygame_simulator.modules.map_geometry import (
+    KNOWN_CORRIDOR_WIDTH,
+)
+
+from pygame_simulator.modules.geometry import (
+    world_offset_to_anchor_local,
+    anchor_local_to_world,
+    physical_is_walkable,
+    normalize_angle,
+)
+
+from pygame_simulator.modules.perception import (
+    AnchorLidar,
+    LidarScan,
+    LocalObservation,
+    LocalObservationBuilder,
+    extract_lateral_wall_ranges,
+    lidar_range_at_local_angle,
+    find_branch_free_gap,
+)
+
+from pygame_simulator.modules.backtracking_shepherd import (
+    release_robot_to_normal,
+)
+
+from pygame_simulator.modules.utils import role_debug
+
+
+
+# 독립적으로 제어되는 Anchor를 완전히 정지시키기 위해 모든 동적 상태를 0으로 초기화한다.
+# 실제 velocity뿐만 아니라 acceleration, 제어 명령 속도(commanded_velocity),
+# 관측 속도(observed_velocity)까지 제거하여 이전 이동 명령이나 운동 상태가 남지 않도록 한다.
+# Junction entrance 도달 후 Anchor를 정지시키고 stationary LiDAR verification을 수행할 때 사용한다.
+def stop_anchor(anchor: environment.Robot) -> None:
+
+    # Anchor의 실제 현재 속도를 0으로 설정
+    anchor.velocity.update(0.0, 0.0)
+
+    # 이전 제어에서 남아 있는 가속도를 제거
+    anchor.acceleration.update(0.0, 0.0)
+
+    # Anchor에 내려진 이동 명령 속도를 제거하여 다시 움직이지 않도록 함
+    anchor.commanded_velocity.update(0.0, 0.0)
+
+    # 알고리즘이 관측하는 Anchor의 속도 역시 0으로 초기화
+    anchor.observed_velocity.update(0.0, 0.0)
+
+
+# 현재 Physical DFS state machine의 motion_mode를
+# Anchor가 실제로 수행해야 하는 명령(command) 이름으로 변환한다.
+# 즉 내부 상태 이름을 사람이 이해하기 쉬운 Anchor 행동 이름으로 매핑하여,
+# 현재 Anchor가 통로 이동, Branch 탐색, Shepherd 모집/밀기, Backtracking,
+# Junction 복귀, 다음 Branch 선택, 최종 Base 복귀 중 어떤 동작을 수행하는지 나타낸다.
+# 정의되지 않은 motion_mode가 들어오면 "UNKNOWN"을 반환한다.
+def anchor_command_name(
+    motion_mode: str,
+) -> str:
+    """Return the command that the Anchor is currently executing."""
+
+    return {
+        # 초기 Root corridor를 따라 Junction 방향으로 이동
+        "ROOT_SETUP": "FOLLOW_CORRIDOR",
+
+        # 선택된 Branch 입구로 진입
+        "BRANCH_ENTRY": "ENTER_BRANCH",
+
+        # 현재 Branch 내부를 전진하며 탐색
+        "BRANCH_EXPLORE": "EXPLORE_BRANCH",
+
+        # Backtracking에 사용할 Shepherd 로봇 모집
+        "BACKTRACK_WAIT_SHEPHERD": "RECRUIT_SHEPHERD",
+
+        # Shepherd가 NORMAL 군집을 물리적으로 밀어 Backtracking 시작
+        "PRESSURE_PUSH": "PUSH_SHEPHERD",
+
+        # 형성된 역방향 flow를 따라 Junction으로 복귀
+        "FLOW_BACKTRACK": "RETURN_TO_JUNCTION",
+
+        # Dead-end wall에서 Backtracking Shepherd를 분리
+        "BACKTRACK_WALL_DETACH": "DETACH_SHEPHERD_FROM_WALL",
+
+        # 복귀 과정에서 corridor corner 방향으로 회전
+        "BACKTRACK_CORNER_TURN": "TURN_RETURN_CORNER",
+
+        # 복귀한 Junction의 Branch 입구에서 대기
+        "RETURN_JUNCTION_ENTRANCE": "HOLD_AT_JUNCTION_MOUTH",
+
+        # 로컬 관측으로 Junction center를 추정
+        "RETURN_CENTER_ESTIMATE": "ESTIMATE_JUNCTION_CENTER",
+
+        # 추정된 Junction center 방향으로 이동
+        "RETURN_CENTER_TRANSIT": "MOVE_TO_JUNCTION_CENTER",
+
+        # Junction center에 도착한 상태로 대기
+        "RETURN_JUNCTION_CENTERED": "HOLD_AT_JUNCTION_CENTER",
+
+        # 나머지 swarm이 Junction으로 복귀할 때까지 대기
+        "WAIT_SWARM_RETURN": "WAIT_FOR_SWARM_RETURN",
+
+        # Branch 복귀 완료 후 Backtracking Shepherd 역할 해제
+        "FINALIZE_BRANCH_RETURN": "RELEASE_BACKTRACK_SHEPHERD",
+
+        # 탐색 완료된 Branch 입구의 Shepherd 경계를 다시 형성
+        "REFORM_VISITED_BRANCH_SHEPHERD": "REFORM_ENTRANCE_SHEPHERD",
+
+        # DFS 상태에 따라 다음 탐색 Branch 선택
+        "SELECT_NEXT_BRANCH": "SELECT_NEXT_BRANCH",
+
+        # Root Junction의 모든 탐색 완료 후 최종 복귀 준비
+        "ROOT_COMPLETE": "PREPARE_FINAL_RETURN",
+
+        # Base 방향 최종 복귀를 위한 push 역할 할당
+        "FINAL_RETURN_PREP": "ASSIGN_FINAL_PUSH",
+
+        # 양쪽에 분산된 swarm이 합류할 때까지 대기
+        "FINAL_WAIT_SIDE_MERGE": "WAIT_SIDE_SWARM_MERGE",
+
+        # 군집을 Base 방향으로 최종적으로 밀어 복귀
+        "FINAL_BASE_PUSH": "FINAL_BASE_PUSH",
+
+        # Anchor 자체를 Base로 최종 복귀
+        "FINAL_ANCHOR_RETURN": "RETURN_ANCHOR_TO_BASE",
+
+        # 전체 Physical DFS 탐색 및 복귀 완료
+        "SYSTEM_COMPLETE": "SYSTEM_STOP",
+
+    # 등록되지 않은 motion_mode이면 UNKNOWN 반환
+    }.get(
+        motion_mode,
+        "UNKNOWN",
+    )
+
+# Anchor-local 좌표계에서 주어진 속도 명령을 실제 시뮬레이션 이동으로 적용하고,
+# 실제로 이동한 거리를 다시 Anchor-local 좌표계의 odometry로 반환한다.
+# 이동 전에는 충돌 여부를 검사하며, 이동할 수 없는 위치라면 Anchor를 정지시킨다.
+def integrate_anchor_local_command(
+    anchor: environment.Robot,
+    local_velocity: pygame.Vector2,
+    yaw_degrees: float,
+    dt: float,
+) -> pygame.Vector2:
+    """Actuate a local command and return actual local-frame odometry."""
+
+    # 이동 전 Anchor 위치 저장 → 이후 실제 이동량(odometry) 계산에 사용
+    previous_position = anchor.position.copy()
+
+    # Anchor-local 속도 명령을 시뮬레이션 world 방향의 속도 벡터로 변환
+    world_velocity = anchor_local_to_world(local_velocity, yaw_degrees)
+
+    # 속도 × 시간으로 이번 step에서 이동할 다음 위치 계산
+    next_position = anchor.position + world_velocity * dt
+    anchor.previous_position.update(anchor.position)
+
+    # 다음 위치가 벽과 충돌하지 않고 실제로 이동 가능한지 검사
+    if physical_is_walkable(next_position, anchor.radius):
+        # 이동 가능하면 계산된 위치와 속도를 Anchor에 실제 적용
+        anchor.position.update(next_position)
+        anchor.velocity.update(world_velocity)
+    else:
+        # 벽과 충돌할 경우 위치는 변경하지 않고 속도를 0으로 설정
+        anchor.velocity.update(0.0, 0.0)
+
+    # 독립 Anchor 제어에서는 별도의 가속도 적분 없이 현재 이동 결과를 상태에 반영
+    anchor.acceleration.update(0.0, 0.0)
+    anchor.commanded_velocity.update(anchor.velocity)
+    anchor.observed_velocity.update(anchor.velocity)
+
+    # 실제로 이동한 world-frame 변위를 다시 Anchor-local 좌표계로 변환하여 반환
+    # 따라서 명령한 이동량이 아니라 충돌 검사까지 반영된 실제 odometry가 반환됨
+    return world_offset_to_anchor_local(
+        anchor.position - previous_position,
+        yaw_degrees,
+    )
+
+
+# Anchor가 통로를 전진하면서 좌·우 LiDAR 거리만 이용해 통로 중앙을 유지하도록 제어한다.
+# 좌우 벽 거리 차이를 lateral error로 계산하고, 그 차이에 비례해 좌우 보정 속도를 생성한다.
+# 최종적으로 일정한 전진 속도 + lateral 보정 속도를 Anchor-local 명령으로 전달한다.
+def follow_corridor_locally(
+    anchor: environment.Robot,
+    observation: LocalObservation,
+    yaw_degrees: float,
+    dt: float,
+) -> pygame.Vector2:
+    """Move forward while centring from only local left/right LiDAR returns."""
+
+    # 현재 LiDAR scan에서 Anchor 기준 좌측(-90°), 우측(+90°) 벽 거리 추출
+    left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
+
+    # 좌우 벽 거리 차이로 통로 중앙에서 얼마나 벗어났는지 계산
+    # 두 거리가 같으면 error=0이므로 중앙에 위치한 상태
+    lateral_error = right_range - left_range
+
+    # lateral error에 gain을 곱해 좌우 보정 속도를 계산하고,
+    # 너무 큰 횡방향 이동을 막기 위해 최대 속도 범위로 제한
+    lateral_speed = max(-ANCHOR_MAX_LATERAL_SPEED, min(ANCHOR_MAX_LATERAL_SPEED, ANCHOR_LATERAL_GAIN * lateral_error))
+
+    # local x축으로 일정한 속도로 전진하면서,
+    # local y축으로 lateral_speed만큼 보정하여 통로 중앙을 따라 이동
+    # 실제 이동 후 Anchor-local odometry를 반환
+    return integrate_anchor_local_command(
+        anchor,
+        pygame.Vector2(ANCHOR_FORWARD_SPEED, lateral_speed),
+        yaw_degrees,
+        dt,
+    )
+
+
+# Backtracking 중 Anchor가 NORMAL swarm보다 혼자 앞서가지 않도록 선두 cohort를 따라 이동시킨다.
+# NORMAL 선두의 위치·속도로 전진 속도를 결정하고 LiDAR로 통로 중앙을 유지하며,
+# 이동 후 captured Shepherd와의 직접 통신 거리(COMM_RANGE)가 유지되는지도 검사한다.
+def follow_backtrack_corridor_with_comm_guard(
+    anchor: environment.Robot,
+    robots: list[environment.Robot],
+    lidar: AnchorLidar,
+    shepherd_ids: set[int],
+    yaw_degrees: float,
+    dt: float,
+) -> pygame.Vector2:
+
+    # 현재 로봇들의 위치·속도를 Anchor-local 관측으로 생성
+    observation = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+    robots_by_id = {robot.robot_id: robot for robot in robots}
+    local_position_by_id = {robot_id: local_position for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)}
+    local_velocity_by_id = {robot_id: local_velocity for robot_id, local_velocity in zip(observation.robot_ids, observation.velocities)}
+
+    # 현재 return corridor 폭 안에 있고 Anchor에서 일정 통신 범위 내에 있는 NORMAL 로봇만 후보로 선택
+    half_width = 0.5 * KNOWN_CORRIDOR_WIDTH + environment.GRID_SPACING
+    normal_candidates: list[tuple[int, pygame.Vector2]] = []
+
+    for robot_id, local_position in local_position_by_id.items():
+        if robot_id == observation.lidar_robot_id:
+            continue  # Anchor 자신 제외
+
+        robot = robots_by_id[robot_id]
+        if robot.role != "NORMAL":
+            continue  # NORMAL 로봇만 사용
+        if abs(local_position.y) > half_width:
+            continue  # 현재 corridor 폭 밖의 로봇 제외
+        if abs(local_position.x) > BACKTRACK_FLOW_EVAL_HOPS * environment.COMM_RANGE:
+            continue  # Anchor에서 너무 멀리 떨어진 로봇 제외
+
+        normal_candidates.append((robot_id, local_position))
+
+    # 따라갈 NORMAL swarm이 없으면 Anchor가 혼자 선행하지 않고 정지
+    if not normal_candidates:
+        stop_anchor(anchor)
+        role_debug("backtrack-anchor-front-hold", "[BacktrackAnchorFrontHold] reason=NO_NORMAL_SWARM")
+        return pygame.Vector2()
+
+    # +x(Junction 복귀 방향) 기준으로 가장 앞쪽 NORMAL들을 선두 cohort로 선정
+    normal_candidates.sort(key=lambda item: item[1].x, reverse=True)
+    front_count = min(len(normal_candidates), max(3, len(normal_candidates) // 5))
+    front_cohort = normal_candidates[:front_count]
+
+    # 한 대의 outlier 대신 선두 cohort의 중앙값을 대표 선두 위치로 사용
+    front_x_values = sorted(local_position.x for _, local_position in front_cohort)
+    front_x = front_x_values[len(front_x_values) // 2]
+
+    # 선두 cohort의 실제 Junction 방향 속도 중앙값을 대표 전진 속도로 사용
+    front_speed_values = sorted(max(0.0, local_velocity_by_id[robot_id].x) for robot_id, _ in front_cohort)
+    front_speed = front_speed_values[len(front_speed_values) // 2]
+
+    # Anchor가 NORMAL 선두보다 일정 거리 뒤를 유지하도록 목표 간격 계산
+    target_front_gap = max(2.0 * environment.ROBOT_RADIUS, environment.GRID_SPACING)
+    front_gap_error = front_x - target_front_gap
+
+    # Anchor가 선두에 너무 가까우면 정지하고, 뒤처진 경우에만 선두 속도에 catch-up 속도를 추가
+    if front_gap_error <= 0.0:
+        forward_speed = 0.0
+    else:
+        catchup_speed = 1.5 * front_gap_error
+        forward_speed = min(ANCHOR_FORWARD_SPEED, front_speed + catchup_speed)
+        forward_speed = max(0.0, forward_speed)
+
+    # 좌·우 LiDAR 거리 차이를 이용해 Backtracking 중에도 corridor 중앙 유지
+    left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
+    lateral_error = right_range - left_range
+    lateral_speed = max(-ANCHOR_MAX_LATERAL_SPEED, min(ANCHOR_MAX_LATERAL_SPEED, ANCHOR_LATERAL_GAIN * lateral_error))
+
+    # 계산한 전진·횡방향 속도로 Anchor를 실제 이동시키고 local odometry 저장
+    before_position = anchor.position.copy()
+    before_previous = anchor.previous_position.copy()
+    local_delta = integrate_anchor_local_command(anchor, pygame.Vector2(forward_speed, lateral_speed), yaw_degrees, dt)
+
+    # 이동 후 새로운 Anchor-local 관측을 생성하여 captured Shepherd와의 통신 상태 확인
+    post_observation = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+    post_local_by_id = {robot_id: local_position for robot_id, local_position in zip(post_observation.robot_ids, post_observation.relative_positions)}
+
+    # captured ID 중 현재 실제 SHEPHERD 역할을 유지하고 있는 로봇만 추출
+    active_shepherd_ids = {
+        robot_id for robot_id in shepherd_ids
+        if robot_id in post_local_by_id
+        and robot_id in robots_by_id
+        and robots_by_id[robot_id].role == "SHEPHERD"
+    }
+
+    # 모든 active Shepherd가 Anchor와 직접 COMM_RANGE 안에 있는지 검사
+    communication_ok = bool(active_shepherd_ids) and all(
+        post_local_by_id[robot_id].length() <= environment.COMM_RANGE
+        for robot_id in active_shepherd_ids
+    )
+
+    # Anchor 이동으로 Shepherd와의 통신이 끊겼다면 방금 이동을 취소하고 정지
+    if not communication_ok:
+        anchor.position.update(before_position)
+        anchor.previous_position.update(before_previous)
+        stop_anchor(anchor)
+        role_debug(
+            "backtrack-anchor-comm-hold",
+            f"[BacktrackAnchorCommHold] shepherds={len(active_shepherd_ids)} reason=COMM_RANGE",
+        )
+        return pygame.Vector2()
+
+    # 정상적으로 swarm 선두를 따라가고 있는 현재 제어 상태 출력
+    role_debug(
+        "backtrack-anchor-front-follow",
+        f"[BacktrackAnchorFrontFollow] front_count={front_count} front_x={front_x:.2f} "
+        f"target_gap={target_front_gap:.2f} front_speed={front_speed:.2f} anchor_speed={forward_speed:.2f}",
+    )
+
+    # 충돌 및 통신 조건까지 반영된 Anchor의 실제 local 이동량 반환
+    return local_delta
+
+
+# Anchor가 특정 로봇 그룹 전체에 직접 명령을 전달할 수 있는 통신 범위 내에 있는지 확인한다.
+# 각 로봇의 Anchor-local 상대 위치를 이용해 Anchor와의 거리를 계산하고,
+# group_ids의 모든 로봇이 COMM_RANGE 이내에 있을 때만 True를 반환한다.
+def anchor_can_command_group(
+    observation: LocalObservation,
+    group_ids: set[int],
+) -> bool:
+
+    # robot ID별 Anchor-local 상대 위치를 빠르게 조회할 수 있도록 dictionary 생성
+    local_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(observation.robot_ids, observation.relative_positions)
+    }
+
+    # 그룹이 비어 있지 않고, 모든 로봇이 관측되며 Anchor와 직접 통신 가능한 거리 안에 있는지 확인
+    return bool(
+        group_ids
+        and all(
+            robot_id in local_by_id
+            and local_by_id[robot_id].length() <= environment.COMM_RANGE
+            for robot_id in group_ids
+        )
+    )
+
+
+# Branch 탐색 중 Anchor가 NORMAL swarm 선두보다 일정 거리 앞을 유지하면서 함께 이동하도록 전진 속도 상한을 계산한다.
+# Anchor-relative 위치·속도만 사용하며, 선두와의 간격이 너무 크면 감속하고 너무 가까우면 가속한다.
+def compute_branch_explore_anchor_speed_cap(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    corridor_width: float,
+) -> tuple[float, int | None, float, float]:
+
+    # 현재 Branch corridor 폭에 여유 margin을 추가하여 선두 NORMAL 후보를 찾을 횡방향 범위 설정
+    half_width = 0.5 * corridor_width + ANCHOR_FRONT_LATERAL_MARGIN_ROWS * environment.GRID_SPACING
+
+    # Anchor 주변에서 swarm 선두를 탐색할 종방향 관측 거리 설정
+    observation_depth = ANCHOR_FRONT_OBSERVATION_HOPS * environment.COMM_RANGE
+
+    candidates: list[tuple[int, pygame.Vector2, pygame.Vector2]] = []
+
+    # Anchor-local 관측에서 현재 Branch 내부의 NORMAL 로봇만 선두 후보로 추출
+    for robot_id, local_position, local_velocity in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+        observation.velocities,
+    ):
+        if robot_id == observation.lidar_robot_id:
+            continue  # Anchor 자신 제외
+
+        robot = robots_by_id[robot_id]
+        if robot.role != "NORMAL":
+            continue  # swarm 선두 판단에는 NORMAL만 사용
+        if abs(local_position.y) > half_width:
+            continue  # 현재 Branch corridor 폭 밖의 로봇 제외
+        if abs(local_position.x) > observation_depth:
+            continue  # Anchor에서 너무 멀리 떨어진 로봇 제외
+
+        candidates.append((robot_id, local_position, local_velocity))
+
+    # 주변에 NORMAL swarm이 없으면 Anchor가 혼자 선행하지 않도록 전진 속도를 0으로 제한
+    if not candidates:
+        return 0.0, None, float("inf"), 0.0
+
+    # Anchor-local +x가 진행 방향이므로 x가 가장 큰 NORMAL을 현재 swarm의 선두 로봇으로 선택
+    front_robot_id, front_position, front_velocity = max(candidates, key=lambda item: item[1].x)
+
+    # 선두 NORMAL이 Anchor 뒤에 있는 거리 계산: front_position.x=-4이면 Anchor가 4만큼 앞에 있음
+    front_gap = -front_position.x
+
+    # Anchor가 NORMAL 선두보다 유지해야 할 목표 거리 설정
+    target_gap = max(
+        3.0 * environment.ROBOT_RADIUS,
+        ANCHOR_FRONT_TARGET_GAP_ROWS * environment.GRID_SPACING,
+    )
+
+    # 선두 NORMAL의 실제 진행 방향(+x) 속도 사용
+    front_speed = max(0.0, front_velocity.x)
+
+    # 목표 간격과 현재 간격의 오차 계산
+    # 양수: Anchor와 선두가 너무 가까움 → Anchor 속도 증가
+    # 음수: Anchor가 너무 앞서 있음 → Anchor 속도 감소
+    gap_error = target_gap - front_gap
+
+    # 선두 NORMAL의 실제 속도를 기준으로 gap error에 비례하여 Anchor 속도 상한 조절
+    speed_cap = front_speed + ANCHOR_FRONT_GAP_GAIN * gap_error
+
+    # 최종 속도 상한을 0 ~ ANCHOR_FORWARD_SPEED 범위로 제한
+    speed_cap = max(0.0, min(ANCHOR_FORWARD_SPEED, speed_cap))
+
+    # 속도 상한, 선두 NORMAL ID, 현재 선두 간격, 선두 속도 반환
+    return speed_cap, front_robot_id, front_gap, front_speed
+
+
+# LiDAR가 찾은 free gap 방향으로 Anchor의 yaw를 조금씩 회전시키면서 전진시킨다.
+# 정면 장애물 거리와 회전량에 따라 전진 속도를 조절하고, 필요하면 swarm 선두 기준 속도 상한도 적용한다.
+def move_anchor_through_free_gap(
+    anchor: environment.Robot,
+    scan: LidarScan,
+    yaw_degrees: float,
+    target_local_angle: float,
+    dt: float,
+    max_forward_speed: float | None = None,
+) -> tuple[float, pygame.Vector2]:
+
+    # 한 step에서 Anchor가 회전할 수 있는 최대 각도 계산
+    max_turn_this_step = ANCHOR_MAX_TURN_RATE_DEG * dt
+
+    # free gap 방향으로 회전하되 최대 회전 속도를 넘지 않도록 제한
+    applied_turn = max(-max_turn_this_step, min(max_turn_this_step, target_local_angle))
+
+    # 실제 적용된 회전량을 현재 yaw에 더해 새로운 Anchor heading 계산
+    new_yaw = normalize_angle(yaw_degrees + applied_turn)
+
+    # Anchor 정면(0°)의 LiDAR 거리 확인
+    front_range = lidar_range_at_local_angle(scan, 0.0)
+
+    # 정면이 막혀 있고 목표 free gap이 옆쪽에 있으면 전진하지 않고 먼저 제자리 회전
+    if front_range < ANCHOR_TRAVERSABLE_RANGE and abs(target_local_angle) > 30.0:
+        forward_speed = 0.0
+
+    else:
+        # 정면 공간이 충분히 열려 있는 정도를 0~1 비율로 계산
+        clearance_ratio = max(0.0, min(1.0, front_range / ANCHOR_TRAVERSABLE_RANGE))
+
+        # 회전각이 클수록 전진 속도를 낮추고, 최소 20%의 비율은 유지
+        turn_ratio = max(0.20, 1.0 - abs(target_local_angle) / 90.0)
+
+        # 장애물 여유와 회전 정도 중 더 보수적인 값을 속도 결정에 사용
+        speed_ratio = min(clearance_ratio, turn_ratio)
+
+        # speed_ratio에 따라 최소 탐색 속도~최대 전진 속도 사이에서 실제 전진 속도 계산
+        forward_speed = ANCHOR_MIN_EXPLORE_SPEED + (ANCHOR_FORWARD_SPEED - ANCHOR_MIN_EXPLORE_SPEED) * speed_ratio
+
+    # swarm 선두를 기준으로 계산된 속도 상한이 있으면 Anchor가 그보다 빠르게 전진하지 못하도록 제한
+    # LiDAR가 계산한 안전 속도를 증가시키지는 않고 필요할 때 감소시키기만 한다.
+    if max_forward_speed is not None:
+        forward_speed = min(forward_speed, max(0.0, max_forward_speed))
+
+    # 갱신된 yaw 방향으로 Anchor를 실제 전진시키고 실제 local 이동량을 얻음
+    local_delta = integrate_anchor_local_command(
+        anchor,
+        pygame.Vector2(forward_speed, 0.0),
+        new_yaw,
+        dt,
+    )
+
+    # 갱신된 Anchor yaw와 실제 Anchor-local 이동량 반환
+    return new_yaw, local_delta
+
+
+# Backtracking 중 코너를 돌 때 Anchor의 이동·회전을 현재 PUSH Shepherd들이 그대로 따라가도록 한다.
+# Shepherd를 새로 선정하지 않고 기존 Shepherd들의 Anchor-relative 대형을 유지한 채 rigid motion으로 함께 이동시킨다.
+def move_anchor_with_backtracking_shepherds(
+    anchor: environment.Robot,
+    scan: LidarScan,
+    shepherd_ids: set[int],
+    robots_by_id: dict[int, environment.Robot],
+    yaw_degrees: float,
+    target_local_angle: float,
+    dt: float,
+) -> tuple[float, pygame.Vector2, bool]:
+
+    # 기존 shepherd_ids 중 현재 실제 SHEPHERD이면서 PUSH 모드인 로봇만 사용
+    active_ids = {
+        robot_id for robot_id in shepherd_ids
+        if robots_by_id[robot_id].role == "SHEPHERD"
+        and getattr(robots_by_id[robot_id], "shepherd_mode", None) == "PUSH"
+    }
+
+    # 따라올 PUSH Shepherd가 없으면 Anchor를 정지시키고 코너 이동 실패 반환
+    if not active_ids:
+        stop_anchor(anchor)
+        return yaw_degrees, pygame.Vector2(), False
+
+    # 이동 실패 시 복원할 수 있도록 이동 전 Anchor 위치와 yaw 저장
+    old_anchor_position = anchor.position.copy()
+    old_anchor_previous = anchor.previous_position.copy()
+    old_yaw = yaw_degrees
+
+    # 각 Shepherd의 현재 Anchor-local 상대 위치를 저장하여 기존 대형(capture topology)을 보존
+    local_offsets = {}
+    old_shepherd_positions = {}
+
+    for robot_id in active_ids:
+        robot = robots_by_id[robot_id]
+        old_shepherd_positions[robot_id] = robot.position.copy()
+        local_offsets[robot_id] = world_offset_to_anchor_local(
+            robot.position - old_anchor_position,
+            old_yaw,
+        )
+
+    # LiDAR free gap controller로 Anchor를 먼저 이동·회전시킴
+    new_yaw, anchor_delta = move_anchor_through_free_gap(
+        anchor,
+        scan,
+        old_yaw,
+        target_local_angle,
+        dt,
+    )
+    new_anchor_position = anchor.position.copy()
+
+    # 저장했던 Anchor-local offset을 새로운 yaw에 적용하여 각 Shepherd의 목표 위치 계산
+    target_positions = {}
+
+    for robot_id in active_ids:
+        target_position = new_anchor_position + anchor_local_to_world(
+            local_offsets[robot_id],
+            new_yaw,
+        )
+
+        # 한 Shepherd라도 목표 위치에서 벽과 충돌하면 Anchor의 이번 코너 이동 전체를 취소
+        if not physical_is_walkable(target_position, robots_by_id[robot_id].radius):
+            anchor.position.update(old_anchor_position)
+            anchor.previous_position.update(old_anchor_previous)
+            stop_anchor(anchor)
+
+            role_debug(
+                "backtrack-corner-rigid-block",
+                f"[BacktrackCornerRigidBlock] robot_id={robot_id}",
+            )
+            return old_yaw, pygame.Vector2(), False
+
+        target_positions[robot_id] = target_position
+
+    # 모든 Shepherd가 이동 가능하면 동일한 상대 대형을 유지한 채 실제 위치를 함께 이동
+    for robot_id in active_ids:
+        robot = robots_by_id[robot_id]
+        old_position = old_shepherd_positions[robot_id]
+        target_position = target_positions[robot_id]
+
+        robot.previous_position.update(old_position)
+        robot.position.update(target_position)
+
+        # 실제 이동 변위/dt로 Shepherd의 실현 속도를 계산하여 동적 상태에 반영
+        realized_velocity = (target_position - old_position) / max(dt, environment.EPSILON)
+        robot.velocity.update(realized_velocity)
+        robot.observed_velocity.update(realized_velocity)
+        robot.commanded_velocity.update(realized_velocity)
+        robot.acceleration.update(0.0, 0.0)
+
+    # Anchor와 Shepherd가 함께 수행한 코너 이동 상태 출력
+    role_debug(
+        "backtrack-anchor-copy",
+        f"[BacktrackAnchorCopy] count={len(active_ids)} yaw={old_yaw:.2f}->{new_yaw:.2f} "
+        f"anchor_move={anchor_delta.length():.4f}",
+    )
+
+    # 새로운 yaw, Anchor의 실제 이동량, 코너 이동 성공 여부 반환
+    return new_yaw, anchor_delta, True
+
+# 코너링을 했을 때 Shepherd 전체를 다시 뽑는 게 아니라 새 통로에 들어갈 수 있는 기존 Shepherd만 유지하고, 걸림을 만드는 바깥쪽 Shepherd만 NORMAL로 풀어주기
+# Backtracking Shepherd들이 코너를 돌아 새 corridor 방향으로 정렬된 뒤,
+# 새 corridor의 LiDAR 폭 안에 들어오는 Shepherd만 유지하고 바깥쪽 Shepherd는 NORMAL로 해제한다.
+def trim_backtracking_shepherds_to_corridor(
+    observation: LocalObservation,
+    active_shepherd_ids: set[int],
+    robots_by_id: dict[int, environment.Robot],
+) -> tuple[set[int], set[int]]:
+
+    # 현재 활성 Shepherd가 없으면 유지/해제할 로봇 없이 종료
+    if not active_shepherd_ids:
+        return set(), set()
+
+    # 새 corridor 방향 기준 좌·우 벽까지의 LiDAR 거리 측정
+    left_range = lidar_range_at_local_angle(observation.lidar_scan, +90.0)
+    right_range = lidar_range_at_local_angle(observation.lidar_scan, -90.0)
+
+    # Anchor가 corridor 정중앙이 아닐 수 있으므로 더 가까운 벽을 기준으로 안전한 사용 폭 계산
+    # 로봇 반지름과 추가 여유 공간을 빼서 Shepherd가 벽에 닿지 않는 범위만 허용
+    safe_half_width = (
+        min(left_range, right_range)
+        - environment.ROBOT_RADIUS
+        - 0.5 * environment.GRID_SPACING
+    )
+    safe_half_width = max(environment.ROBOT_RADIUS, safe_half_width)
+
+    # 각 로봇 ID에 대응하는 Anchor-local 상대 위치 생성
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    kept_ids: set[int] = set()
+    released_ids: set[int] = set()
+
+    # 각 Shepherd의 횡방향(local y) 위치가 새 corridor의 안전 폭 안에 있는지 검사
+    for robot_id in active_shepherd_ids:
+        local_position = local_position_by_id.get(robot_id)
+
+        # 현재 local observation에서 찾을 수 없는 Shepherd는 임의로 해제하지 않고 일단 유지
+        if local_position is None:
+            kept_ids.add(robot_id)
+            continue
+
+        # corridor 안전 폭 안이면 Shepherd 유지, 폭 밖이면 해제 대상으로 분류
+        if abs(local_position.y) <= safe_half_width:
+            kept_ids.add(robot_id)
+        else:
+            released_ids.add(robot_id)
+
+    # 새 corridor 폭 밖에 있는 Shepherd의 역할을 NORMAL로 전환
+    for robot_id in released_ids:
+        robot = robots_by_id[robot_id]
+        release_robot_to_normal(robot)
+
+    # trimming 전후 Shepherd 수와 해제된 ID를 디버그 출력
+    print(
+        "[BacktrackCorridorTrim] "
+        f"left={left_range:.2f} right={right_range:.2f} "
+        f"safe_half_width={safe_half_width:.2f} "
+        f"before={len(active_shepherd_ids)} kept={len(kept_ids)} "
+        f"released={len(released_ids)} released_ids={sorted(released_ids)}"
+    )
+
+    # 계속 사용할 Shepherd와 NORMAL로 해제한 Shepherd ID를 각각 반환
+    return kept_ids, released_ids
+
+
+# “코너인가 + 어느 방향으로 꺾어야 하는가”를 판단해서 각도를 반환하는 함수 (직접 앵커를 움직이는 함수는 아님)
+# Backtracking 중 Anchor가 Junction 방향으로 복귀할 때 정면 corridor가 끝나고
+# 좌/우로 꺾어야 하는 corner에 도달했는지 LiDAR free gap을 이용해 판단한다.
+def detect_backtrack_corner(
+    scan: LidarScan,
+) -> float | None:
+
+    # 전방 LiDAR에서 현재 진행 가능한 free gap의 중심 방향 탐색
+    target_gap_angle = find_branch_free_gap(scan)
+
+    # 진행 가능한 free gap 자체가 없으면 corner 방향을 결정할 수 없으므로 종료
+    if target_gap_angle is None:
+        return None
+
+    # 현재 Anchor 정면(0°)의 장애물까지 거리 측정
+    front_range = lidar_range_at_local_angle(scan, 0.0)
+
+    # 정면 진행 공간이 막혀 있으면서 free gap이 충분히 큰 좌/우 각도에 존재하면 corner로 판단
+    corner_detected = (
+        front_range < ANCHOR_TRAVERSABLE_RANGE
+        and abs(target_gap_angle) >= BACKTRACK_CORNER_MIN_TURN_DEG
+    )
+
+    # 조건을 만족하지 않으면 아직 직선 corridor라고 판단
+    if not corner_detected:
+        return None
+
+    # corner가 검출되면 Anchor가 회전해야 할 local free-gap 방향 반환
+    return target_gap_angle
+
+# "코너링 중 → 새 통로가 좌우에 제대로 잡힘 → Anchor 방향도 새 통로와 나란해짐 → 코너링 종료 → 다시 직선 Backtracking" 를 판단하는 함수
+# Backtracking 코너를 돈 뒤 Anchor가 새로운 직선 corridor 방향으로 완전히 진입했는지 판단한다.
+# 좌·우 LiDAR로 측정한 통로 폭이 기존 corridor 폭과 유사하고,
+# 목표 free-gap 방향이 Anchor 정면과 충분히 정렬되었을 때 새 corridor에 진입했다고 판단한다.
+def backtrack_corridor_reacquired(
+    scan: LidarScan,
+    target_gap_angle: float | None,
+) -> bool:
+
+    # 아직 코너에서 따라갈 free-gap 방향이 없으면 새 corridor 진입 여부를 판단하지 않음
+    if target_gap_angle is None:
+        return False
+
+    # 현재 Anchor 기준 좌·우 벽까지의 LiDAR 거리 측정
+    left_range, right_range = extract_lateral_wall_ranges(scan)
+
+    # 좌우 벽이 정상적으로 측정되지 않았거나 LiDAR 최대 거리 부근이면 corridor로 인정하지 않음
+    if (
+        not math.isfinite(left_range)
+        or not math.isfinite(right_range)
+        or left_range >= scan.max_range - 1.0
+        or right_range >= scan.max_range - 1.0
+    ):
+        return False
+
+    # 좌측 벽 거리 + 우측 벽 거리로 현재 통로 폭 계산
+    measured_width = left_range + right_range
+
+    # 측정된 폭이 기존 corridor 폭의 75~125% 범위인지 확인
+    corridor_width_valid = (
+        0.75 * KNOWN_CORRIDOR_WIDTH
+        <= measured_width
+        <= 1.25 * KNOWN_CORRIDOR_WIDTH
+    )
+
+    # free gap 방향이 거의 정면(0°)으로 들어왔는지 확인하여 코너 회전이 끝났는지 판단
+    heading_aligned = abs(target_gap_angle) <= BACKTRACK_CORNER_EXIT_ANGLE_DEG
+
+    # 정상적인 corridor 폭 + Anchor heading 정렬을 모두 만족하면 새 직선 corridor 진입 완료
+    return corridor_width_valid and heading_aligned
+
+# 처음 계산한 Junction Center까지 가려면 지금부터 얼마나 더 이동해야 하는가? 를 계산
+# 정지 LiDAR scan으로 미리 계산하여 고정한 Junction center까지
+# Anchor의 누적 local 이동량(odometry)만 이용하여 Anchor를 이동시킨다.
+# 현재 위치를 다시 추정하지 않고, 목표 local 좌표 - 누적 이동량으로 남은 이동 벡터를 계산한다.
+def move_anchor_to_locked_center(
+    anchor: environment.Robot,
+    locked_target_local: pygame.Vector2,
+    traveled_local: pygame.Vector2,
+    yaw_degrees: float,
+    dt: float,
+) -> tuple[bool, pygame.Vector2]:
+
+    # 지금까지의 누적 이동량을 빼서 Junction center까지 얼마나 더 이동해야 하는지 계산
+    remaining = locked_target_local - traveled_local
+
+    print(
+        "[AnchorCenterTransit] "
+        f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
+        f"travel=({traveled_local.x:.2f},{traveled_local.y:.2f}) "
+        f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
+    )
+
+    # 목표 center와의 남은 거리가 허용 오차 이내이면 Anchor를 정지시키고 이동 완료
+    if remaining.length() <= ANCHOR_LOCAL_CENTER_TOLERANCE:
+        stop_anchor(anchor)
+        return True, pygame.Vector2()
+
+    # 남은 전후방 오차(remaining.x)에 비례해 전진/후진 속도를 계산하고 최대 속도로 제한
+    forward_speed = max(
+        -ANCHOR_CENTERING_SPEED,
+        min(ANCHOR_CENTERING_SPEED, ANCHOR_LOCAL_CENTER_GAIN * remaining.x),
+    )
+
+    # 남은 좌우 오차(remaining.y)에 비례해 lateral 속도를 계산하고 최대 속도로 제한
+    lateral_speed = max(
+        -ANCHOR_CENTER_MAX_LATERAL_SPEED,
+        min(ANCHOR_CENTER_MAX_LATERAL_SPEED, ANCHOR_LOCAL_CENTER_GAIN * remaining.y),
+    )
+
+    # 계산된 local 속도로 Anchor를 실제 이동시키고 이번 step의 실제 local 이동량을 반환
+    local_delta = integrate_anchor_local_command(
+        anchor,
+        pygame.Vector2(forward_speed, lateral_speed),
+        yaw_degrees,
+        dt,
+    )
+
+    # 아직 center에 도착하지 않았으므로 False와 이번 step의 local 이동량 반환
+    return False, local_delta

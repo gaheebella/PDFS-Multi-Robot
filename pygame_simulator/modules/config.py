@@ -1,0 +1,253 @@
+import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+
+from map_geometry import (
+    SIMULATION_LENGTH_SCALE,
+    KNOWN_CORRIDOR_WIDTH,
+)
+
+
+# The Anchor has the same 360-degree ray sensor used by the LiDAR reference
+# simulation.  Only the Anchor owns this long-range sensor.
+LIDAR_RAYS = 360
+LIDAR_MAX_RANGE = 150.0 * SIMULATION_LENGTH_SCALE
+W_TAU_NOISE_FRACTION = 0.05
+W_TAU_ALPHA = 0.30
+ADAPTIVE_W_MARGIN_RATIO = 0.05
+W_TAU_MERGE_GAP_DEG = 3.0
+W_TAU_MIN_OPENING_WIDTH_DEG = 5.0
+W_TAU_BOUNDARY_SEARCH_DEG = 6.0
+W_TAU_GRADIENT_MAD_SCALE = 4.0
+W_TAU_MIN_GRADIENT_THRESHOLD = 0.05
+ANCHOR_YAW_DEG = -90.0
+ANCHOR_FORWARD_SPEED = 24.0 * SIMULATION_LENGTH_SCALE
+
+# Junction center로 들어가는 최대 전후 속도
+ANCHOR_CENTERING_SPEED = 48.0 * SIMULATION_LENGTH_SCALE
+
+ANCHOR_BRANCH_ENTRY_MARGIN = 5.0 * SIMULATION_LENGTH_SCALE
+
+# Base corridor 추종용
+ANCHOR_LATERAL_GAIN = 0.8
+ANCHOR_MAX_LATERAL_SPEED = 6.0 * SIMULATION_LENGTH_SCALE
+
+# Junction center 이동에서만 사용할 lateral limit
+ANCHOR_CENTER_MAX_LATERAL_SPEED = 10.0 * SIMULATION_LENGTH_SCALE
+
+# Junction center로 접근할 때 local position error gain
+ANCHOR_LOCAL_CENTER_GAIN = 7.0
+
+ANCHOR_LOCAL_CENTER_TOLERANCE = 1.00 * SIMULATION_LENGTH_SCALE
+ANCHOR_CENTER_STABLE_SCANS = 3
+
+
+ANCHOR_ENTRANCE_STATIONARY_SCANS = 5
+LATERAL_BASELINE_SAMPLES = 10
+TAU = LIDAR_MAX_RANGE * W_TAU_NOISE_FRACTION
+LATERAL_RANGE_JUMP_THRESHOLD = 2.0 * TAU
+STATIONARY_MIN_PERSISTENT_OBSERVATIONS = 24
+STATIONARY_PERSISTENCE_RATIO = 0.60
+STATIONARY_ASSOCIATION_TOLERANCE_DEG = max(
+    2.0 * W_TAU_MERGE_GAP_DEG,
+    W_TAU_MIN_OPENING_WIDTH_DEG,
+)
+ANCHOR_TARGET_SAMPLE_TOLERANCE = 2.0 * SIMULATION_LENGTH_SCALE
+FRONT_OPENING_MAX_ABS_ANGLE = 45.0
+
+FINAL_SIDE_MERGE_STABLE_SCANS = 8
+FINAL_BASE_RETURN_STABLE_SCANS = 8
+
+# =========================================================
+# Anchor branch exploration
+# =========================================================
+
+ANCHOR_EXPLORE_HALF_FOV_DEG = 90.0
+
+# 단순히 옆 벽까지 보이는 정도는 free path로 인정하지 않는다.
+# corridor width의 60% 이상 열린 방향만 진행 가능한 gap으로 본다.
+ANCHOR_TRAVERSABLE_RANGE = (
+    0.60 * KNOWN_CORRIDOR_WIDTH
+)
+
+ANCHOR_MIN_FREE_GAP_WIDTH_DEG = 12.0
+
+ANCHOR_MAX_TURN_RATE_DEG = 140.0
+
+ANCHOR_MIN_EXPLORE_SPEED = 3.0 * SIMULATION_LENGTH_SCALE
+
+DEAD_END_CONFIRM_FRAMES = 3
+
+# =========================================================
+# Anchor - swarm front following during branch exploration
+# =========================================================
+
+# Anchor가 가장 앞선 NORMAL보다
+# 몇 GRID_SPACING 앞에 있도록 할 것인지.
+ANCHOR_FRONT_TARGET_GAP_ROWS = 2.0
+
+# 거리 오차를 Anchor 속도 보정으로 바꾸는 gain.
+ANCHOR_FRONT_GAP_GAIN = 1.5
+
+# 현재 Branch corridor로 볼 lateral 범위.
+ANCHOR_FRONT_LATERAL_MARGIN_ROWS = 1.0
+
+# 너무 멀리 있는 robot은 현재 front 후보에서 제외.
+ANCHOR_FRONT_OBSERVATION_HOPS = 2.0
+
+# =========================================================
+# Marker detection
+# =========================================================
+
+MARKER_DETECTION_RANGE = (
+    LIDAR_MAX_RANGE
+)
+
+MARKER_HALF_ANGLE_DEG = 20.0
+
+MARKER_LINE_OF_SIGHT_MARGIN = 2.0 * SIMULATION_LENGTH_SCALE
+
+# Branch 탐색 시작 직후 Root Junction의 sibling Marker를
+# 잘못 보는 것을 막기 위한 local-odometry activation distance.
+MARKER_ACTIVATION_DISTANCE = (
+    1.0 * KNOWN_CORRIDOR_WIDTH
+)
+
+# =========================================================
+# Backtracking Shepherd
+# =========================================================
+
+# Shepherd chain에서 이웃 로봇 사이의 목표 간격.
+# world 좌표 target이 아니라 robot-to-robot relative spacing.
+BACKTRACK_SHEPHERD_SPACING_RATIO = 1.0
+
+# =========================================================
+# Segmented Backtracking:
+# straight PUSH -> corner RELEASE -> turn -> re-recruit
+# =========================================================
+
+# 현재 return 방향 정면이 막히고,
+# free gap이 이 각도 이상 옆으로 꺾이면 corner로 본다.
+BACKTRACK_CORNER_MIN_TURN_DEG = 30.0
+
+# 코너를 돈 뒤 새 corridor와 거의 정렬되었다고 보는 각도
+BACKTRACK_CORNER_EXIT_ANGLE_DEG = 12.0
+
+# 몇 frame 연속 새 corridor가 안정적으로 보여야
+# 새 Shepherd 모집을 시작할지
+BACKTRACK_CORNER_EXIT_STABLE_SCANS = 3
+
+# 기존보다 강하게 밀기
+BACKTRACK_PUSH_SPEED_RATIO = 1.00
+# Shepherd cohort가 wall 때문에 return 방향으로 진행할 수 없을 때
+# 전체 topology를 유지한 채 lateral 방향으로 이동하는 속도.
+BACKTRACK_WALL_DETACH_SPEED_RATIO = 0.35
+
+# Shepherd motor drive가 NORMAL과 실제 접촉했을 때
+# 전달되는 물리적 contact acceleration의 최대 비율.
+#
+# NORMAL에게 Junction 방향 goal force를 주는 것이 아니라
+# robot-to-robot collision response이다.
+BACKTRACK_CONTACT_ACCEL_RATIO = 2.5
+# =========================================================
+# Dead-end wall Shepherd
+# =========================================================
+
+# Dead-end wall에서 첫 번째 robot layer로 인정할 깊이.
+# wall과 거의 붙어 있는 한 층만 사용.
+BACKTRACK_DEAD_END_ONE_HOP_DEPTH = (
+    environment.ROBOT_RADIUS
+    + 0.5 * environment.GRID_SPACING
+)
+
+# WL~WR coverage에서 허용할 아주 작은 수치 오차.
+BACKTRACK_DEAD_END_GAP_TOLERANCE = (
+    0.25 * environment.ROBOT_RADIUS
+)
+
+# =========================================================
+# Dead-end wall based Shepherd recruitment
+# =========================================================
+
+# wall-contact seed에서 몇 robot-hop까지 Shepherd로 포함할지.
+#
+# 1:
+#   wall 바로 앞 layer + 그 뒤 1-hop
+#
+# 2:
+#   wall 바로 앞 layer + 1-hop + 2-hop
+#
+# 우선 1로 시작.
+BACKTRACK_DEAD_END_WALL_HOPS = 1
+
+# LiDAR wall과 robot center 사이의 여유가
+# 이 정도 이내이면 wall-contact seed로 본다.
+BACKTRACK_WALL_SEED_GAP = (
+    environment.ROBOT_RADIUS
+    + 1.0 * environment.GRID_SPACING
+)
+
+# robot-hop 판정용 물리적 이웃 거리.
+# COMM_RANGE 전체를 쓰지 않는다.
+BACKTRACK_WALL_HOP_RADIUS = max(
+    2.2 * environment.ROBOT_RADIUS,
+    1.6 * environment.GRID_SPACING,
+)
+
+# =========================================================
+# Pressure Push -> Flow Backtracking transition
+# =========================================================
+
+# NORMAL robot이 Junction 방향으로 실제 이동한다고
+# 인정할 최소 Anchor-local reverse speed.
+#
+# Anchor-local:
+# +x = 탐색 진행방향
+# -x = Junction 복귀방향
+BACKTRACK_REVERSE_SPEED_THRESHOLD = 0.5 * SIMULATION_LENGTH_SCALE
+
+# 평가 대상 NORMAL 중 이 비율 이상이
+# 실제 Junction 방향으로 움직여야 reverse flow 인정.
+BACKTRACK_REVERSE_RATIO_THRESHOLD = 0.60
+
+# 너무 적은 robot만 보고 flow라고 판단하지 않도록
+# 최소 평가 robot 수.
+BACKTRACK_REVERSE_MIN_ROBOTS = 8
+
+# reverse flow가 연속 몇 frame 유지되어야
+# FLOW_BACKTRACK으로 넘어가는지.
+BACKTRACK_REVERSE_STABLE_SCANS = 3
+
+SWARM_RETURN_STABLE_SCANS = 3
+
+# Shepherd wall 뒤쪽 몇 communication range까지
+# reverse-flow 평가 대상으로 볼 것인지.
+BACKTRACK_FLOW_EVAL_HOPS = 3.0
+
+# Initial Shepherd formation
+ENTRANCE_CAPTURE_MARGIN = 2.0 * SIMULATION_LENGTH_SCALE
+
+# Branch entrance보다 Junction 쪽에서
+# 얼마나 일찍 Initial Shepherd로 인정할지
+ENTRANCE_DEPTH_CAPTURE_MARGIN = (
+    5.0 * SIMULATION_LENGTH_SCALE
+)
+
+INITIAL_SHEPHERD_HOPS = 3
+
+# Branch 안으로 가장 멀리 팽창한 front edge를
+# 한 개의 seed layer로 묶을 depth band.
+# staggered arrangement를 고려해 약 1.5 row 사용.
+INITIAL_SHEPHERD_FRONT_BAND_ROWS = 1.5
+
+INITIAL_SHEPHERD_HOP_DEPTH_TOLERANCE_RATIO = 0.5
+
+FRONT_EDGE_SEARCH_DEG = 60.0
+FRONT_MOUTH_WIDTH_MIN_RATIO = 0.65
+FRONT_MOUTH_WIDTH_MAX_RATIO = 1.35
+FRONT_MOUTH_LATERAL_TOLERANCE = KNOWN_CORRIDOR_WIDTH * 0.35
+
+ROBOT_DRAW_RADIUS = 2
+WALL_DRAW_WIDTH = 2
+WALL_CONTACT_RADIUS = (
+    ROBOT_DRAW_RADIUS
+    + WALL_DRAW_WIDTH / 2.0
+)
