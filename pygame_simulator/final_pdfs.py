@@ -2045,400 +2045,163 @@ def follow_backtrack_corridor_with_comm_guard(
     return local_delta
 
 
+# Anchor가 특정 로봇 그룹 전체에 직접 명령을 전달할 수 있는 통신 범위 내에 있는지 확인한다.
+# 각 로봇의 Anchor-local 상대 위치를 이용해 Anchor와의 거리를 계산하고,
+# group_ids의 모든 로봇이 COMM_RANGE 이내에 있을 때만 True를 반환한다.
 def anchor_can_command_group(
     observation: LocalObservation,
     group_ids: set[int],
 ) -> bool:
 
+    # robot ID별 Anchor-local 상대 위치를 빠르게 조회할 수 있도록 dictionary 생성
     local_by_id = {
         robot_id: local_position
-        for (
-            robot_id,
-            local_position,
-        )
-        in zip(
-            observation.robot_ids,
-            observation.relative_positions,
-        )
+        for robot_id, local_position
+        in zip(observation.robot_ids, observation.relative_positions)
     }
 
+    # 그룹이 비어 있지 않고, 모든 로봇이 관측되며 Anchor와 직접 통신 가능한 거리 안에 있는지 확인
     return bool(
         group_ids
-        and
-        all(
+        and all(
             robot_id in local_by_id
-            and
-            local_by_id[
-                robot_id
-            ].length()
-            <= environment.COMM_RANGE
-
-            for robot_id
-            in group_ids
+            and local_by_id[robot_id].length() <= environment.COMM_RANGE
+            for robot_id in group_ids
         )
     )
 
 
+# Anchor 전방 반구의 LiDAR에서 충분히 멀리 열린 ray들이 연속되는 free gap을 찾고,
+# 실제 진행 가능한 폭을 가진 gap 중 가장 적합한 하나를 선택하여 그 중심 각도를 진행 방향으로 반환한다.
 def find_branch_free_gap(
     scan: LidarScan,
 ) -> float | None:
-    """
-    Anchor 전방 반구의 LiDAR에서
-    실제로 진행 가능한 연속 free gap을 찾는다.
 
-    반환값:
-        Anchor-local target angle [deg]
+    # LiDAR range의 순간적인 변동을 줄이기 위해 먼저 smoothing
+    smoothed = smooth_ranges(scan.ranges, window_size=5)
 
-    gap이 없으면:
-        None
-    """
-
-    smoothed = smooth_ranges(
-        scan.ranges,
-        window_size=5,
-    )
-
+    # 전체 360° scan 중 Anchor가 탐색할 전방 FOV 안의 LiDAR ray만 추출
     samples = [
-        (
-            angle,
-            measured_range,
-        )
-
-        for angle, measured_range
-        in zip(
-            scan.angles_deg,
-            smoothed,
-        )
-
-        if (
-            -ANCHOR_EXPLORE_HALF_FOV_DEG
-            <= angle
-            <= ANCHOR_EXPLORE_HALF_FOV_DEG
-        )
+        (angle, measured_range)
+        for angle, measured_range in zip(scan.angles_deg, smoothed)
+        if -ANCHOR_EXPLORE_HALF_FOV_DEG <= angle <= ANCHOR_EXPLORE_HALF_FOV_DEG
     ]
 
-    gaps: list[
-        list[
-            tuple[
-                float,
-                float,
-            ]
-        ]
-    ] = []
+    gaps: list[list[tuple[float, float]]] = []
+    current_gap: list[tuple[float, float]] = []
 
-    current_gap: list[
-        tuple[
-            float,
-            float,
-        ]
-    ] = []
-
-    for (
-        angle,
-        measured_range,
-    ) in samples:
-
-        if (
-            measured_range
-            >= ANCHOR_TRAVERSABLE_RANGE
-        ):
-
-            current_gap.append(
-                (
-                    angle,
-                    measured_range,
-                )
-            )
-
+    # 측정 거리가 traversable threshold 이상인 연속 ray들을 하나의 free gap으로 grouping
+    for angle, measured_range in samples:
+        if measured_range >= ANCHOR_TRAVERSABLE_RANGE:
+            current_gap.append((angle, measured_range))
         else:
-
             if current_gap:
-
-                gaps.append(
-                    current_gap
-                )
-
+                gaps.append(current_gap)
                 current_gap = []
 
+    # 마지막까지 열린 상태로 끝난 gap도 저장
     if current_gap:
+        gaps.append(current_gap)
 
-        gaps.append(
-            current_gap
-        )
-
+    # 각도 폭이 너무 좁은 gap은 Anchor가 통과하기 어렵다고 보고 제외
     valid_gaps = [
-        gap
-
-        for gap
-        in gaps
-
-        if (
-            gap[-1][0]
-            - gap[0][0]
-        )
-        >= ANCHOR_MIN_FREE_GAP_WIDTH_DEG
+        gap for gap in gaps
+        if gap[-1][0] - gap[0][0] >= ANCHOR_MIN_FREE_GAP_WIDTH_DEG
     ]
 
+    # 실제 진행 가능한 free gap이 없으면 탐색 방향 없음
     if not valid_gaps:
-
         return None
 
-    # 가장 넓은 free gap을 우선한다.
-    # 같은 폭이면 정면에 가까운 gap을 우선한다.
-    def gap_score(
-        gap,
-    ):
+    # 각 free gap의 폭, 평균 LiDAR 거리, 정면과의 각도 차이를 이용해 우선순위 계산
+    def gap_score(gap):
+        start_angle = gap[0][0]
+        end_angle = gap[-1][0]
+        width = end_angle - start_angle
+        center_angle = 0.5 * (start_angle + end_angle)
+        mean_range = sum(measured_range for _, measured_range in gap) / len(gap)
 
-        start_angle = (
-            gap[0][0]
-        )
+        # max() 기준: 넓은 gap → 평균 거리가 먼 gap → 정면에 가까운 gap 순으로 우선
+        return (width, mean_range, -abs(center_angle))
 
-        end_angle = (
-            gap[-1][0]
-        )
+    # 가장 높은 우선순위를 가진 free gap 선택
+    best_gap = max(valid_gaps, key=gap_score)
 
-        width = (
-            end_angle
-            - start_angle
-        )
+    # 선택된 free gap의 중심 각도를 Anchor-local 진행 목표 방향으로 반환
+    return 0.5 * (best_gap[0][0] + best_gap[-1][0])
 
-        center_angle = (
-            0.5
-            * (
-                start_angle
-                + end_angle
-            )
-        )
 
-        mean_range = (
-            sum(
-                measured_range
-
-                for _,
-                measured_range
-                in gap
-            )
-            / len(gap)
-        )
-
-        return (
-            width,
-            mean_range,
-            -abs(
-                center_angle
-            ),
-        )
-
-    best_gap = max(
-        valid_gaps,
-        key=gap_score,
-    )
-
-    return (
-        0.5
-        * (
-            best_gap[0][0]
-            + best_gap[-1][0]
-        )
-    )
-
+# Branch 탐색 중 Anchor가 NORMAL swarm 선두보다 일정 거리 앞을 유지하면서 함께 이동하도록 전진 속도 상한을 계산한다.
+# Anchor-relative 위치·속도만 사용하며, 선두와의 간격이 너무 크면 감속하고 너무 가까우면 가속한다.
 def compute_branch_explore_anchor_speed_cap(
     observation: LocalObservation,
-    robots_by_id: dict[
-        int,
-        environment.Robot,
-    ],
+    robots_by_id: dict[int, environment.Robot],
     corridor_width: float,
-) -> tuple[
-    float,
-    int | None,
-    float,
-    float,
-]:
-    """
-    Branch exploration 중 Anchor가
-    swarm의 가장 앞선 NORMAL보다 일정 거리 앞에서
-    함께 움직이도록 전진 속도 상한을 계산한다.
+) -> tuple[float, int | None, float, float]:
 
-    사용 정보:
-        Anchor-relative robot position
-        Anchor-relative observed velocity
+    # 현재 Branch corridor 폭에 여유 margin을 추가하여 선두 NORMAL 후보를 찾을 횡방향 범위 설정
+    half_width = 0.5 * corridor_width + ANCHOR_FRONT_LATERAL_MARGIN_ROWS * environment.GRID_SPACING
 
-    global/map robot position은 사용하지 않는다.
+    # Anchor 주변에서 swarm 선두를 탐색할 종방향 관측 거리 설정
+    observation_depth = ANCHOR_FRONT_OBSERVATION_HOPS * environment.COMM_RANGE
 
-    return:
-        speed_cap
-        front_robot_id
-        front_gap
-        front_robot_speed
-    """
+    candidates: list[tuple[int, pygame.Vector2, pygame.Vector2]] = []
 
-    half_width = (
-        0.5 * corridor_width
-        + ANCHOR_FRONT_LATERAL_MARGIN_ROWS
-        * environment.GRID_SPACING
-    )
-
-    observation_depth = (
-        ANCHOR_FRONT_OBSERVATION_HOPS
-        * environment.COMM_RANGE
-    )
-
-    candidates: list[
-        tuple[
-            int,
-            pygame.Vector2,
-            pygame.Vector2,
-        ]
-    ] = []
-
-    for (
-        robot_id,
-        local_position,
-        local_velocity,
-    ) in zip(
+    # Anchor-local 관측에서 현재 Branch 내부의 NORMAL 로봇만 선두 후보로 추출
+    for robot_id, local_position, local_velocity in zip(
         observation.robot_ids,
         observation.relative_positions,
         observation.velocities,
     ):
+        if robot_id == observation.lidar_robot_id:
+            continue  # Anchor 자신 제외
 
-        # Anchor 자신 제외
-        if (
-            robot_id
-            == observation.lidar_robot_id
-        ):
-            continue
+        robot = robots_by_id[robot_id]
+        if robot.role != "NORMAL":
+            continue  # swarm 선두 판단에는 NORMAL만 사용
+        if abs(local_position.y) > half_width:
+            continue  # 현재 Branch corridor 폭 밖의 로봇 제외
+        if abs(local_position.x) > observation_depth:
+            continue  # Anchor에서 너무 멀리 떨어진 로봇 제외
 
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
+        candidates.append((robot_id, local_position, local_velocity))
 
-        # swarm front는 NORMAL만 본다.
-        if (
-            robot.role
-            != "NORMAL"
-        ):
-            continue
-
-        # 현재 Branch corridor 폭 밖은 제외.
-        if (
-            abs(local_position.y)
-            > half_width
-        ):
-            continue
-
-        # 현재 Anchor와 너무 멀리 떨어진 다른 영역 제외.
-        if (
-            abs(local_position.x)
-            > observation_depth
-        ):
-            continue
-
-        candidates.append(
-            (
-                robot_id,
-                local_position,
-                local_velocity,
-            )
-        )
-
-    # =====================================================
-    # 주변에 NORMAL swarm이 없다면
-    # Anchor 혼자 전진하지 않는다.
-    # =====================================================
-
+    # 주변에 NORMAL swarm이 없으면 Anchor가 혼자 선행하지 않도록 전진 속도를 0으로 제한
     if not candidates:
+        return 0.0, None, float("inf"), 0.0
 
-        return (
-            0.0,
-            None,
-            float("inf"),
-            0.0,
-        )
+    # Anchor-local +x가 진행 방향이므로 x가 가장 큰 NORMAL을 현재 swarm의 선두 로봇으로 선택
+    front_robot_id, front_position, front_velocity = max(candidates, key=lambda item: item[1].x)
 
-    # =====================================================
-    # +x가 Anchor 진행 방향.
-    #
-    # 따라서 local x가 가장 큰 NORMAL =
-    # 현재 swarm의 가장 앞선 robot.
-    # =====================================================
+    # 선두 NORMAL이 Anchor 뒤에 있는 거리 계산: front_position.x=-4이면 Anchor가 4만큼 앞에 있음
+    front_gap = -front_position.x
 
-    (
-        front_robot_id,
-        front_position,
-        front_velocity,
-    ) = max(
-        candidates,
-        key=lambda item:
-        item[1].x,
-    )
-
-    # Anchor 뒤에 있으면 양수 gap.
-    #
-    # 예:
-    # front x = -4
-    # → Anchor가 4만큼 앞에 있음.
-    front_gap = (
-        -front_position.x
-    )
-
+    # Anchor가 NORMAL 선두보다 유지해야 할 목표 거리 설정
     target_gap = max(
         3.0 * environment.ROBOT_RADIUS,
-        ANCHOR_FRONT_TARGET_GAP_ROWS
-        * environment.GRID_SPACING,
+        ANCHOR_FRONT_TARGET_GAP_ROWS * environment.GRID_SPACING,
     )
 
-    # NORMAL 선두가 실제 앞으로 움직이는 속도.
-    front_speed = max(
-        0.0,
-        front_velocity.x,
-    )
+    # 선두 NORMAL의 실제 진행 방향(+x) 속도 사용
+    front_speed = max(0.0, front_velocity.x)
 
-    # =====================================================
-    # Anchor longitudinal controller
-    #
-    # target:
-    #
-    #     front robot x = -target_gap
-    #
-    # Anchor가 너무 앞:
-    #     front_gap > target_gap
-    #     → 속도 감소
-    #
-    # 너무 가까움:
-    #     front_gap < target_gap
-    #     → 속도 증가
-    # =====================================================
+    # 목표 간격과 현재 간격의 오차 계산
+    # 양수: Anchor와 선두가 너무 가까움 → Anchor 속도 증가
+    # 음수: Anchor가 너무 앞서 있음 → Anchor 속도 감소
+    gap_error = target_gap - front_gap
 
-    gap_error = (
-        target_gap
-        - front_gap
-    )
+    # 선두 NORMAL의 실제 속도를 기준으로 gap error에 비례하여 Anchor 속도 상한 조절
+    speed_cap = front_speed + ANCHOR_FRONT_GAP_GAIN * gap_error
 
-    speed_cap = (
-        front_speed
-        + ANCHOR_FRONT_GAP_GAIN
-        * gap_error
-    )
+    # 최종 속도 상한을 0 ~ ANCHOR_FORWARD_SPEED 범위로 제한
+    speed_cap = max(0.0, min(ANCHOR_FORWARD_SPEED, speed_cap))
 
-    speed_cap = max(
-        0.0,
-        min(
-            ANCHOR_FORWARD_SPEED,
-            speed_cap,
-        ),
-    )
-
-    return (
-        speed_cap,
-        front_robot_id,
-        front_gap,
-        front_speed,
-    )
+    # 속도 상한, 선두 NORMAL ID, 현재 선두 간격, 선두 속도 반환
+    return speed_cap, front_robot_id, front_gap, front_speed
 
 
+# LiDAR가 찾은 free gap 방향으로 Anchor의 yaw를 조금씩 회전시키면서 전진시킨다.
+# 정면 장애물 거리와 회전량에 따라 전진 속도를 조절하고, 필요하면 swarm 선두 기준 속도 상한도 적용한다.
 def move_anchor_through_free_gap(
     anchor: environment.Robot,
     scan: LidarScan,
@@ -2447,129 +2210,55 @@ def move_anchor_through_free_gap(
     dt: float,
     max_forward_speed: float | None = None,
 ) -> tuple[float, pygame.Vector2]:
-    """
-    LiDAR free gap 방향으로 Anchor heading을
-    조금씩 회전시키고 독립적으로 전진한다.
 
-    반환값:
-        갱신된 runtime yaw
-    """
+    # 한 step에서 Anchor가 회전할 수 있는 최대 각도 계산
+    max_turn_this_step = ANCHOR_MAX_TURN_RATE_DEG * dt
 
-    max_turn_this_step = (
-        ANCHOR_MAX_TURN_RATE_DEG
-        * dt
-    )
+    # free gap 방향으로 회전하되 최대 회전 속도를 넘지 않도록 제한
+    applied_turn = max(-max_turn_this_step, min(max_turn_this_step, target_local_angle))
 
-    applied_turn = max(
-        -max_turn_this_step,
-        min(
-            max_turn_this_step,
-            target_local_angle,
-        ),
-    )
+    # 실제 적용된 회전량을 현재 yaw에 더해 새로운 Anchor heading 계산
+    new_yaw = normalize_angle(yaw_degrees + applied_turn)
 
-    new_yaw = normalize_angle(
-        yaw_degrees
-        + applied_turn
-    )
+    # Anchor 정면(0°)의 LiDAR 거리 확인
+    front_range = lidar_range_at_local_angle(scan, 0.0)
 
-    front_range = (
-        lidar_range_at_local_angle(
-            scan,
-            0.0,
-        )
-    )
-
-    # 코너에서 정면이 막혀 있고
-    # target gap이 옆에 있으면
-    # 먼저 제자리에서 방향을 돌린다.
-    if (
-        front_range
-        < ANCHOR_TRAVERSABLE_RANGE
-        and
-        abs(
-            target_local_angle
-        )
-        > 30.0
-    ):
-
-        forward_speed = (
-            0.0
-        )
+    # 정면이 막혀 있고 목표 free gap이 옆쪽에 있으면 전진하지 않고 먼저 제자리 회전
+    if front_range < ANCHOR_TRAVERSABLE_RANGE and abs(target_local_angle) > 30.0:
+        forward_speed = 0.0
 
     else:
+        # 정면 공간이 충분히 열려 있는 정도를 0~1 비율로 계산
+        clearance_ratio = max(0.0, min(1.0, front_range / ANCHOR_TRAVERSABLE_RANGE))
 
-        clearance_ratio = max(
-            0.0,
-            min(
-                1.0,
-                front_range
-                / ANCHOR_TRAVERSABLE_RANGE,
-            ),
-        )
+        # 회전각이 클수록 전진 속도를 낮추고, 최소 20%의 비율은 유지
+        turn_ratio = max(0.20, 1.0 - abs(target_local_angle) / 90.0)
 
-        turn_ratio = max(
-            0.20,
-            1.0
-            - abs(
-                target_local_angle
-            )
-            / 90.0,
-        )
+        # 장애물 여유와 회전 정도 중 더 보수적인 값을 속도 결정에 사용
+        speed_ratio = min(clearance_ratio, turn_ratio)
 
-        speed_ratio = min(
-            clearance_ratio,
-            turn_ratio,
-        )
+        # speed_ratio에 따라 최소 탐색 속도~최대 전진 속도 사이에서 실제 전진 속도 계산
+        forward_speed = ANCHOR_MIN_EXPLORE_SPEED + (ANCHOR_FORWARD_SPEED - ANCHOR_MIN_EXPLORE_SPEED) * speed_ratio
 
-        forward_speed = (
-            ANCHOR_MIN_EXPLORE_SPEED
-            + (
-                ANCHOR_FORWARD_SPEED
-                - ANCHOR_MIN_EXPLORE_SPEED
-            )
-            * speed_ratio
-        )
+    # swarm 선두를 기준으로 계산된 속도 상한이 있으면 Anchor가 그보다 빠르게 전진하지 못하도록 제한
+    # LiDAR가 계산한 안전 속도를 증가시키지는 않고 필요할 때 감소시키기만 한다.
+    if max_forward_speed is not None:
+        forward_speed = min(forward_speed, max(0.0, max_forward_speed))
 
-    # =====================================================
-    # Branch exploration에서 swarm front가 따라오는 속도보다
-    # Anchor가 혼자 빨리 가지 못하도록 전진 속도 제한.
-    #
-    # LiDAR가 정한 안전 속도를 증가시키지는 않고,
-    # 필요할 때 감소시키기만 한다.
-    # =====================================================
-
-    if (
-        max_forward_speed
-        is not None
-    ):
-
-        forward_speed = min(
-            forward_speed,
-            max(
-                0.0,
-                max_forward_speed,
-            ),
-        )
-
-    local_delta = (
-        integrate_anchor_local_command(
-            anchor,
-            pygame.Vector2(
-                forward_speed,
-                0.0,
-            ),
-            new_yaw,
-            dt,
-        )
-    )
-
-    return (
+    # 갱신된 yaw 방향으로 Anchor를 실제 전진시키고 실제 local 이동량을 얻음
+    local_delta = integrate_anchor_local_command(
+        anchor,
+        pygame.Vector2(forward_speed, 0.0),
         new_yaw,
-        local_delta,
+        dt,
     )
 
+    # 갱신된 Anchor yaw와 실제 Anchor-local 이동량 반환
+    return new_yaw, local_delta
 
+
+# Backtracking 중 코너를 돌 때 Anchor의 이동·회전을 현재 PUSH Shepherd들이 그대로 따라가도록 한다.
+# Shepherd를 새로 선정하지 않고 기존 Shepherd들의 Anchor-relative 대형을 유지한 채 rigid motion으로 함께 이동시킨다.
 def move_anchor_with_backtracking_shepherds(
     anchor: environment.Robot,
     scan: LidarScan,
@@ -2578,249 +2267,96 @@ def move_anchor_with_backtracking_shepherds(
     yaw_degrees: float,
     target_local_angle: float,
     dt: float,
-) -> tuple[
-    float,
-    pygame.Vector2,
-    bool,
-]:
-    """
-    Backtracking corner에서 Anchor의 translation + rotation을
-    동일 Shepherd cohort가 그대로 복사한다.
+) -> tuple[float, pygame.Vector2, bool]:
 
-    Shepherd ID 재선정 없음.
-    상대 대형 그대로 유지.
-    """
-
+    # 기존 shepherd_ids 중 현재 실제 SHEPHERD이면서 PUSH 모드인 로봇만 사용
     active_ids = {
-        robot_id
-        for robot_id in shepherd_ids
-        if (
-            robots_by_id[robot_id].role
-            == "SHEPHERD"
-            and getattr(
-                robots_by_id[robot_id],
-                "shepherd_mode",
-                None,
-            )
-            == "PUSH"
-        )
+        robot_id for robot_id in shepherd_ids
+        if robots_by_id[robot_id].role == "SHEPHERD"
+        and getattr(robots_by_id[robot_id], "shepherd_mode", None) == "PUSH"
     }
 
+    # 따라올 PUSH Shepherd가 없으면 Anchor를 정지시키고 코너 이동 실패 반환
     if not active_ids:
-
         stop_anchor(anchor)
+        return yaw_degrees, pygame.Vector2(), False
 
-        return (
-            yaw_degrees,
-            pygame.Vector2(),
-            False,
-        )
+    # 이동 실패 시 복원할 수 있도록 이동 전 Anchor 위치와 yaw 저장
+    old_anchor_position = anchor.position.copy()
+    old_anchor_previous = anchor.previous_position.copy()
+    old_yaw = yaw_degrees
 
-    # =====================================================
-    # 1. 이동 전 Anchor pose
-    # =====================================================
-
-    old_anchor_position = (
-        anchor.position.copy()
-    )
-
-    old_anchor_previous = (
-        anchor.previous_position.copy()
-    )
-
-    old_yaw = (
-        yaw_degrees
-    )
-
-    # =====================================================
-    # 2. Shepherd들의 현재 Anchor-local offset 저장
-    #
-    # 이것이 capture topology다.
-    # =====================================================
-
+    # 각 Shepherd의 현재 Anchor-local 상대 위치를 저장하여 기존 대형(capture topology)을 보존
     local_offsets = {}
-
     old_shepherd_positions = {}
 
     for robot_id in active_ids:
-
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
-
-        old_shepherd_positions[
-            robot_id
-        ] = robot.position.copy()
-
-        local_offsets[
-            robot_id
-        ] = (
-            world_offset_to_anchor_local(
-                robot.position
-                - old_anchor_position,
-                old_yaw,
-            )
-        )
-
-    # =====================================================
-    # 3. Anchor가 기존 LiDAR controller로 코너링
-    # =====================================================
-
-    (
-        new_yaw,
-        anchor_delta,
-    ) = (
-        move_anchor_through_free_gap(
-            anchor,
-            scan,
+        robot = robots_by_id[robot_id]
+        old_shepherd_positions[robot_id] = robot.position.copy()
+        local_offsets[robot_id] = world_offset_to_anchor_local(
+            robot.position - old_anchor_position,
             old_yaw,
-            target_local_angle,
-            dt,
         )
+
+    # LiDAR free gap controller로 Anchor를 먼저 이동·회전시킴
+    new_yaw, anchor_delta = move_anchor_through_free_gap(
+        anchor,
+        scan,
+        old_yaw,
+        target_local_angle,
+        dt,
     )
+    new_anchor_position = anchor.position.copy()
 
-    new_anchor_position = (
-        anchor.position.copy()
-    )
-
-    # =====================================================
-    # 4. 동일 Shepherd가 새로운 Anchor pose를 그대로 복사
-    #
-    # old local offset을 new yaw로 회전시킨다.
-    # =====================================================
-
+    # 저장했던 Anchor-local offset을 새로운 yaw에 적용하여 각 Shepherd의 목표 위치 계산
     target_positions = {}
 
     for robot_id in active_ids:
-
-        target_position = (
-            new_anchor_position
-            + anchor_local_to_world(
-                local_offsets[
-                    robot_id
-                ],
-                new_yaw,
-            )
+        target_position = new_anchor_position + anchor_local_to_world(
+            local_offsets[robot_id],
+            new_yaw,
         )
 
-        # Shepherd가 벽을 통과해야 하는 motion이면
-        # 이번 Anchor motion 자체를 취소.
-        if not physical_is_walkable(
-            target_position,
-            robots_by_id[
-                robot_id
-            ].radius,
-        ):
-
-            anchor.position.update(
-                old_anchor_position
-            )
-
-            anchor.previous_position.update(
-                old_anchor_previous
-            )
-
-            stop_anchor(
-                anchor
-            )
+        # 한 Shepherd라도 목표 위치에서 벽과 충돌하면 Anchor의 이번 코너 이동 전체를 취소
+        if not physical_is_walkable(target_position, robots_by_id[robot_id].radius):
+            anchor.position.update(old_anchor_position)
+            anchor.previous_position.update(old_anchor_previous)
+            stop_anchor(anchor)
 
             role_debug(
                 "backtrack-corner-rigid-block",
-                (
-                    "[BacktrackCornerRigidBlock] "
-                    f"robot_id={robot_id}"
-                ),
+                f"[BacktrackCornerRigidBlock] robot_id={robot_id}",
             )
+            return old_yaw, pygame.Vector2(), False
 
-            return (
-                old_yaw,
-                pygame.Vector2(),
-                False,
-            )
+        target_positions[robot_id] = target_position
 
-        target_positions[
-            robot_id
-        ] = target_position
-
-    # =====================================================
-    # 5. 실제 Shepherd rigid motion 적용
-    # =====================================================
-
+    # 모든 Shepherd가 이동 가능하면 동일한 상대 대형을 유지한 채 실제 위치를 함께 이동
     for robot_id in active_ids:
+        robot = robots_by_id[robot_id]
+        old_position = old_shepherd_positions[robot_id]
+        target_position = target_positions[robot_id]
 
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
+        robot.previous_position.update(old_position)
+        robot.position.update(target_position)
 
-        old_position = (
-            old_shepherd_positions[
-                robot_id
-            ]
-        )
+        # 실제 이동 변위/dt로 Shepherd의 실현 속도를 계산하여 동적 상태에 반영
+        realized_velocity = (target_position - old_position) / max(dt, environment.EPSILON)
+        robot.velocity.update(realized_velocity)
+        robot.observed_velocity.update(realized_velocity)
+        robot.commanded_velocity.update(realized_velocity)
+        robot.acceleration.update(0.0, 0.0)
 
-        target_position = (
-            target_positions[
-                robot_id
-            ]
-        )
-
-        robot.previous_position.update(
-            old_position
-        )
-
-        robot.position.update(
-            target_position
-        )
-
-        realized_velocity = (
-            (
-                target_position
-                - old_position
-            )
-            / max(
-                dt,
-                environment.EPSILON,
-            )
-        )
-
-        robot.velocity.update(
-            realized_velocity
-        )
-
-        robot.observed_velocity.update(
-            realized_velocity
-        )
-
-        robot.commanded_velocity.update(
-            realized_velocity
-        )
-
-        robot.acceleration.update(
-            0.0,
-            0.0,
-        )
-
+    # Anchor와 Shepherd가 함께 수행한 코너 이동 상태 출력
     role_debug(
         "backtrack-anchor-copy",
-        (
-            "[BacktrackAnchorCopy] "
-            f"count={len(active_ids)} "
-            f"yaw={old_yaw:.2f}"
-            f"->{new_yaw:.2f} "
-            f"anchor_move="
-            f"{anchor_delta.length():.4f}"
-        ),
+        f"[BacktrackAnchorCopy] count={len(active_ids)} yaw={old_yaw:.2f}->{new_yaw:.2f} "
+        f"anchor_move={anchor_delta.length():.4f}",
     )
 
-    return (
-        new_yaw,
-        anchor_delta,
-        True,
-    )
+    # 새로운 yaw, Anchor의 실제 이동량, 코너 이동 성공 여부 반환
+    return new_yaw, anchor_delta, True
+
 
 def trim_backtracking_shepherds_to_corridor(
     observation: LocalObservation,
@@ -2946,6 +2482,7 @@ def trim_backtracking_shepherds_to_corridor(
         released_ids,
     )
 
+
 def detect_backtrack_corner(
     scan: LidarScan,
 ) -> float | None:
@@ -3041,6 +2578,7 @@ def backtrack_corridor_reacquired(
         and
         heading_aligned
     )
+
 
 def detect_visible_marker_ahead(
     observation: LocalObservation,
@@ -3174,6 +2712,7 @@ def detect_visible_marker_ahead(
 
     return nearest_marker_id
 
+
 def find_branch_id_by_marker(
     marker_id: int,
     branch_states: dict,
@@ -3194,6 +2733,7 @@ def find_branch_id_by_marker(
             return branch_id
 
     return None
+
 
 def mark_branch_visited(
     branch_id: str,
