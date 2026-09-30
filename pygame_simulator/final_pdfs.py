@@ -2358,66 +2358,36 @@ def move_anchor_with_backtracking_shepherds(
     return new_yaw, anchor_delta, True
 
 
+# 코너링을 했을 때 Shepherd 전체를 다시 뽑는 게 아니라 새 통로에 들어갈 수 있는 기존 Shepherd만 유지하고, 걸림을 만드는 바깥쪽 Shepherd만 NORMAL로 풀어주기
+# Backtracking Shepherd들이 코너를 돌아 새 corridor 방향으로 정렬된 뒤,
+# 새 corridor의 LiDAR 폭 안에 들어오는 Shepherd만 유지하고 바깥쪽 Shepherd는 NORMAL로 해제한다.
 def trim_backtracking_shepherds_to_corridor(
     observation: LocalObservation,
     active_shepherd_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
 ) -> tuple[set[int], set[int]]:
-    """
-    Anchor가 새 corridor 방향을 바라본 뒤,
-    LiDAR로 측정한 corridor 폭에 들어오지 못하는
-    바깥쪽 Shepherd를 NORMAL로 해제한다.
 
-    Returns
-    -------
-    kept_ids:
-        계속 Shepherd로 유지할 IDs
-
-    released_ids:
-        NORMAL로 해제한 IDs
-    """
-
+    # 현재 활성 Shepherd가 없으면 유지/해제할 로봇 없이 종료
     if not active_shepherd_ids:
         return set(), set()
 
-    # -----------------------------------------------------
-    # 1. 새 corridor의 좌/우 wall range
-    # -----------------------------------------------------
+    # 새 corridor 방향 기준 좌·우 벽까지의 LiDAR 거리 측정
+    left_range = lidar_range_at_local_angle(observation.lidar_scan, +90.0)
+    right_range = lidar_range_at_local_angle(observation.lidar_scan, -90.0)
 
-    left_range = lidar_range_at_local_angle(
-        observation.lidar_scan,
-        +90.0,
-    )
-
-    right_range = lidar_range_at_local_angle(
-        observation.lidar_scan,
-        -90.0,
-    )
-
-    # Anchor가 완전히 중앙이 아닐 수 있으므로
-    # 더 좁은 쪽을 기준으로 안전한 half-width를 만든다.
+    # Anchor가 corridor 정중앙이 아닐 수 있으므로 더 가까운 벽을 기준으로 안전한 사용 폭 계산
+    # 로봇 반지름과 추가 여유 공간을 빼서 Shepherd가 벽에 닿지 않는 범위만 허용
     safe_half_width = (
-        min(
-            left_range,
-            right_range,
-        )
+        min(left_range, right_range)
         - environment.ROBOT_RADIUS
         - 0.5 * environment.GRID_SPACING
     )
+    safe_half_width = max(environment.ROBOT_RADIUS, safe_half_width)
 
-    safe_half_width = max(
-        environment.ROBOT_RADIUS,
-        safe_half_width,
-    )
-
-    # -----------------------------------------------------
-    # 2. Anchor-local robot positions
-    # -----------------------------------------------------
-
+    # 각 로봇 ID에 대응하는 Anchor-local 상대 위치 생성
     local_position_by_id = {
         robot_id: local_position
-        for robot_id, local_position
-        in zip(
+        for robot_id, local_position in zip(
             observation.robot_ids,
             observation.relative_positions,
         )
@@ -2426,671 +2396,481 @@ def trim_backtracking_shepherds_to_corridor(
     kept_ids: set[int] = set()
     released_ids: set[int] = set()
 
-    # -----------------------------------------------------
-    # 3. 새 corridor 폭 안에 들어오는 Shepherd만 유지
-    # -----------------------------------------------------
-
+    # 각 Shepherd의 횡방향(local y) 위치가 새 corridor의 안전 폭 안에 있는지 검사
     for robot_id in active_shepherd_ids:
+        local_position = local_position_by_id.get(robot_id)
 
-        local_position = (
-            local_position_by_id.get(
-                robot_id
-            )
-        )
-
+        # 현재 local observation에서 찾을 수 없는 Shepherd는 임의로 해제하지 않고 일단 유지
         if local_position is None:
-            # 관측에서 사라진 경우에는 일단 유지
             kept_ids.add(robot_id)
             continue
 
-        if (
-            abs(local_position.y)
-            <= safe_half_width
-        ):
+        # corridor 안전 폭 안이면 Shepherd 유지, 폭 밖이면 해제 대상으로 분류
+        if abs(local_position.y) <= safe_half_width:
             kept_ids.add(robot_id)
-
         else:
             released_ids.add(robot_id)
 
-    # -----------------------------------------------------
-    # 4. 폭 밖 Shepherd → NORMAL
-    # -----------------------------------------------------
-
+    # 새 corridor 폭 밖에 있는 Shepherd의 역할을 NORMAL로 전환
     for robot_id in released_ids:
+        robot = robots_by_id[robot_id]
+        release_robot_to_normal(robot)
 
-        robot = robots_by_id[
-            robot_id
-        ]
-
-        release_robot_to_normal(
-            robot
-        )
-
+    # trimming 전후 Shepherd 수와 해제된 ID를 디버그 출력
     print(
         "[BacktrackCorridorTrim] "
-        f"left={left_range:.2f} "
-        f"right={right_range:.2f} "
+        f"left={left_range:.2f} right={right_range:.2f} "
         f"safe_half_width={safe_half_width:.2f} "
-        f"before={len(active_shepherd_ids)} "
-        f"kept={len(kept_ids)} "
-        f"released={len(released_ids)} "
-        f"released_ids={sorted(released_ids)}"
+        f"before={len(active_shepherd_ids)} kept={len(kept_ids)} "
+        f"released={len(released_ids)} released_ids={sorted(released_ids)}"
     )
 
-    return (
-        kept_ids,
-        released_ids,
-    )
+    # 계속 사용할 Shepherd와 NORMAL로 해제한 Shepherd ID를 각각 반환
+    return kept_ids, released_ids
 
 
+# “코너인가 + 어느 방향으로 꺾어야 하는가”를 판단해서 각도를 반환하는 함수 (직접 앵커를 움직이는 함수는 아님)
+# Backtracking 중 Anchor가 Junction 방향으로 복귀할 때 정면 corridor가 끝나고
+# 좌/우로 꺾어야 하는 corner에 도달했는지 LiDAR free gap을 이용해 판단한다.
 def detect_backtrack_corner(
     scan: LidarScan,
 ) -> float | None:
-    """
-    현재 Anchor가 Junction 방향으로 돌아가는 도중
-    정면 corridor가 끝나고 좌/우로 꺾이는 corner인지 판단.
 
-    반환:
-        corner 방향의 Anchor-local free-gap angle
+    # 전방 LiDAR에서 현재 진행 가능한 free gap의 중심 방향 탐색
+    target_gap_angle = find_branch_free_gap(scan)
 
-    corner가 아니면:
-        None
-    """
-
-    target_gap_angle = (
-        find_branch_free_gap(
-            scan
-        )
-    )
-
+    # 진행 가능한 free gap 자체가 없으면 corner 방향을 결정할 수 없으므로 종료
     if target_gap_angle is None:
         return None
 
-    front_range = (
-        lidar_range_at_local_angle(
-            scan,
-            0.0,
-        )
-    )
+    # 현재 Anchor 정면(0°)의 장애물까지 거리 측정
+    front_range = lidar_range_at_local_angle(scan, 0.0)
 
+    # 정면 진행 공간이 막혀 있으면서 free gap이 충분히 큰 좌/우 각도에 존재하면 corner로 판단
     corner_detected = (
-        front_range
-        < ANCHOR_TRAVERSABLE_RANGE
-        and
-        abs(target_gap_angle)
-        >= BACKTRACK_CORNER_MIN_TURN_DEG
+        front_range < ANCHOR_TRAVERSABLE_RANGE
+        and abs(target_gap_angle) >= BACKTRACK_CORNER_MIN_TURN_DEG
     )
 
+    # 조건을 만족하지 않으면 아직 직선 corridor라고 판단
     if not corner_detected:
         return None
 
+    # corner가 검출되면 Anchor가 회전해야 할 local free-gap 방향 반환
     return target_gap_angle
 
 
+# "코너링 중 → 새 통로가 좌우에 제대로 잡힘 → Anchor 방향도 새 통로와 나란해짐 → 코너링 종료 → 다시 직선 Backtracking" 를 판단하는 함수
+# Backtracking 코너를 돈 뒤 Anchor가 새로운 직선 corridor 방향으로 완전히 진입했는지 판단한다.
+# 좌·우 LiDAR로 측정한 통로 폭이 기존 corridor 폭과 유사하고,
+# 목표 free-gap 방향이 Anchor 정면과 충분히 정렬되었을 때 새 corridor에 진입했다고 판단한다.
 def backtrack_corridor_reacquired(
     scan: LidarScan,
     target_gap_angle: float | None,
 ) -> bool:
-    """
-    코너를 돈 뒤 새로운 직선 corridor에
-    Anchor가 다시 들어왔는지 LiDAR로 판단.
-    """
 
+    # 아직 코너에서 따라갈 free-gap 방향이 없으면 새 corridor 진입 여부를 판단하지 않음
     if target_gap_angle is None:
         return False
 
-    (
-        left_range,
-        right_range,
-    ) = extract_lateral_wall_ranges(
-        scan
-    )
+    # 현재 Anchor 기준 좌·우 벽까지의 LiDAR 거리 측정
+    left_range, right_range = extract_lateral_wall_ranges(scan)
 
+    # 좌우 벽이 정상적으로 측정되지 않았거나 LiDAR 최대 거리 부근이면 corridor로 인정하지 않음
     if (
         not math.isfinite(left_range)
-        or
-        not math.isfinite(right_range)
-        or
-        left_range >= scan.max_range - 1.0
-        or
-        right_range >= scan.max_range - 1.0
+        or not math.isfinite(right_range)
+        or left_range >= scan.max_range - 1.0
+        or right_range >= scan.max_range - 1.0
     ):
         return False
 
-    measured_width = (
-        left_range
-        + right_range
-    )
+    # 좌측 벽 거리 + 우측 벽 거리로 현재 통로 폭 계산
+    measured_width = left_range + right_range
 
+    # 측정된 폭이 기존 corridor 폭의 75~125% 범위인지 확인
     corridor_width_valid = (
         0.75 * KNOWN_CORRIDOR_WIDTH
         <= measured_width
         <= 1.25 * KNOWN_CORRIDOR_WIDTH
     )
 
-    heading_aligned = (
-        abs(target_gap_angle)
-        <= BACKTRACK_CORNER_EXIT_ANGLE_DEG
-    )
+    # free gap 방향이 거의 정면(0°)으로 들어왔는지 확인하여 코너 회전이 끝났는지 판단
+    heading_aligned = abs(target_gap_angle) <= BACKTRACK_CORNER_EXIT_ANGLE_DEG
 
-    return (
-        corridor_width_valid
-        and
-        heading_aligned
-    )
+    # 정상적인 corridor 폭 + Anchor heading 정렬을 모두 만족하면 새 직선 corridor 진입 완료
+    return corridor_width_valid and heading_aligned
 
 
+# Branch를 탐색하다가 앞에 실제로 접근 가능한 Marker가 보이는지 확인하는 함수 (옆 Branch의 Marker나 벽 너머 Marker를 잘못 인식하지 않도록 걸러냄)
+# Anchor 전방에서 실제로 보이는 Marker를 탐색하고, 조건을 만족하는 Marker 중 가장 가까운 Marker ID를 반환한다.
+# 현재 Branch 진입 시 통과하는 자기 Branch Marker는 제외하고, 현재 corridor 안·전방 시야각·탐지 거리·LiDAR line-of-sight를 모두 만족하는 Marker만 인정한다.
 def detect_visible_marker_ahead(
     observation: LocalObservation,
-    robots_by_id: dict[
-        int,
-        environment.Robot,
-    ],
+    robots_by_id: dict[int, environment.Robot],
     lidar: AnchorLidar,
     ignore_marker_id: int | None,
 ) -> int | None:
-    """
-    Anchor 전방에서 실제로 보이는 Marker를 찾는다.
 
-    현재 Branch를 시작할 때 통과하는
-    자기 Branch의 Marker는 ignore한다.
-    """
+    # 조건을 만족하는 Marker 중 가장 가까운 Marker를 찾기 위한 초기값
+    nearest_marker_id: int | None = None
+    nearest_distance = float("inf")
 
-    nearest_marker_id: (
-        int | None
-    ) = None
+    # Marker 탐지 거리를 설정하되 LiDAR 최대 측정 거리를 넘지 않도록 제한
+    detection_range = min(MARKER_DETECTION_RANGE, observation.lidar_scan.max_range)
 
-    nearest_distance = (
-        float("inf")
-    )
+    # Anchor-local 관측에 포함된 모든 로봇을 검사
+    for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions):
 
-    detection_range = min(
-        MARKER_DETECTION_RANGE,
-        observation.lidar_scan.max_range,
-    )
-
-    for (
-        robot_id,
-        local_position,
-    ) in zip(
-        observation.robot_ids,
-        observation.relative_positions,
-    ):
-
-        if (
-            robot_id
-            == ignore_marker_id
-        ):
+        # 현재 Branch 진입 시 통과하는 자기 Branch Marker는 탐지 대상에서 제외
+        if robot_id == ignore_marker_id:
             continue
 
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
+        robot = robots_by_id[robot_id]
 
-        if (
-            robot.role
-            != "MARKER"
-        ):
+        # MARKER 역할인 로봇만 탐지
+        if robot.role != "MARKER":
             continue
 
-        # Anchor 뒤쪽 Marker는 무시
-        if (
-            local_position.x
-            <= 0.0
-        ):
-            continue
-        # =============================================
-        # 현재 Anchor가 진행 중인 corridor의
-        # 중앙 영역에 있는 Marker만 인정한다.
-        #
-        # 다른 Branch/Junction 옆쪽 Marker를
-        # 잘못 감지하지 않기 위한 local geometric gate.
-        # =============================================
-
-        if (
-            abs(local_position.y)
-            >
-            0.45
-            * KNOWN_CORRIDOR_WIDTH
-        ):
+        # Anchor 뒤쪽(x<=0)에 있는 Marker는 제외
+        if local_position.x <= 0.0:
             continue
 
-        distance = (
-            local_position.length()
-        )
-
-        if (
-            distance
-            > detection_range
-        ):
+        # 현재 진행 중인 corridor 중앙 영역 밖의 Marker는 다른 Branch/Junction Marker로 보고 제외
+        if abs(local_position.y) > 0.45 * KNOWN_CORRIDOR_WIDTH:
             continue
 
-        angle = math.degrees(
-            math.atan2(
-                local_position.y,
-                local_position.x,
-            )
-        )
-
-        if (
-            abs(angle)
-            > MARKER_HALF_ANGLE_DEG
-        ):
+        # Anchor와 Marker 사이의 상대 거리 계산 후 탐지 범위를 벗어나면 제외
+        distance = local_position.length()
+        if distance > detection_range:
             continue
 
-        # 그 bearing에서 Marker보다 먼저
-        # wall이 있으면 보이지 않는 Marker.
-        wall_range = (
-            lidar_range_at_local_angle(
-                lidar.last_scan,
-                angle,
-            )
-        )
+        # Marker가 Anchor 정면에서 어느 각도에 있는지 계산
+        angle = math.degrees(math.atan2(local_position.y, local_position.x))
 
-        if (
-            distance
-            >
-            wall_range
-            + MARKER_LINE_OF_SIGHT_MARGIN
-        ):
+        # Marker가 Anchor의 Marker 탐지 시야각 밖에 있으면 제외
+        if abs(angle) > MARKER_HALF_ANGLE_DEG:
             continue
 
-        if (
-            distance
-            < nearest_distance
-        ):
+        # Marker 방향의 LiDAR 벽 거리를 확인하여 Marker와 Anchor 사이에 벽이 있는지 검사
+        wall_range = lidar_range_at_local_angle(lidar.last_scan, angle)
 
-            nearest_distance = (
-                distance
-            )
+        # Marker보다 가까운 위치에 벽이 있으면 가려진 Marker이므로 제외
+        if distance > wall_range + MARKER_LINE_OF_SIGHT_MARGIN:
+            continue
 
-            nearest_marker_id = (
-                robot_id
-            )
+        # 모든 조건을 만족한 Marker 중 Anchor와 가장 가까운 Marker를 저장
+        if distance < nearest_distance:
+            nearest_distance = distance
+            nearest_marker_id = robot_id
 
+    # 실제로 보이는 가장 가까운 Marker ID 반환, 없으면 None
     return nearest_marker_id
 
 
+# Marker ID를 이용해 해당 Marker가 어느 Branch에 속해 있는지 찾는 함수
 def find_branch_id_by_marker(
     marker_id: int,
     branch_states: dict,
 ) -> str | None:
 
-    for (
-        branch_id,
-        state,
-    ) in branch_states.items():
+    # 현재 Junction에 등록된 모든 Branch 상태를 순회
+    for branch_id, state in branch_states.items():
 
-        if (
-            state.get(
-                "marker_id"
-            )
-            == marker_id
-        ):
+        # 해당 Branch가 가지고 있는 marker_id가 찾는 Marker ID와 같으면
+        if state.get("marker_id") == marker_id:
 
+            # 그 Marker가 속한 Branch ID 반환
             return branch_id
 
+    # 일치하는 Marker가 없으면 None 반환
     return None
 
 
+# Branch 탐색이 완료되었을 때 해당 Branch의 상태를 VISITED로 변경하고,
+# 그 Branch에 Marker가 존재하면 Marker 상태도 함께 VISITED로 변경한다. (이미 탐색한 곳을 다시 선택하지 않도록 기록)
 def mark_branch_visited(
     branch_id: str,
     branch_states: dict,
     reason: str,
 ) -> None:
 
-    state = (
-        branch_states[
-            branch_id
-        ]
-    )
+    # 탐색이 완료된 Branch의 상태 정보 가져오기
+    state = branch_states[branch_id]
 
-    state[
-        "visit_state"
-    ] = "VISITED"
+    # 해당 Branch 자체를 탐색 완료(VISITED) 상태로 변경
+    state["visit_state"] = "VISITED"
 
-    if (
-        state.get(
-            "marker_id"
-        )
-        is not None
-    ):
+    # Branch에 Marker가 존재하면 Marker 역시 탐색 완료 상태로 변경
+    if state.get("marker_id") is not None:
+        state["marker_state"] = "VISITED"
 
-        state[
-            "marker_state"
-        ] = "VISITED"
-
-    print(
-        "[BranchVisited] "
-        f"branch={branch_id} "
-        f"reason={reason}"
-    )
+    # 어떤 Branch가 어떤 이유로 VISITED 처리되었는지 로그 출력
+    print("[BranchVisited] " f"branch={branch_id} " f"reason={reason}")
 
 
+# 현재 Junction에 정의된 DFS 탐색 순서(branch_order)를 따라
+# 아직 탐색하지 않은 UNVISITED Branch 중 가장 먼저 나오는 Branch를 선택한다.
+# Branch의 실제 LEFT/RIGHT/UP 방향은 사용하지 않고 DFS에 저장된 순서만 사용한다.
 def find_next_unvisited_branch(
     branch_order: list[str],
     branch_states: dict,
 ) -> str | None:
 
-    """
-    현재 Junction의 DFS branch order를 따라
-    아직 방문하지 않은 Branch 하나를 반환한다.
-
-    B0/B1/B2의 물리적 방향은 전혀 사용하지 않는다.
-    """
-
+    # DFS에 저장된 Branch 탐색 순서를 앞에서부터 확인
     for branch_id in branch_order:
 
-        if (
-            branch_states[
-                branch_id
-            ][
-                "visit_state"
-            ]
-            == "UNVISITED"
-        ):
-
+        # 아직 방문하지 않은 Branch를 발견하면 다음 탐색 Branch로 반환
+        if branch_states[branch_id]["visit_state"] == "UNVISITED":
             return branch_id
 
+    # 모든 Branch가 이미 탐색되었다면 더 이상 선택할 Branch가 없음
     return None
 
 
-def find_final_push_branch(
-    branches: list[dict],
-) -> dict:
+# 최종 Base 복귀를 위해 어느 Branch의 Shepherd들을 FINAL_PUSH에 사용할지 선택한다.
+# 모든 Branch 탐색이 끝난 뒤 Anchor heading은 처음 Root Junction에서
+# Branch geometry를 등록할 때 저장한 junction_reference_yaw_deg로 복원된다.
+# 따라서 그 기준에서 center_angle이 0°에 가장 가까운 Branch를 선택하고,
+# 이후 해당 Branch의 Initial Shepherd들을 FINAL_PUSH Shepherd로 사용한다.
+def find_final_push_branch(branches: list[dict]) -> dict:
 
+    # Junction 기준 정면 0°와 중심각 차이가 가장 작은 Branch 선택
     return min(
         branches,
-        key=lambda branch:
-        abs(
-            normalize_angle(
-                branch["center_angle"]
-            )
-        ),
+        key=lambda branch: abs(normalize_angle(branch["center_angle"])),
     )
 
 
-def extract_front_mouth_corners(
-    lidar: AnchorLidar,
-) -> tuple[
-    pygame.Vector2,
-    pygame.Vector2,
-] | None:
+# 사각형 Junction 입구에서 Anchor의 360° LiDAR Opening 정보를 이용해
+# 정면 Branch 입구의 양쪽 벽 모서리(corner)를 LiDAR range profile로부터 찾아 Anchor-local 좌표로 반환한다.
+# 이후 Base 쪽 입구의 두 corner와 함께 Junction center를 추정하는 데 사용한다.
+def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pygame.Vector2] | None:
 
+    # Junction이라면 최소 LEFT / FRONT / RIGHT의 3개 Opening이 필요하다.
     if len(lidar.opening_groups) < 3:
-        print(
-            "[FrontCornerFail] "
-            f"reason=NOT_ENOUGH_OPENINGS "
-            f"count={len(lidar.opening_groups)}"
-        )
+        print("[FrontCornerFail] " f"reason=NOT_ENOUGH_OPENINGS " f"count={len(lidar.opening_groups)}")
         return None
 
     scan = lidar.last_scan
 
-    smoothed = smooth_ranges(
-        scan.ranges,
-        window_size=5,
-    )
+    # LiDAR range noise 때문에 잘못된 corner가 선택되는 것을 줄이기 위해 range profile을 smoothing한다.
+    smoothed = smooth_ranges(scan.ranges, window_size=5)
 
     # =====================================================
-    # 1. LEFT / FRONT / RIGHT opening 구분
+    # 1. LEFT / FRONT / RIGHT Opening 구분
     # =====================================================
 
+    # Anchor 정면 0°에 가장 가까운 Opening을 FRONT로 선택
     front_opening = min(
         lidar.opening_groups,
-        key=lambda opening: abs(
-            normalize_angle(
-                opening["center_angle"]
-            )
-        ),
+        key=lambda opening: abs(normalize_angle(opening["center_angle"])),
     )
 
+    # -90°에 가장 가까운 Opening을 LEFT로 선택
     left_opening = min(
         lidar.opening_groups,
-        key=lambda opening: circular_error(
-            opening["center_angle"],
-            -90.0,
-        ),
+        key=lambda opening: circular_error(opening["center_angle"], -90.0),
     )
 
+    # +90°에 가장 가까운 Opening을 RIGHT로 선택
     right_opening = min(
         lidar.opening_groups,
-        key=lambda opening: circular_error(
-            opening["center_angle"],
-            90.0,
-        ),
+        key=lambda opening: circular_error(opening["center_angle"], 90.0),
     )
 
-    if (
-        front_opening is left_opening
-        or front_opening is right_opening
-        or left_opening is right_opening
-    ):
-        print(
-            "[FrontCornerFail] "
-            "reason=DUPLICATED_OPENING"
-        )
+    # 같은 Opening이 두 방향으로 중복 선택되면 정상적인 L/F/R 구조로 볼 수 없으므로 실패
+    if front_opening is left_opening or front_opening is right_opening or left_opening is right_opening:
+        print("[FrontCornerFail] reason=DUPLICATED_OPENING")
         return None
 
-    left_angle = normalize_angle(
-        left_opening["center_angle"]
-    )
-
-    front_angle = normalize_angle(
-        front_opening["center_angle"]
-    )
-
-    right_angle = normalize_angle(
-        right_opening["center_angle"]
-    )
+    # 이후 corner 탐색에 사용할 각 Opening의 Anchor-local 중심각
+    left_angle = normalize_angle(left_opening["center_angle"])
+    front_angle = normalize_angle(front_opening["center_angle"])
+    right_angle = normalize_angle(right_opening["center_angle"])
 
     # =====================================================
-    # 2. 두 opening 사이에서 가장 가까운 wall point
-    #    = 물리적인 Junction corner
+    # 2. 두 Opening 사이의 실제 Junction corner 탐색
     # =====================================================
 
-    def find_corner_between(
-        angle_a: float,
-        angle_b: float,
-    ) -> tuple[
-        pygame.Vector2,
-        float,
-        float,
-    ] | None:
+    # 두 Opening 중심각 사이의 LiDAR ray 중 range가 가장 짧은 지점을 찾는다.
+    # Opening 사이에는 Junction 벽 모서리가 존재하므로 가장 가까운 wall point를
+    # 두 Branch 사이의 물리적인 Junction corner로 사용한다.
+    def find_corner_between(angle_a: float, angle_b: float) -> tuple[pygame.Vector2, float, float] | None:
 
         lower = min(angle_a, angle_b)
         upper = max(angle_a, angle_b)
 
+        # 두 Opening 중심각 사이에 포함되는 LiDAR ray만 선택
         indices = [
-            index
-            for index, angle
-            in enumerate(scan.angles_deg)
+            index for index, angle in enumerate(scan.angles_deg)
             if lower <= angle <= upper
         ]
 
         if not indices:
             return None
 
-        corner_index = min(
-            indices,
-            key=lambda index: smoothed[index],
-        )
+        # 해당 angular interval에서 가장 가까운 wall point를 corner로 선택
+        corner_index = min(indices, key=lambda index: smoothed[index])
 
-        corner_angle = (
-            scan.angles_deg[corner_index]
-        )
+        corner_angle = scan.angles_deg[corner_index]
+        corner_range = smoothed[corner_index]
+        radians = math.radians(corner_angle)
 
-        corner_range = (
-            smoothed[corner_index]
-        )
-
-        radians = math.radians(
-            corner_angle
-        )
-
+        # polar LiDAR 측정값 (angle, range)을 Anchor-local Cartesian 좌표로 변환
         corner = pygame.Vector2(
             corner_range * math.cos(radians),
             corner_range * math.sin(radians),
         )
 
-        return (
-            corner,
-            corner_angle,
-            corner_range,
-        )
+        return corner, corner_angle, corner_range
 
-    left_result = find_corner_between(
-        left_angle,
-        front_angle,
-    )
+    # LEFT Opening과 FRONT Opening 사이의 Junction corner
+    left_result = find_corner_between(left_angle, front_angle)
 
-    right_result = find_corner_between(
-        front_angle,
-        right_angle,
-    )
+    # FRONT Opening과 RIGHT Opening 사이의 Junction corner
+    right_result = find_corner_between(front_angle, right_angle)
 
-    if (
-        left_result is None
-        or right_result is None
-    ):
-        print(
-            "[FrontCornerFail] "
-            "reason=NO_CORNER"
-        )
+    # 양쪽 corner를 모두 찾지 못하면 FRONT mouth geometry를 만들 수 없음
+    if left_result is None or right_result is None:
+        print("[FrontCornerFail] reason=NO_CORNER")
         return None
 
-    (
-        front_left,
-        front_left_angle,
-        front_left_range,
-    ) = left_result
+    front_left, front_left_angle, front_left_range = left_result
+    front_right, front_right_angle, front_right_range = right_result
 
-    (
-        front_right,
-        front_right_angle,
-        front_right_range,
-    ) = right_result
-
+    # local y값을 기준으로 두 corner의 순서를 일관되게 정렬
     if front_left.y > front_right.y:
-        front_left, front_right = (
-            front_right,
-            front_left,
-        )
+        front_left, front_right = front_right, front_left
+        front_left_angle, front_right_angle = front_right_angle, front_left_angle
+        front_left_range, front_right_range = front_right_range, front_left_range
 
-        front_left_angle, front_right_angle = (
-            front_right_angle,
-            front_left_angle,
-        )
-
-        front_left_range, front_right_range = (
-            front_right_range,
-            front_left_range,
-        )
-
+    # 검출된 Opening 방향과 실제 Junction corner 위치를 diagnostic으로 출력
     print(
         "[FrontMouthCorners] "
-        f"opening_angles="
-        f"L:{left_angle:.1f},"
-        f"F:{front_angle:.1f},"
-        f"R:{right_angle:.1f} "
-        f"corner_angles="
-        f"FL:{front_left_angle:.1f},"
-        f"FR:{front_right_angle:.1f} "
-        f"FL=({front_left.x:.2f},"
-        f"{front_left.y:.2f}) "
-        f"FR=({front_right.x:.2f},"
-        f"{front_right.y:.2f}) "
-        f"ranges="
-        f"{front_left_range:.2f},"
-        f"{front_right_range:.2f}"
+        f"opening_angles=L:{left_angle:.1f},F:{front_angle:.1f},R:{right_angle:.1f} "
+        f"corner_angles=FL:{front_left_angle:.1f},FR:{front_right_angle:.1f} "
+        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+        f"ranges={front_left_range:.2f},{front_right_range:.2f}"
     )
 
-    return (
-        front_left,
-        front_right,
-    )
+    # FRONT Branch mouth 양쪽의 물리적 Junction corner를 Anchor-local 좌표로 반환
+    return front_left, front_right
 
 
-def get_lateral_opening(
-    lidar: AnchorLidar,
-    target_angle: float,
-) -> dict | None:
-    """Select one lateral opening nearest the requested local bearing."""
+# 이미 탐색 순서가 정해졌으므로, 정해진 Branch 방향을 target_angle로 받아
+# 실제 LiDAR가 검출한 Opening 중 해당 방향에 가장 가까운 Opening을 선택한다.
+# target_angle과 ±60° 이내에 있는 Opening만 후보로 인정하고,
+# 그중 target_angle과 중심각 차이가 가장 작은 Opening을 선택한다.
+def get_lateral_opening(lidar: AnchorLidar, target_angle: float) -> dict | None:
+
+    # target_angle 주변 ±60° 범위에 들어오는 Opening만 후보로 선택
     candidates = [
-        opening
-        for opening in lidar.opening_groups
-        if abs(
-            normalize_angle(opening["center_angle"] - target_angle)
-        ) <= 60.0
+        opening for opening in lidar.opening_groups
+        if abs(normalize_angle(opening["center_angle"] - target_angle)) <= 60.0
     ]
+
+    # 해당 방향에서 Opening을 찾지 못하면 None 반환
     if not candidates:
         return None
+
+    # 후보 중 target_angle과 중심각이 가장 가까운 Opening을 최종 선택
     return min(
         candidates,
-        key=lambda opening: abs(
-            normalize_angle(opening["center_angle"] - target_angle)
-        ),
+        key=lambda opening: abs(normalize_angle(opening["center_angle"] - target_angle)),
     )
 
 
-def extract_base_entrance_corners(
-    lidar: AnchorLidar,
-) -> tuple[pygame.Vector2, pygame.Vector2] | None:
-    """Return the Base-side corners of the stationary lateral openings."""
+# 정지한 Anchor의 좌·우 Opening geometry를 이용해
+# Anchor가 Junction으로 들어온 Base 쪽 입구의 좌·우 corner를 추출한다.
+# 추출한 두 corner는 FRONT 쪽 corner와 함께 Junction center를 추정하는 데 사용한다.
+def extract_base_entrance_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pygame.Vector2] | None:
+
+    # 정해진 좌(-90°), 우(+90°) 방향에 가장 가까운 lateral Opening을 각각 선택
     left_opening = get_lateral_opening(lidar, -90.0)
     right_opening = get_lateral_opening(lidar, 90.0)
+
+    # 좌·우 Opening 중 하나라도 찾지 못하면 Base 입구 corner를 결정할 수 없음
     if left_opening is None or right_opening is None:
         return None
 
+    # LEFT Opening의 두 mouth 끝점 중 local x가 더 작은 점을 Base 입구의 한쪽 corner로 선택
     base_left = min(
         (left_opening["mouth_a"], left_opening["mouth_b"]),
         key=lambda point: point.x,
     ).copy()
+
+    # RIGHT Opening에서도 local x가 더 작은 mouth 끝점을 반대쪽 Base corner로 선택
     base_right = min(
         (right_opening["mouth_a"], right_opening["mouth_b"]),
         key=lambda point: point.x,
     ).copy()
+
+    # local y 기준으로 두 점의 좌·우 순서를 일관되게 정렬
     if base_left.y > base_right.y:
         base_left, base_right = base_right, base_left
 
+    # 두 corner 사이 거리 = 검출된 Base 입구 폭
     base_width = (base_right - base_left).length()
+
+    # 두 corner의 중점 = Base 입구의 중심 위치
     base_midpoint = (base_left + base_right) * 0.5
-    if not (
-        KNOWN_CORRIDOR_WIDTH * 0.65
-        <= base_width
-        <= KNOWN_CORRIDOR_WIDTH * 1.35
-    ):
+
+    # 검출된 입구 폭이 알려진 corridor width와 지나치게 다르면 잘못된 corner로 판단
+    if not (KNOWN_CORRIDOR_WIDTH * 0.65 <= base_width <= KNOWN_CORRIDOR_WIDTH * 1.35):
         print("[RejectBaseCorners] " f"reason=width width={base_width:.2f}")
         return None
+
+    # Base 입구의 중점이 Anchor-local x=0 부근에 있어야 하므로
+    # 너무 앞/뒤로 떨어져 있으면 잘못된 Base corner 조합으로 판단
     if abs(base_midpoint.x) > 8.0:
         print("[RejectBaseCorners] " f"reason=depth mid_x={base_midpoint.x:.2f}")
         return None
+
+    # 검증을 통과한 Base 쪽 입구의 두 corner 반환
     return base_left, base_right
 
 
+# 두 대각선 선분의 실제 교차점을 계산한다.
+# 두 선분이 평행하거나, 교차점이 두 선분의 범위 밖에 있으면 None을 반환한다.
+# Junction의 네 corner로 만든 두 대각선의 교차점을 Junction center로 구할 때 사용한다.
 def diagonal_segment_intersection(
     first_start: pygame.Vector2,
     first_end: pygame.Vector2,
     second_start: pygame.Vector2,
     second_end: pygame.Vector2,
 ) -> pygame.Vector2 | None:
-    """Return an intersection only when it lies inside both diagonal segments."""
+
+    # 각 대각선의 시작점→끝점 방향 벡터
     first_direction = first_end - first_start
     second_direction = second_end - second_start
+
+    # 두 방향 벡터의 cross product로 평행 여부 확인
     determinant = first_direction.cross(second_direction)
+
+    # cross product가 거의 0이면 두 대각선이 평행하므로 교차점 계산 불가
     if abs(determinant) <= environment.EPSILON:
         return None
 
+    # 두 대각선 시작점 사이의 상대 벡터
     offset = second_start - first_start
+
+    # 각 선분에서 교차점이 시작점으로부터 어느 비율(t)에 위치하는지 계산
     first_t = offset.cross(second_direction) / determinant
     second_t = offset.cross(first_direction) / determinant
+
+    # t가 0~1 범위를 벗어나면 무한 직선끼리는 만나더라도
+    # 실제 두 대각선 '선분' 내부에서 교차하는 것은 아니므로 제외
     if not (0.0 <= first_t <= 1.0 and 0.0 <= second_t <= 1.0):
         return None
+
+    # 첫 번째 대각선을 따라 교차점의 실제 좌표 계산
     return first_start + first_direction * first_t
 
 
+# Base 쪽 2개 corner와 Front 쪽 2개 corner로 Junction의 두 대각선을 만들고,
+# 두 대각선의 교차점을 Anchor-local 좌표계의 Junction center로 추정한다.
 def estimate_local_junction_center(
     base_left: pygame.Vector2,
     base_right: pygame.Vector2,
@@ -3098,6 +2878,8 @@ def estimate_local_junction_center(
     front_right: pygame.Vector2,
 ) -> pygame.Vector2 | None:
 
+    # BL→FR 대각선과 BR→FL 대각선의 교차점을 계산
+    # 사각형 Junction에서는 이 두 대각선의 교차점을 Junction center로 사용
     center = diagonal_segment_intersection(
         base_left,
         front_right,
@@ -3105,8 +2887,9 @@ def estimate_local_junction_center(
         front_left,
     )
 
+    # 두 대각선이 실제 선분 범위 안에서 만나지 않으면
+    # 정상적인 Junction center를 추정할 수 없으므로 실패
     if center is None:
-
         print(
             "[JunctionCenterFail] "
             "reason=DIAGONALS_DO_NOT_INTERSECT "
@@ -3115,26 +2898,26 @@ def estimate_local_junction_center(
             f"FL={front_left} "
             f"FR={front_right}"
         )
-
         return None
 
+    # 검출된 네 corner와 최종 Junction center를 diagnostic으로 출력
     print(
         "[JunctionDiagonalGeometry] "
-        f"BL=({base_left.x:.2f},"
-        f"{base_left.y:.2f}) "
-        f"BR=({base_right.x:.2f},"
-        f"{base_right.y:.2f}) "
-        f"FL=({front_left.x:.2f},"
-        f"{front_left.y:.2f}) "
-        f"FR=({front_right.x:.2f},"
-        f"{front_right.y:.2f}) "
-        f"C=({center.x:.2f},"
-        f"{center.y:.2f})"
+        f"BL=({base_left.x:.2f},{base_left.y:.2f}) "
+        f"BR=({base_right.x:.2f},{base_right.y:.2f}) "
+        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+        f"C=({center.x:.2f},{center.y:.2f})"
     )
 
+    # Anchor에서 바라본 Junction center의 local 좌표 반환
     return center
 
 
+# 처음 계산한 Junction Center까지 가려면 지금부터 얼마나 더 이동해야 하는가? 를 계산
+# 정지 LiDAR scan으로 미리 계산하여 고정한 Junction center까지
+# Anchor의 누적 local 이동량(odometry)만 이용하여 Anchor를 이동시킨다.
+# 현재 위치를 다시 추정하지 않고, 목표 local 좌표 - 누적 이동량으로 남은 이동 벡터를 계산한다.
 def move_anchor_to_locked_center(
     anchor: environment.Robot,
     locked_target_local: pygame.Vector2,
@@ -3142,8 +2925,10 @@ def move_anchor_to_locked_center(
     yaw_degrees: float,
     dt: float,
 ) -> tuple[bool, pygame.Vector2]:
-    """Transit using a stationary-scan target and local odometry only."""
+
+    # 지금까지의 누적 이동량을 빼서 Junction center까지 얼마나 더 이동해야 하는지 계산
     remaining = locked_target_local - traveled_local
+
     print(
         "[AnchorCenterTransit] "
         f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
@@ -3151,665 +2936,419 @@ def move_anchor_to_locked_center(
         f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
     )
 
+    # 목표 center와의 남은 거리가 허용 오차 이내이면 Anchor를 정지시키고 이동 완료
     if remaining.length() <= ANCHOR_LOCAL_CENTER_TOLERANCE:
         stop_anchor(anchor)
         return True, pygame.Vector2()
 
+    # 남은 전후방 오차(remaining.x)에 비례해 전진/후진 속도를 계산하고 최대 속도로 제한
     forward_speed = max(
         -ANCHOR_CENTERING_SPEED,
-        min(
-            ANCHOR_CENTERING_SPEED,
-            ANCHOR_LOCAL_CENTER_GAIN * remaining.x,
-        ),
+        min(ANCHOR_CENTERING_SPEED, ANCHOR_LOCAL_CENTER_GAIN * remaining.x),
     )
+
+    # 남은 좌우 오차(remaining.y)에 비례해 lateral 속도를 계산하고 최대 속도로 제한
     lateral_speed = max(
         -ANCHOR_CENTER_MAX_LATERAL_SPEED,
-        min(
-            ANCHOR_CENTER_MAX_LATERAL_SPEED,
-            ANCHOR_LOCAL_CENTER_GAIN * remaining.y,
-        ),
+        min(ANCHOR_CENTER_MAX_LATERAL_SPEED, ANCHOR_LOCAL_CENTER_GAIN * remaining.y),
     )
+
+    # 계산된 local 속도로 Anchor를 실제 이동시키고 이번 step의 실제 local 이동량을 반환
     local_delta = integrate_anchor_local_command(
         anchor,
         pygame.Vector2(forward_speed, lateral_speed),
         yaw_degrees,
         dt,
     )
+
+    # 아직 center에 도착하지 않았으므로 False와 이번 step의 local 이동량 반환
     return False, local_delta
 
 
-def normalize_angle(
-    angle: float,
-) -> float:
+# 같은 방향을 나타내는 여러 각도 표현을 -180° ~ +180° 범위 하나로 통일하는 함수
+# 입력된 각도를 -180° ~ +180° 범위로 정규화한다.
+# LiDAR Opening 방향이나 Anchor 회전 방향의 각도 차이를 일관되게 비교할 때 사용한다.
+def normalize_angle(angle: float) -> float:
     return (angle + 180.0) % 360.0 - 180.0
 
 
-def angle_inside_sector(
-    angle: float,
-    start: float,
-    end: float,
-) -> bool:
+# 특정 각도가 Branch/Opening의 angular sector 안에 들어오는지 검사하는 함수
+# 주어진 angle이 start~end로 정의된 각도 구간(sector) 안에 포함되는지 판단한다.
+# 0°/360° 경계를 넘어가는 sector도 올바르게 처리한다.
+def angle_inside_sector(angle: float, start: float, end: float) -> bool:
+
+    # 비교하기 쉽도록 모든 각도를 0°~360° 범위로 변환
     angle = angle % 360.0
     start = start % 360.0
     end = end % 360.0
 
+    # 일반적인 sector: start → end가 0° 경계를 지나지 않는 경우
     if start <= end:
         return start <= angle <= end
 
+    # 0°/360° 경계를 넘어가는 sector는
+    # start 이상이거나 end 이하이면 sector 내부로 판단
     return angle >= start or angle <= end
 
+
+# Anchor에서 특정 방향으로 ray를 쐈을 때
+# Branch 입구와 만나는 지점까지의 거리를 계산한다.
 def ray_to_branch_mouth_range(
     direction: pygame.Vector2,
     mouth_a: pygame.Vector2,
     mouth_b: pygame.Vector2,
 ) -> float | None:
-    """
-    Anchor-local origin (0, 0)에서 direction 방향으로 ray를 쐈을 때
-    Branch mouth segment [mouth_a, mouth_b]와 만나는 range를 계산한다.
 
-    절대좌표 사용 없음.
-    """
-
+    # Branch mouth의 한쪽 끝점에서 다른 끝점으로 향하는 선분 벡터
     mouth_vector = mouth_b - mouth_a
 
-    denominator = direction.cross(
-        mouth_vector
-    )
+    # ray 방향과 mouth 선분의 cross product 계산
+    # 두 벡터가 평행하면 교차점을 계산할 수 없음
+    denominator = direction.cross(mouth_vector)
 
     if abs(denominator) <= environment.EPSILON:
         return None
 
-    ray_range = (
-        mouth_a.cross(mouth_vector)
-        / denominator
-    )
+    # Anchor 원점에서 direction을 따라 얼마만큼 이동하면
+    # mouth 선분과 만나는지 나타내는 ray상의 거리
+    ray_range = mouth_a.cross(mouth_vector) / denominator
 
-    segment_ratio = (
-        mouth_a.cross(direction)
-        / denominator
-    )
+    # 교차점이 mouth_a→mouth_b 선분의 어느 위치에 있는지 나타내는 비율
+    # 0 = mouth_a, 1 = mouth_b, 0~1 = 실제 mouth 선분 내부
+    segment_ratio = mouth_a.cross(direction) / denominator
 
+    # 교차점이 Anchor 뒤쪽에 있으면 유효한 ray 교차가 아니므로 제외
     if ray_range < 0.0:
         return None
 
-    if not (
-        0.0 <= segment_ratio <= 1.0
-    ):
+    # 무한 직선끼리는 만나더라도 실제 Branch mouth 선분 밖에서 만나면 제외
+    if not (0.0 <= segment_ratio <= 1.0):
         return None
 
+    # Anchor에서 Branch mouth와의 교차점까지의 local range 반환
     return float(ray_range)
 
 
-def robot_is_at_branch_entrance(
-    local_position: pygame.Vector2,
-    branch: dict,
-) -> bool:
-    """
-    Initial Shepherd 후보 판정.
+# 로봇이 특정 Branch 입구 영역에 들어왔는지 판단하여 Initial Shepherd 후보로 선택한다.
+# Branch 입구 폭 안에 있으면서 입구보다 너무 뒤쪽에 있지 않으면 True를 반환한다.
+# 한 번 입구를 지나 Branch 안쪽으로 깊게 들어간 로봇도 계속 후보로 인정한다.
+# ① 입구 폭 안에 있는가(lateral) → ② 입구에 도달했거나 안쪽으로 들어갔는가(depth) → 둘 다 만족하면 Initial Shepherd 후보
+def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) -> bool:
 
-    Branch entrance 폭 안에 있고 entrance 직전 margin 이상 들어온
-    robot은 Branch 안쪽 어느 깊이에 있든 Shepherd 후보로 유지한다.
-    """
+    # Branch 입구의 중심점
+    entrance_midpoint = branch["entrance_midpoint"]
 
-    entrance_midpoint = (
-        branch["entrance_midpoint"]
-    )
+    # Branch 안쪽으로 향하는 진행 방향
+    axis = branch["branch_axis"].normalize()
 
-    axis = (
-        branch["branch_axis"]
-    ).normalize()
+    # Branch 입구를 가로지르는 좌우 방향
+    tangent = branch["entrance_tangent"].normalize()
 
-    tangent = (
-        branch["entrance_tangent"]
-    ).normalize()
+    # Branch 입구의 실제 폭과 절반 폭
+    entrance_width = (branch["entrance_b"] - branch["entrance_a"]).length()
+    half_width = 0.5 * entrance_width
 
-    entrance_width = (
-        branch["entrance_b"]
-        - branch["entrance_a"]
-    ).length()
+    radius = environment.ROBOT_RADIUS
 
-    half_width = (
-        0.5 * entrance_width
-    )
+    # 입구 중심을 기준으로 현재 로봇이 어디에 있는지 나타내는 상대 벡터
+    offset = local_position - entrance_midpoint
 
-    radius = (
-        environment.ROBOT_RADIUS
-    )
+    # 로봇이 입구에서 Branch 안쪽 방향으로 얼마나 들어갔는지
+    depth = offset.dot(axis)
 
-    offset = (
-        local_position
-        - entrance_midpoint
-    )
+    # 로봇이 입구 중심에서 좌우로 얼마나 벗어나 있는지
+    lateral = offset.dot(tangent)
 
-    depth = offset.dot(
-        axis
-    )
-
-    lateral = offset.dot(
-        tangent
-    )
-
-    # Branch 통로 폭 안에 있는가
-    inside_width = (
-        abs(lateral)
-        <= (
-            half_width
-            + radius
-            + ENTRANCE_CAPTURE_MARGIN
-        )
-    )
+    # 로봇이 Branch 입구 폭 안에 들어와 있는지 검사
+    inside_width = abs(lateral) <= half_width + radius + ENTRANCE_CAPTURE_MARGIN
 
     if not inside_width:
         return False
 
-    return (
-        depth
-        >= -(
-            radius
-            + ENTRANCE_DEPTH_CAPTURE_MARGIN
-        )
-    )
+    # 입구보다 너무 뒤쪽에 있는 로봇은 제외한다.
+    # 허용 경계를 통과한 이후에는 Branch 안쪽으로 아무리 깊게 들어가도 후보로 유지한다.
+    return depth >= -(radius + ENTRANCE_DEPTH_CAPTURE_MARGIN)
 
-def robot_has_direct_anchor_los(
-    robot_id: int,
-    observation: LocalObservation,
-) -> bool:
-    """
-    해당 robot이 현재 Anchor를 직접 볼 수 있는지 검사한다.
 
-    사용:
-        - Anchor-relative robot position
-        - Anchor LiDAR wall range
+# Anchor에서 로봇 방향으로 LiDAR를 쐈을 때, 벽을 만나기 전에 로봇이 있는가?”를 검사
+# 특정 로봇과 Anchor 사이에 벽이 없는지 확인하여 직접 LOS(Line of Sight)가 확보되는지 판단한다.
+# 로봇의 Anchor-relative 위치와 해당 방향의 LiDAR wall range만 사용하며 절대좌표는 사용하지 않는다.
+def robot_has_direct_anchor_los(robot_id: int, observation: LocalObservation) -> bool:
 
-    global map position은 사용하지 않는다.
-    """
-
+    # observation에서 해당 robot의 Anchor-relative local 위치를 찾는다.
     local_position = next(
-        (
-            position
-            for rid, position
-            in zip(
-                observation.robot_ids,
-                observation.relative_positions,
-            )
-            if rid == robot_id
-        ),
+        (position for rid, position in zip(observation.robot_ids, observation.relative_positions) if rid == robot_id),
         None,
     )
 
+    # 해당 로봇의 local 위치 정보가 없으면 LOS를 판단할 수 없음
     if local_position is None:
         return False
 
-    distance = (
-        local_position.length()
-    )
+    # Anchor에서 로봇까지의 직선거리
+    distance = local_position.length()
 
-    if (
-        distance
-        <= environment.EPSILON
-    ):
+    if distance <= environment.EPSILON:
         return False
 
-    # Anchor 기준 robot bearing
-    bearing_deg = math.degrees(
-        math.atan2(
-            local_position.y,
-            local_position.x,
-        )
-    )
+    # Anchor에서 봤을 때 로봇이 위치한 방향(bearing)을 각도로 계산
+    bearing_deg = math.degrees(math.atan2(local_position.y, local_position.x))
 
-    # 해당 방향에서 Anchor LiDAR가 본
-    # 가장 가까운 wall까지 거리
-    wall_range = (
-        lidar_range_at_local_angle(
-            observation.lidar_scan,
-            bearing_deg,
-        )
-    )
+    # 로봇이 있는 방향으로 Anchor LiDAR를 봤을 때 가장 가까운 벽까지의 거리
+    wall_range = lidar_range_at_local_angle(observation.lidar_scan, bearing_deg)
 
-    # robot보다 먼저 wall이 있으면
-    # Anchor ↔ robot LOS가 막힌 것.
-    visible = (
-        distance
-        <= wall_range
-        + environment.ROBOT_RADIUS
-    )
+    # Anchor→robot 거리보다 Anchor→wall 거리가 더 길면 로봇보다 앞에 벽이 없으므로 직접 LOS 확보
+    # 반대로 wall이 robot보다 먼저 나타나면 벽에 가려져 있으므로 LOS가 차단된 것으로 판단
+    visible = distance <= wall_range + environment.ROBOT_RADIUS
 
     return visible
 
 
+# Anchor가 Junction을 확인한 뒤 JUNCTION_CONFIRMED 메시지를 broadcast했을 때, 그 메시지를 Anchor로부터 직접 받을 수 있는 NORMAL 로봇들을 찾는 함수
+# Anchor가 Junction 확인 메시지(JUNCTION_CONFIRMED)를 broadcast했을 때,
+# Anchor의 직접 통신거리(COMM_RANGE) 안에 있는 NORMAL 로봇들의 ID를 반환한다.
+# 여기서는 통신거리만 검사하며, 실제 Shepherd 선정 시 필요한 LOS는 이후 별도로 검사한다.
 def update_junction_broadcast_receivers(
     observation: LocalObservation,
-    robots_by_id: dict[
-        int,
-        environment.Robot,
-    ],
+    robots_by_id: dict[int, environment.Robot],
 ) -> set[int]:
-    """
-    Anchor의 JUNCTION_CONFIRMED broadcast를
-    직접 받을 수 있는 NORMAL robot ID 반환.
 
-    여기서는 direct communication range만 검사한다.
-    실제 Shepherd가 될 때 LOS는 별도로 검사한다.
-    """
-
+    # Junction broadcast를 직접 수신한 로봇 ID를 저장
     received_ids: set[int] = set()
 
-    for (
-        robot_id,
-        local_position,
-    ) in zip(
+    # Anchor-relative 관측에 포함된 모든 로봇을 검사
+    for robot_id, local_position in zip(
         observation.robot_ids,
         observation.relative_positions,
     ):
 
-        # Anchor 자신 제외
-        if (
-            robot_id
-            == observation.lidar_robot_id
-        ):
+        # LiDAR Anchor 자신은 broadcast 수신 대상에서 제외
+        if robot_id == observation.lidar_robot_id:
             continue
 
-        robot = (
-            robots_by_id[
-                robot_id
-            ]
-        )
+        robot = robots_by_id[robot_id]
 
-        if (
-            robot.role
-            != "NORMAL"
-        ):
+        # 현재 NORMAL 역할인 로봇만 수신 후보로 사용
+        if robot.role != "NORMAL":
             continue
 
-        # Anchor와 직접 communication 가능한가?
-        if (
-            local_position.length()
-            > environment.COMM_RANGE
-        ):
+        # Anchor와 로봇 사이의 상대거리가 직접 통신거리보다 크면 수신 불가
+        if local_position.length() > environment.COMM_RANGE:
             continue
 
-        received_ids.add(
-            robot_id
-        )
+        # NORMAL이면서 Anchor의 직접 통신거리 안에 있으면 broadcast 수신 로봇으로 등록
+        received_ids.add(robot_id)
 
+    # JUNCTION_CONFIRMED를 Anchor로부터 직접 수신할 수 있는 NORMAL 로봇 ID 반환
     return received_ids
 
 
-def branch_mouth_is_fully_covered(
-    branch: dict,
-    robot_local_positions: list[
-        pygame.Vector2
-    ],
-) -> tuple[bool, float]:
 
-    """
-    Shepherd 후보 중 entrance 주변에 존재하는 로봇들이
-    Branch 입구 전체 폭을 충분히 막았는지 검사한다.
-
-    Shepherd membership은 Branch 안쪽까지 계속 유지하지만,
-    sealing 판단에는 entrance 주변 로봇들만 사용한다.
-    """
-
-    entrance_a = (
-        branch["entrance_a"]
-    )
-
-    entrance_b = (
-        branch["entrance_b"]
-    )
-
-    entrance_midpoint = (
-        branch["entrance_midpoint"]
-    )
-
-    tangent = (
-        branch["entrance_tangent"]
-    ).normalize()
-
-    axis = (
-        branch["branch_axis"]
-    ).normalize()
-
-    entrance_width = (
-        entrance_b
-        - entrance_a
-    ).length()
-
-    if (
-        entrance_width
-        <= environment.EPSILON
-    ):
-        return False, float("inf")
-
-    radius = (
-        environment.ROBOT_RADIUS
-    )
-
-    # 입구 주변 약 4열 깊이까지
-    # physical sealing 판단에 사용
-    seal_depth = (
-        4.0
-        * environment.GRID_SPACING
-    )
-
-    # Shepherd 한 대가 입구 폭을 덮는 것으로
-    # 인정할 lateral half-span
-    coverage_half_span = max(
-        radius,
-        0.5
-        * environment.GRID_SPACING,
-    )
-
-    intervals: list[
-        tuple[float, float]
-    ] = []
-
-    for position in robot_local_positions:
-
-        offset = (
-            position
-            - entrance_midpoint
-        )
-
-        depth = offset.dot(
-            axis
-        )
-
-        # entrance 직전 margin부터
-        # entrance 안쪽 seal_depth까지만
-        # 실제 입구 봉쇄 판정에 사용
-        if (
-            depth
-            < -(
-                radius
-                + ENTRANCE_CAPTURE_MARGIN
-            )
-        ):
-            continue
-
-        if depth > seal_depth:
-            continue
-
-        lateral = (
-            position
-            - entrance_a
-        ).dot(
-            tangent
-        )
-
-        left = max(
-            0.0,
-            lateral
-            - coverage_half_span,
-        )
-
-        right = min(
-            entrance_width,
-            lateral
-            + coverage_half_span,
-        )
-
-        if right >= left:
-            intervals.append(
-                (
-                    left,
-                    right,
-                )
-            )
-
-    if not intervals:
-        return (
-            False,
-            entrance_width,
-        )
-
-    intervals.sort()
-
-    covered_until = 0.0
-    max_gap = 0.0
-
-    for left, right in intervals:
-
-        if left > covered_until:
-
-            max_gap = max(
-                max_gap,
-                left - covered_until,
-            )
-
-        covered_until = max(
-            covered_until,
-            right,
-        )
-
-    if covered_until < entrance_width:
-
-        max_gap = max(
-            max_gap,
-            entrance_width
-            - covered_until,
-        )
-
-    gap_tolerance = (
-        0.25
-        * environment.GRID_SPACING
-    )
-
-    sealed = (
-        max_gap
-        <= gap_tolerance
-    )
-
-    return (
-        sealed,
-        max_gap,
-    )
-
-
+# [Initial Shepherd 부분_1]
+# "어떤 로봇들을 multi-hop으로 모집할 것인가?"
+# 각 Branch에서 가장 안쪽까지 진입한 후보 로봇 1대를 Hop 0 seed로 선택하고,
+# 그 로봇을 시작점으로 robot-to-robot COMM_RANGE 연결을 따라
+# Hop 1 → Hop 2 → ... → INITIAL_SHEPHERD_HOPS까지 통신 영역을 확장한다.
+# 이렇게 연결된 로봇들을 해당 Branch의 Initial Shepherd 모집 영역으로 반환한다.
+# 모든 계산은 Anchor-relative local position을 사용하며 절대좌표는 사용하지 않는다.
 def collect_initial_shepherd_hop_region(
     observation: LocalObservation,
     branch: dict,
     candidate_ids: set[int],
-) -> tuple[
-    set[int],
-    list[set[int]],
-]:
-    """
-    각 Branch에서 가장 깊이 팽창한 NORMAL robot 1대를
-    Hop 0 seed로 선택한다.
+) -> tuple[set[int], list[set[int]]]:
 
-    그 seed로부터 동일한 environment.COMM_RANGE를 사용하여
-    Hop 1 -> Hop 2 -> Hop 3까지 graph-neighbor를 확장한다.
-
-    absolute/map position은 사용하지 않는다.
-    """
-
+    # observation에서 각 로봇의 Anchor-relative local 위치를 ID별로 저장
     local_position_by_id = {
         robot_id: local_position
         for robot_id, local_position
-        in zip(
-            observation.robot_ids,
-            observation.relative_positions,
-        )
+        in zip(observation.robot_ids, observation.relative_positions)
     }
 
-    entrance_midpoint = (
-        branch["entrance_midpoint"]
-    )
-
-    axis = (
-        branch["branch_axis"]
-    ).normalize()
-
-    tangent = (
-        branch["entrance_tangent"]
-    ).normalize()
-
+    # Branch 입구 중심, Branch 진행 방향(axis), 입구 가로 방향(tangent)
+    entrance_midpoint = branch["entrance_midpoint"]
+    axis = branch["branch_axis"].normalize()
+    tangent = branch["entrance_tangent"].normalize()
 
     # =================================================
-    # 1. Branch-local depth / lateral
+    # 1. 각 후보 로봇의 Branch-local depth / lateral 계산
     # =================================================
 
     depth_by_id: dict[int, float] = {}
     lateral_by_id: dict[int, float] = {}
 
     for robot_id in candidate_ids:
-
-        position = (
-            local_position_by_id.get(
-                robot_id
-            )
-        )
+        position = local_position_by_id.get(robot_id)
 
         if position is None:
             continue
 
-        offset = (
-            position
-            - entrance_midpoint
-        )
+        offset = position - entrance_midpoint
 
-        depth_by_id[
-            robot_id
-        ] = offset.dot(
-            axis
-        )
+        # Branch 입구에서 안쪽으로 얼마나 깊이 들어갔는지
+        depth_by_id[robot_id] = offset.dot(axis)
 
-        lateral_by_id[
-            robot_id
-        ] = offset.dot(
-            tangent
-        )
+        # Branch centerline에서 좌우로 얼마나 떨어져 있는지
+        lateral_by_id[robot_id] = offset.dot(tangent)
 
-
+    # 사용할 수 있는 후보 로봇이 없으면 빈 Hop region 반환
     if not depth_by_id:
-
-        return (
-            set(),
-            [set()],
-        )
-
+        return set(), [set()]
 
     # =================================================
-    # 2. Hop 0 =
-    #    Branch 안으로 가장 멀리 팽창한 robot 1대
-    #
-    # depth가 같으면 Branch centerline에 가까운 robot 우선
+    # 2. Hop 0 seed 선택
     # =================================================
 
+    # Branch 안쪽으로 가장 깊이 들어간 로봇을 Hop 0 seed로 선택한다.
+    # depth가 같으면 Branch centerline에 더 가까운 로봇을 우선한다.
     seed_id = max(
         depth_by_id,
-
         key=lambda robot_id: (
-            depth_by_id[
-                robot_id
-            ],
-            -abs(
-                lateral_by_id[
-                    robot_id
-                ]
-            ),
+            depth_by_id[robot_id],
+            -abs(lateral_by_id[robot_id]),
         ),
     )
 
-
-    layers: list[
-        set[int]
-    ] = [
-        {
-            seed_id
-        }
-    ]
-
-    visited = {
-        seed_id
-    }
-
+    # Hop 0에는 seed robot 한 대만 존재
+    layers: list[set[int]] = [{seed_id}]
+    visited = {seed_id}
 
     # =================================================
-    # 3. Hop1 -> Hop2 -> Hop3
-    #
-    # 순수 robot-to-robot communication graph
-    # 동일한 COMM_RANGE 사용
+    # 3. Hop 1 → Hop 2 → ... 통신 graph 확장
     # =================================================
 
-    for _hop in range(
-        1,
-        INITIAL_SHEPHERD_HOPS
-        + 1,
-    ):
+    # 이전 Hop의 로봇들과 COMM_RANGE 이내에 있는 새로운 후보 로봇들을
+    # 다음 Hop으로 추가하여 robot-to-robot communication chain을 확장한다.
+    for _hop in range(1, INITIAL_SHEPHERD_HOPS + 1):
 
-        previous_layer = (
-            layers[-1]
-        )
-
-        next_layer: set[int] = (
-            set()
-        )
+        previous_layer = layers[-1]
+        next_layer: set[int] = set()
 
         for source_id in previous_layer:
-
-            source_position = (
-                local_position_by_id[
-                    source_id
-                ]
-            )
+            source_position = local_position_by_id[source_id]
 
             for candidate_id in candidate_ids:
 
-                if (
-                    candidate_id
-                    in visited
-                ):
+                # 이미 이전 Hop에서 포함된 로봇은 중복 추가하지 않음
+                if candidate_id in visited:
                     continue
 
-                candidate_position = (
-                    local_position_by_id.get(
-                        candidate_id
-                    )
-                )
+                candidate_position = local_position_by_id.get(candidate_id)
 
-                if (
-                    candidate_position
-                    is None
-                ):
+                if candidate_position is None:
                     continue
 
-                if (
-                    source_position.distance_to(
-                        candidate_position
-                    )
-                    >
-                    environment.COMM_RANGE
-                ):
+                # source robot과 직접 통신할 수 없는 후보는 현재 Hop에서 제외
+                if source_position.distance_to(candidate_position) > environment.COMM_RANGE:
                     continue
 
-                next_layer.add(
-                    candidate_id
-                )
+                # COMM_RANGE 이내이면 다음 Hop의 통신 연결 로봇으로 추가
+                next_layer.add(candidate_id)
 
+        layers.append(next_layer)
+        visited.update(next_layer)
 
-        layers.append(
-            next_layer
-        )
-
-        visited.update(
-            next_layer
-        )
-
+        # 더 이상 연결되는 새로운 로봇이 없으면 Hop 확장을 조기 종료
         if not next_layer:
             break
 
+    # Hop 0부터 마지막 Hop까지 포함된 모든 로봇 ID를 하나의 집합으로 통합
+    hop_region_ids = set().union(*layers)
 
-    hop_region_ids = set().union(
-        *layers
-    )
+    # 전체 multi-hop 영역과 Hop별 로봇 집합을 함께 반환
+    return hop_region_ids, layers
 
-    return (
-        hop_region_ids,
-        layers,
-    )
+
+# [Initial Shepherd 부분_2]
+# “그 로봇들이 실제로 입구를 다 막았는가?”
+# Shepherd 후보 로봇들이 실제로 Branch 입구를 빈틈없이 막았는지 검사하는 최종 물리적 봉쇄 확인 함수
+# Shepherd 후보 중 실제 Branch entrance 주변에 있는 로봇들만 이용하여, 입구 전체 폭이 충분히 막혔는지 검사한다.
+# 각 로봇이 입구 폭에서 차지하는 구간을 계산한 뒤 구간들을 합쳐, 가장 큰 빈틈(max_gap)이 허용 오차 이하이면 입구가 sealed되었다고 판단한다.
+def branch_mouth_is_fully_covered(
+    branch: dict,
+    robot_local_positions: list[pygame.Vector2],
+) -> tuple[bool, float]:
+
+    # Branch 입구 양 끝점, 중심점, 입구 가로 방향, Branch 진행 방향
+    entrance_a = branch["entrance_a"]
+    entrance_b = branch["entrance_b"]
+    entrance_midpoint = branch["entrance_midpoint"]
+    tangent = branch["entrance_tangent"].normalize()
+    axis = branch["branch_axis"].normalize()
+
+    # 실제 Branch 입구 전체 폭
+    entrance_width = (entrance_b - entrance_a).length()
+
+    # 정상적인 입구 폭을 만들 수 없으면 sealing 실패
+    if entrance_width <= environment.EPSILON:
+        return False, float("inf")
+
+    radius = environment.ROBOT_RADIUS
+
+    # 입구에서 Branch 안쪽 약 4열 깊이까지만 실제 sealing 판정에 사용
+    seal_depth = 4.0 * environment.GRID_SPACING
+
+    # 로봇 한 대가 입구의 좌우 방향으로 덮는다고 인정할 범위
+    coverage_half_span = max(radius, 0.5 * environment.GRID_SPACING)
+
+    # 각 로봇이 Branch 입구 폭에서 덮고 있는 구간을 저장
+    intervals: list[tuple[float, float]] = []
+
+    for position in robot_local_positions:
+
+        # 입구 중심 기준 로봇의 상대 위치
+        offset = position - entrance_midpoint
+
+        # 로봇이 입구 기준 Branch 진행 방향으로 얼마나 들어가 있는지 계산
+        depth = offset.dot(axis)
+
+        # 입구보다 너무 뒤에 있거나 Branch 안쪽으로 너무 깊이 들어간 로봇은
+        # Shepherd 후보일 수는 있어도 실제 입구 sealing 판정에서는 제외
+        if depth < -(radius + ENTRANCE_CAPTURE_MARGIN):
+            continue
+        if depth > seal_depth:
+            continue
+
+        # entrance_a를 0으로 두었을 때 입구 가로 방향에서 로봇의 위치
+        lateral = (position - entrance_a).dot(tangent)
+
+        # 해당 로봇이 입구 폭에서 실제로 덮는 구간 [left, right] 계산
+        left = max(0.0, lateral - coverage_half_span)
+        right = min(entrance_width, lateral + coverage_half_span)
+
+        if right >= left:
+            intervals.append((left, right))
+
+    # 입구 근처에서 입구를 덮는 로봇이 하나도 없으면 sealing 실패
+    if not intervals:
+        return False, entrance_width
+
+    # 입구 왼쪽부터 coverage 구간을 순서대로 검사하기 위해 정렬
+    intervals.sort()
+
+    covered_until = 0.0
+    max_gap = 0.0
+
+    # 로봇들의 coverage 구간을 이어 붙이면서 가장 큰 빈틈을 계산
+    for left, right in intervals:
+        if left > covered_until:
+            max_gap = max(max_gap, left - covered_until)
+
+        covered_until = max(covered_until, right)
+
+    # 마지막 로봇 coverage 이후 입구 끝까지 남은 빈틈도 검사
+    if covered_until < entrance_width:
+        max_gap = max(max_gap, entrance_width - covered_until)
+
+    # 이 크기 이하의 작은 빈틈은 물리적으로 막힌 것으로 허용
+    gap_tolerance = 0.25 * environment.GRID_SPACING
+
+    # 가장 큰 빈틈이 허용 오차 이하이면 Branch 입구 전체가 막혔다고 판단
+    sealed = max_gap <= gap_tolerance
+
+    # 입구 봉쇄 여부와 실제 가장 큰 빈틈 크기를 반환
+    return sealed, max_gap
+
+
 
 def shepherd_hop_layer_is_fully_covered(
     observation: LocalObservation,
@@ -8325,6 +7864,9 @@ def integrate_sph_only_robot(
         0.0,
         0.0,
     )
+
+
+
 
 # =========================================================
 # Main
