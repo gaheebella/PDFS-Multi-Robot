@@ -1289,38 +1289,23 @@ def physical_is_walkable(
 ) -> bool:
 
     # 검사할 로봇 중심 위치를 pixel 좌표의 정수값으로 변환
-    x = int(
-        round(position.x)
-    )
+    x = int(round(position.x))
 
-    y = int(
-        round(position.y)
-    )
+    y = int(round(position.y))
 
     # 실제 충돌 판정에 사용할 반경 결정
     # 로봇 자체 radius와 벽 접촉을 고려한 WALL_CONTACT_RADIUS 중
     # 더 큰 값을 사용하여 로봇 외곽이 벽을 침범하지 않도록 한다.
-    contact_radius = max(
-        radius,
-        WALL_CONTACT_RADIUS,
-    )
+    contact_radius = max(radius, WALL_CONTACT_RADIUS)
 
     # 실제 pixel 단위로 검사할 반경 계산
     # 최소 1 pixel 이상이며 소수점 반경은 ceil하여 보수적으로 처리
-    pixel_radius = max(
-        1,
-        int(math.ceil(contact_radius)),
-    )
+    pixel_radius = max(1, int(math.ceil(contact_radius)))
 
     # 로봇 중심에서 대각선 방향으로도 같은 반경만큼 떨어진 점을 검사하기 위해
     # x, y 각각의 대각선 offset을 계산한다.
     # diagonal² + diagonal² ≈ pixel_radius²
-    diagonal = int(
-        round(
-            pixel_radius
-            / math.sqrt(2.0)
-        )
-    )
+    diagonal = int(round(pixel_radius/ math.sqrt(2.0)))
 
     # 로봇이 차지하는 원형 영역을 근사하기 위해 총 9개 지점을 검사
     # 중심 1개 + 상하좌우 4개 + 대각선 4개
@@ -4226,28 +4211,30 @@ def get_anchor_nearby_backtracking_normals(
 
 
 # =========================================================
-# Backtracking Shepherd - Hop 0 Seed 1대 선택
+# Backtracking Shepherd - Seed 선택
 #
 # VISITED Marker 또는 Dead-end 감지 후 Backtracking Shepherd를 형성하기 위해
-# Anchor 바로 뒤쪽에 있는 NORMAL 로봇 중 Hop 0 seed 1대를 선택한다.
+# Anchor 바로 뒤쪽에 있는 NORMAL 로봇 중 seed 1대를 선택한다.
 #
 # 1. Anchor 자신과 NORMAL이 아닌 로봇은 제외
-# 2. Anchor-local 좌표에서 Anchor 진행방향 뒤쪽(x < 0)의 로봇만 후보로 사용
+# 2. Anchor-local 좌표에서 Anchor 진행방향 뒤쪽에 있는 로봇만 후보로 사용
 # 3. Anchor와 직접 통신 가능한 COMM_RANGE 이내의 로봇만 후보로 사용
-# 4. 조건을 만족하는 후보 중 Anchor와 가장 가까운 NORMAL 1대를 선택
-# 5. 선택된 robot ID를 Backtracking Shepherd의 Hop 0 seed로 반환
+# 4. 조건을 만족하는 후보 중 Anchor와 가장 가까운 NORMAL 1대를 seed로 선택
+# 5. 선택된 seed는 이후 multi-hop 모집의 기준점이며,
+#    collect_backtracking_seed_one_two_hop()에서 seed-relative Hop 0으로 사용된다.
 #
-# 이후 collect_backtracking_seed_one_two_hop()에서 이 seed를 Hop 0으로 사용하고,
-# robot-to-robot COMM_RANGE를 따라 Hop 1 → Hop 2까지 확장하여
+# 이후 robot-to-robot COMM_RANGE를 따라
+# seed 기준 Hop 1 → Hop 2까지 확장하여
 # Backtracking Shepherd cohort를 구성한다.
 #
 # 흐름:
 # Backtracking 시작
 # → Anchor 뒤쪽 NORMAL 탐색
-# → Anchor와 COMM_RANGE 이내 후보 추출
+# → Anchor와 직접 통신 가능한 후보 추출
 # → Anchor와 가장 가까운 NORMAL 1대 선택
-# → Hop 0 seed
-# → Hop 1~2 Multi-hop Shepherd 모집
+# → Backtracking seed
+# → seed-relative Hop 0으로 설정
+# → Hop 1~2 multi-hop Shepherd 모집
 #
 # 모든 위치 판단은 Anchor-relative local position을 사용한다.
 # =========================================================
@@ -4287,7 +4274,8 @@ def find_backtracking_seed(
     if not candidates:
         return None
 
-    # Anchor와 가장 가까운 NORMAL을 Hop 0 seed로 선택
+    # Anchor와 직접 통신 가능한 NORMAL 중 가장 가까운 로봇을
+    # Backtracking seed로 선택
     candidates.sort()
     return candidates[0][1]
 
@@ -4331,7 +4319,7 @@ def collect_backtracking_seed_one_two_hop(
     if seed_robot.role != "NORMAL":
         return set(), [set(), set(), set()]
 
-    # Anchor 뒤쪽에 위치한 NORMAL만 multi-hop 모집 대상으로 사용
+    # Anchor 뒤쪽에 위치한 NORMAL만 multi-hop 모집 대상으로 사용 (로봇 ID, 로봇의 2차원 상대위치(Anchor 기준 상대좌표))
     eligible: dict[int, pygame.Vector2] = {}
 
     for robot_id, local_position in local_position_by_id.items():
@@ -4351,7 +4339,7 @@ def collect_backtracking_seed_one_two_hop(
     if seed_id not in eligible:
         return set(), [set(), set(), set()]
 
-    # Hop 0 = Anchor 주변에서 선택된 NORMAL seed 1대
+    # Hop 0 = find_backtracking_seed()에서 선택된 NORMAL seed 1대
     seed_layer = {seed_id}
 
     # Hop 1 = Hop 0 seed와 robot-to-robot COMM_RANGE 이내에서 직접 통신 가능한 NORMAL
@@ -4361,21 +4349,35 @@ def collect_backtracking_seed_one_two_hop(
         if candidate_id == seed_id:
             continue
 
+        # "seed와 candidate 사이 거리가 COMM_RANGE 이하인가?"
         if (candidate_position - seed_position).length() <= environment.COMM_RANGE:
             one_hop.add(candidate_id)
+
+
+    # seed/Hop1 제외한 나머지 eligible 로봇
+    # → 각 Hop1 로봇과 거리 계산
+    # → COMM_RANGE 이내면
+    # → Hop2
 
     # Hop 2 = Hop 1과 직접 통신 가능하며 Hop 0/1에 아직 포함되지 않은 추가 NORMAL
     two_hop: set[int] = set()
 
+    # 각 Hop 1 로봇을 통신거리 검사 기준점으로 사용 (source_position 이 hop1 로봇의 상대위치)
     for source_id in one_hop:
         source_position = eligible[source_id]
 
+        # eligible.items()에는 이미 앞 단계에서 걸러진 “Anchor 뒤쪽의 NORMAL 로봇들”이 들어있음
+        # Anchor 뒤쪽의 eligible NORMAL 전체를 Hop 2 후보로 다시 검사
         for candidate_id, candidate_position in eligible.items():
+            # 이미 seed(hop 0)이거나 hop1에 이미 들어간 로봇은 제외 -> 남는건 Anchor 뒤쪽 NORMAL 중에서 아직 Hop 0도 아니고 Hop 1도 아닌 로봇들
             if candidate_id == seed_id or candidate_id in one_hop:
                 continue
 
+            # candidate_position = 현재 검사 중인 Hop 2 후보 로봇의 Anchor-relative 위치
+            # source_position = 현재 기준이 되는 Hop 1 로봇의 Anchor-relative 위치  
             relative_position = candidate_position - source_position
 
+            # 현재 Hop 1 로봇과 통신거리 이내인 로봇만 Hop 2에 추가
             if relative_position.length() <= environment.COMM_RANGE:
                 two_hop.add(candidate_id)
 
@@ -4419,53 +4421,53 @@ def required_backtracking_crowd_count(corridor_width: float) -> int:
 
 
 
-# =========================================================
-# Backtracking Shepherd - Role Activation In Place
-#
-# Hop 0~2로 선택된 Backtracking Shepherd cohort를 현재 위치 그대로
-# NORMAL → SHEPHERD(PUSH)로 전환하여 이후 Pressure Push에 사용한다.
-# =========================================================
-def activate_backtracking_shepherds_in_place(
-    robot_ids: list[int],
-    robots_by_id: dict[int, environment.Robot],
-    branch_id: str,
-) -> None:
+# # =========================================================
+# # Backtracking Shepherd - Role Activation In Place
+# #
+# # Hop 0~2로 선택된 Backtracking Shepherd cohort를 현재 위치 그대로
+# # NORMAL → SHEPHERD(PUSH)로 전환하여 이후 Pressure Push에 사용한다.
+# # =========================================================
+# def activate_backtracking_shepherds_in_place(
+#     robot_ids: list[int],
+#     robots_by_id: dict[int, environment.Robot],
+#     branch_id: str,
+# ) -> None:
 
-    for robot_id in robot_ids:
-        robot = robots_by_id[robot_id]
+#     for robot_id in robot_ids:
+#         robot = robots_by_id[robot_id]
 
-        # Backtracking Shepherd로 선택된 로봇은 반드시 NORMAL이어야 함
-        if robot.role != "NORMAL":
-            raise RuntimeError(
-                f"Captured backtracking robot is not NORMAL: "
-                f"id={robot_id} role={robot.role}"
-            )
+#         # Backtracking Shepherd로 선택된 로봇은 반드시 NORMAL이어야 함
+#         if robot.role != "NORMAL":
+#             raise RuntimeError(
+#                 f"Captured backtracking robot is not NORMAL: "
+#                 f"id={robot_id} role={robot.role}"
+#             )
 
-        # 역할 전환 전 위치 저장: 전환 과정에서 위치가 바뀌지 않는지 확인
-        before = robot.position.copy()
+#         # 역할 전환 전 위치 저장: 전환 과정에서 위치가 바뀌지 않는지 확인
+#         before = robot.position.copy()
 
-        # NORMAL → Backtracking SHEPHERD로 역할 변경하고 현재 Branch와 PUSH mode 지정
-        robot.role = "SHEPHERD"
-        robot.role_branch = branch_id
-        robot.shepherd_mode = "PUSH"
+#         # NORMAL → Backtracking SHEPHERD로 역할 변경하고 현재 Branch와 PUSH mode 지정
+#         robot.role = "SHEPHERD"
+#         robot.role_branch = branch_id
+#         robot.shepherd_mode = "PUSH"
 
-        # 이후 Junction 방향으로 이동해야 하므로 위치를 freeze하지 않음
-        robot.role_frozen = False
-        robot.role_frozen_position = None
+#         # 이후 Junction 방향으로 이동해야 하므로 위치를 freeze하지 않음
+#         robot.role_frozen = False
+#         robot.role_frozen_position = None
 
-        # 기존 NORMAL의 motion state만 초기화하며 현재 위치는 변경하지 않음
-        robot.velocity.update(0.0, 0.0)
-        robot.acceleration.update(0.0, 0.0)
-        robot.filtered_acceleration.update(0.0, 0.0)
-        robot.commanded_velocity.update(0.0, 0.0)
-        robot.observed_velocity.update(0.0, 0.0)
+#         # 기존 NORMAL의 motion state만 초기화하며 현재 위치는 변경하지 않음
+#         robot.velocity.update(0.0, 0.0)
+#         robot.acceleration.update(0.0, 0.0)
+#         robot.filtered_acceleration.update(0.0, 0.0)
+#         robot.commanded_velocity.update(0.0, 0.0)
+#         robot.observed_velocity.update(0.0, 0.0)
 
-        # 역할 전환으로 위치가 바뀌었다면 오류
-        if robot.position.distance_to(before) > environment.EPSILON:
-            raise RuntimeError(
-                "Backtracking Shepherd role transition "
-                "caused a position jump."
-            )
+#         # 역할 전환으로 위치가 바뀌었다면 오류
+#         if robot.position.distance_to(before) > environment.EPSILON:
+#             raise RuntimeError(
+#                 "Backtracking Shepherd role transition "
+#                 "caused a position jump."
+#             )
 
 
 
@@ -4541,8 +4543,7 @@ def relay_backtracking_shepherd_command(
     # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
     local_position_by_id = {
         robot_id: local_position
-        for robot_id, local_position
-        in zip(observation.robot_ids, observation.relative_positions)
+        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
     }
 
     # Hop 0 seed가 formation 또는 현재 observation에 없으면 relay 실패
@@ -4629,8 +4630,9 @@ def relay_backtracking_shepherd_command(
 # =========================================================
 # Backtracking Shepherd - Formation Start
 #
-# 유효한 Branch 탐색 종료 이벤트가 발생했을 때,
-# 선택된 Shepherd formation 전체에 FORM 명령을 relay하여 대형 형성을 시작한다.
+# Branch 탐색이 정상적으로 끝났을 때, 
+# Backtracking에 사용할 Shepherd 로봇 전체에게 FORM 명령이 전달됐는지 확인하고, 
+# 모두 받았을 때만 formation 시작을 승인
 # =========================================================
 def start_backtracking_shepherd_formation(
     observation: LocalObservation,
@@ -4785,7 +4787,9 @@ def detach_backtracking_shepherd_group_step(
         local_position = local_position_by_id.get(robot_id)
         if local_position is None:
             continue
-
+        
+        # 각 Shepherd의 Anchor-relative 위치를 이용하여 계산
+        # Anchor 를 기준점으로 삼아서, Anchor 와 벽 사이의 거리 & Anchor 와 Shepherd의 상대위치 정보를 결합해 Shepherd 와 벽 사이의 거리를 추정
         left_room = local_position.y + left_range - contact_radius
         right_room = right_range - local_position.y - contact_radius
         left_rooms.append(left_room)
@@ -5203,8 +5207,8 @@ def evaluate_normal_reverse_flow(
 
 
 # Backtracking Shepherd - Prepare Pressure Push
-# 형성이 완료된 Backtracking Shepherd 전체에 PUSH 명령을 multi-hop으로 전달하고,
-# 모든 Shepherd가 PUSH mode로 전환되었는지 확인한다.
+# 이미 형성이 끝난 Backtracking Shepherd 전체에게 PUSH 명령을 relay하고, 
+# 모두 PUSH 명령을 받은 경우에만 Pressure Push를 시작하도록 허용하는 함수
 def prepare_backtracking_shepherd_push(
     observation: LocalObservation,
     chain_order: list[int],
@@ -7576,6 +7580,15 @@ def main() -> None:
                         # Hop 0: Anchor에 가장 가까운 NORMAL을 seed로 선정
                         if backtrack_seed_id is None:
                             backtrack_seed_id = find_backtracking_seed(observation, robots_by_id)
+
+                            # 새 seed가 실제로 선정된 경우 로그 출력
+                            if backtrack_seed_id is not None:
+                                print(
+                                    "[BacktrackingSeedSelected] "
+                                    f"branch={active_branch_id} "
+                                    f"seed={backtrack_seed_id} "
+                                    f"reason={backtrack_trigger_reason}"
+                                )
 
                         # Seed가 없으면 Anchor는 정지하고 NORMAL swarm이 가까워질 때까지 대기
                         if backtrack_seed_id is None:
