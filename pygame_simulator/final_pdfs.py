@@ -631,8 +631,7 @@ def extract_lateral_wall_ranges(
 
     def lateral_median(target_angle: float) -> float:
 
-        # 목표 방향(target_angle)을 중심으로 ±2° 이내에 있는 LiDAR ray들의
-        # smoothing된 거리값만 선택한다.
+        # 목표 방향(target_angle)을 중심으로 ±2° 이내에 있는 LiDAR ray들의 smoothing된 거리값만 선택한다.
         # 각도 차이는 360° wrap-around를 고려하여 -180°~180° 범위로 계산한다.
         nearby = [
             measured_range
@@ -6448,158 +6447,296 @@ def integrate_sph_only_robot(
 #    Environment / SPH parameter 설정
 #    → Staggered grid 형태로 swarm 생성
 #    → 초기 Anchor 선택
-#    → 나머지 로봇은 NORMAL swarm으로 시작
+#    → Anchor를 제외한 나머지 로봇은 NORMAL swarm으로 시작
+#    → Anchor LiDAR / DFS / Branch / Backtracking runtime state 초기화
 #
 # 2. ROOT JUNCTION DETECTION
-#    Anchor가 corridor를 따라 전진하며 360° LiDAR scan
-#    → 좌/우 wall range 변화를 이용해 Junction entrance 검출
+#    Anchor가 corridor를 따라 전진하면서 매 physics substep마다 360° LiDAR scan
+#    → ±90° 주변 LiDAR range로 좌·우 wall distance 추출
+#    → 좌·우 wall distance로 adaptive worst wall range W 계산
+#    → W와 LiDAR maximum range를 이용해 adaptive OPEN/WALL threshold T 계산
+#    → 전체 360° range profile을 smoothing
+#    → threshold T로 OPEN/WALL ray 분류
+#    → 연속 OPEN ray grouping
+#    → range gradient로 Opening boundary refinement
+#    → Opening geometry 생성
+#    → 유효 Opening이 3개 이상이면 lidar.junction_evidence = True
+#
+#    동시에 이동 중:
+#    → update_junction_entrance_detector()
+#    → ±90° lateral range history로 정상 corridor baseline 형성
+#    → 좌·우 lateral range가 baseline보다 동시에 크게 증가하면 Junction entrance 검출
+#
+#    Junction entrance 검출
 #    → Anchor 정지
-#    → stationary LiDAR observation으로 Junction 여부 확인
+#    → 진입 직전 corridor baseline으로 W와 T 재계산
+#    → freeze_stationary_threshold()로 W와 T 고정
+#    → stationary LiDAR observation 시작
+#    → 동일 Opening을 center_angle 기준으로 association
+#    → observation count + persistence ratio 검사
+#    → persistent Opening이 3개 이상이면 Junction 최종 확정
 #
 # 3. LOCAL JUNCTION GEOMETRY
-#    Base entrance corner + front mouth corner 검출
+#    Junction entrance에서 얻은 Base-side corner geometry
+#    + stationary LiDAR의 front-side corner geometry 사용
 #    → Anchor-local 좌표계에서 Junction center 추정
-#    → 여러 scan에서 center가 안정적으로 관측되면 target 고정
-#    → Anchor가 추정된 Junction center로 이동
+#    → 여러 scan에서 center estimate를 누적
+#    → 안정적으로 동일한 center가 관측되면 local target 고정
+#    → Anchor가 local odometry를 이용해 추정된 Junction center로 이동
 #
 # 4. BRANCH REGISTRATION
-#    Junction center에서 LiDAR opening들을 Branch로 등록
-#    → 각 Branch에 runtime Branch ID 부여
-#    → Branch geometry / visit state 생성
-#    → 초기 상태 = UNVISITED
+#    Anchor가 Junction center에 도달한 뒤 현재 LiDAR opening들을 이용해 Branch 등록
+#    → parent/rear corridor에 해당하는 Opening 제외
+#    → 나머지 outgoing Opening마다 runtime Branch 생성
+#    → Branch ID 부여
+#    → center angle / mouth geometry / tangent / branch axis 저장
+#    → Branch runtime state 생성
+#    → 초기 visit_state = UNVISITED
 #
 # 5. INITIAL SHEPHERD / MARKER FORMATION
-#    Anchor가 JUNCTION_CONFIRMED message broadcast
-#    → Branch entrance 주변 NORMAL들이 multi-hop으로 연결
-#    → 각 Branch 입구에 Initial Shepherd boundary 형성
-#    → boundary 완성 후 Shepherd 고정
-#    → 각 Branch에서 Shepherd 1대를 Marker로 전환
+#    Junction 최종 확정 후 Anchor가 JUNCTION_CONFIRMED message broadcast 시작
+#    → Branch entrance로 자연스럽게 유입된 NORMAL들을 candidate로 수집
+#    → 각 Branch에서 가장 깊이 들어간 NORMAL 1대를 Hop 0 seed로 선택
+#    → robot-to-robot COMM_RANGE를 따라
+#         Hop 1 → Hop 2 → ... → INITIAL_SHEPHERD_HOPS까지 확장
+#    → Hop 0~max-hop 전체 cohort의 lateral coverage 검사
+#
+#    Branch 입구가 아직 충분히 막히지 않음
+#    → Shepherd 확정하지 않고 다음 frame까지 대기
+#    → 새로운 NORMAL 유입 후 cohort와 coverage 다시 계산
+#
+#    Branch 입구가 충분히 막힘
+#    → multi-hop cohort 전체를 SHEPHERD로 전환
+#    → 현재 위치에서 freeze
+#    → 해당 Branch의 initial_sealed = True
+#
+#    모든 Branch의 Initial Shepherd boundary가 완성되면
+#    → Junction broadcast 종료
+#    → 각 Branch Initial Shepherd 중 1대를 Marker로 전환
 #    → Marker state = UNVISITED
 #
 # 6. PHYSICAL DFS BRANCH SELECTION
-#    Branch order에서 다음 UNVISITED Branch 선택
+#    Initial Marker 생성 완료 후 confirmed Branch 순서를 뒤집어
+#    runtime branch_order 생성
+#
+#    → find_next_unvisited_branch()
+#    → branch_order 앞에서부터 UNVISITED Branch 탐색
 #    → 선택 Branch: UNVISITED → ACTIVE
-#    → 해당 Branch의 Initial Shepherd들을 NORMAL로 release
-#    → Marker는 Branch 상태 표시를 위해 유지
-#    → Anchor heading을 선택 Branch 방향으로 변경
+#    → 해당 Branch의 Initial Shepherd boundary를 release하여 NORMAL로 복귀
+#    → Branch Marker는 상태 표시용으로 유지
+#    → Anchor heading을 선택 Branch center_angle 방향으로 변경
 #
 # 7. BRANCH ENTRY / EXPLORATION
 #    Anchor가 선택 Branch 입구를 통과
-#    → 360° LiDAR free-gap을 따라 독립적으로 Branch 탐색
-#    → NORMAL swarm은 SPH로 Anchor 뒤를 따라 이동
-#    → Anchor는 swarm의 가장 앞선 NORMAL과 일정 간격 유지
-#    → 탐색 중 Marker 또는 Dead-end를 탐색 종료 조건으로 검사
+#    → Branch entry local odometry 누적
+#    → Branch 내부 탐색 상태 BRANCH_EXPLORE 진입
+#
+#    탐색 중:
+#    → Anchor 전방 LiDAR에서 traversable free gap 탐색
+#    → 가장 적합한 free gap 방향으로 Anchor yaw / forward motion 제어
+#    → NORMAL swarm은 계속 SPH로 이동
+#    → Anchor는 가장 앞선 NORMAL과 목표 간격을 유지하도록 speed cap 적용
+#
+#    또한:
+#    → Branch 시작 지점의 자기 Marker는 일정 거리까지 ignore
+#    → 충분히 전진한 뒤 전방 Marker 탐색 활성화
+#    → Marker 또는 Dead-end를 Branch 탐색 종료 조건으로 검사
 #
 # 8. TERMINAL EVENT
-#    [A] 다른 Branch의 Marker 발견
-#        → 해당 Marker가 다른 Branch의 것이면 그 Branch를 VISITED 처리
+#    [A] Visible Marker 발견
+#        → 현재 Branch 진입 시 사용한 자기 Marker는 제외
+#        → 전방 / corridor 내부 / detection range / LiDAR LOS 조건을 모두 만족한 Marker 탐지
+#        → Marker가 다른 Branch의 Marker라면
+#             해당 Marker가 속한 Branch를 VISITED 처리
+#        → 현재 Branch의 탐색 종료 event를 MARKER로 설정
 #
-#    [B] 진행 가능한 LiDAR free-gap이 연속적으로 없음
-#        → Dead-end 확정
+#    [B] 진행 가능한 LiDAR free gap이 없음
+#        → Dead-end candidate
+#        → Anchor 정지
+#        → DEAD_END_CONFIRM_FRAMES 동안 연속적으로 free gap이 없는지 확인
+#        → 연속 조건 만족 시 Dead-end 확정
+#        → 탐색 종료 event를 DEAD_END로 설정
 #
-#    Marker 또는 Dead-end가 확인되면 Anchor 정지
-#    → Backtracking 시작
+#    Marker 또는 Dead-end가 확정되면
+#    → backtrack_event_valid = True
+#    → BACKTRACK_WAIT_SHEPHERD 진입
 #
 # 9. BACKTRACKING SHEPHERD FORMATION
-#    Anchor 뒤의 가장 가까운 NORMAL 1대를 Hop 0 seed로 선택
-#    → Hop 1: seed의 COMM_RANGE 이웃
-#    → Hop 2: Hop 1의 COMM_RANGE 이웃
-#    → Hop 0~2 cohort 전체를 Backtracking Shepherd로 전환
-#    → 동일 Shepherd ID / topology를 Parent Junction 복귀까지 유지
-#    → 복귀 방향 = 탐색 종료 시 Anchor heading의 반대 방향
+#    Anchor 정지
+#    → Anchor 뒤쪽 NORMAL 중
+#      Anchor와 직접 COMM_RANGE 안에 있는 가장 가까운 1대를 Hop 0 seed로 선택
+#
+#    → Hop 1:
+#      Hop 0과 COMM_RANGE로 연결된 NORMAL 모집
+#
+#    → Hop 2:
+#      Hop 1과 COMM_RANGE로 연결된 NORMAL 모집
+#
+#    → Hop 0~2 전체 cohort를 Backtracking Shepherd로 사용
+#    → selected cohort의 ID와 relative topology 유지
+#    → Shepherd command relay를 통해 FORM 상태 확인
+#    → 이후 PUSH 상태로 전환
+#
+#    복귀 heading은 Branch 탐색 종료 시 Anchor heading의 반대 방향 사용
 #
 # 10. PRESSURE PUSH
-#    Backtracking Shepherd cohort가 Junction 방향으로 이동
-#    → Shepherd가 NORMAL과 접촉하면 physical contact acceleration 전달
-#    → NORMAL에는 별도의 goal/backtracking force를 사용하지 않음
-#    → NORMAL의 기본 controller는 계속
-#         f_SPH = f_press + f_vis
-#    → 물리적 압력 전달에 의해 NORMAL swarm의 역방향 흐름 유도
+#    Backtracking Shepherd cohort가 return heading 방향으로 rigid하게 이동
+#    → Shepherd가 NORMAL과 물리적으로 접촉하면 contact acceleration 전달
 #
-# 11. FLOW BACKTRACKING
-#    NORMAL의 observed velocity를 이용해 실제 reverse flow 확인
-#    → 충분한 NORMAL이 Junction 방향으로 이동하면 FLOW_BACKTRACK
-#    → Anchor + 동일 Backtracking Shepherd cohort가 복귀 corridor 진행
+#    NORMAL에는 별도의 Junction goal force / backtracking goal force를 추가하지 않음
+#    → NORMAL은 계속 기본 SPH controller 사용
 #
-#    Shepherd가 벽에 걸림
+#       f_SPH = f_press + f_vis
+#
+#    → Shepherd의 물리적 접촉과 밀어내기에 의해
+#      NORMAL swarm에 Junction 방향 역류 유도
+#
+# 11. PRESSURE PUSH → FLOW BACKTRACKING
+#    SPH integration 이후 NORMAL의 실제 observed velocity 검사
+#    → Junction 복귀 방향 velocity 성분 계산
+#    → 충분한 수의 NORMAL이 reverse direction으로 이동
+#    → reverse ratio / minimum robot count / stable scan 조건 만족
+#    → FLOW_BACKTRACK으로 전환
+#
+# 12. FLOW BACKTRACKING
+#    Anchor + 동일 Backtracking Shepherd cohort가 Parent Junction 방향으로 복귀
+#    → Anchor는 NORMAL swarm front를 따라가면서 corridor 중앙 유지
+#
+#    Shepherd가 wall 때문에 return 방향으로 이동할 수 없음
 #        → BACKTRACK_WALL_DETACH
-#        → cohort 전체를 같은 방향으로 lateral shift
-#        → 기존 topology 유지 후 Backtracking 재개
+#        → 전체 cohort를 동일한 lateral 방향으로 shift
+#        → 기존 Shepherd topology 유지
+#        → 이동 가능해지면 복귀 계속
 #
 #    corridor corner 발견
 #        → BACKTRACK_CORNER_TURN
-#        → Anchor와 동일 Shepherd cohort가 함께 회전
-#        → 새로운 corridor 정렬 후 FLOW_BACKTRACK 재개
+#        → Anchor와 동일 Shepherd cohort를 rigid motion으로 함께 회전
+#        → 새 corridor에 들어온 뒤 corridor width / heading 조건 확인
+#        → 필요하면 새 corridor 폭 밖의 Shepherd만 NORMAL로 release
+#        → FLOW_BACKTRACK 재개
 #
-# 12. PARENT JUNCTION RETURN
-#    LiDAR lateral range 변화로 Parent Junction entrance 재검출
-#    → Anchor 정지 + stationary Junction confirmation
-#    → local corner geometry로 Junction center 재추정
+# 13. PARENT JUNCTION RETURN
+#    복귀 중 update_junction_entrance_detector()를 다시 사용
+#    → return corridor의 lateral baseline 형성
+#    → 좌·우 lateral range 증가로 Parent Junction entrance 재검출
+#
+#    Parent Junction entrance 도착
+#    → Anchor 정지
+#    → return corridor baseline으로 adaptive W / T 고정
+#    → stationary Junction confirmation 수행
+#    → persistence 조건으로 Parent Junction 재확인
+#
+#    → 들어온 Branch-side corner + 반대편/front-side corner geometry 이용
+#    → Parent Junction center를 Anchor-local 좌표로 재추정
+#    → 안정된 local center target 고정
 #    → Anchor가 Junction center로 이동
-#    → Shepherd는 남은 NORMAL을 계속 Junction 방향으로 push
 #
-# 13. PHYSICAL BRANCH RETURN COMPLETE
-#    Branch 내부 swarm의 물리적 복귀 완료 확인
+#    이 동안 Backtracking Shepherd는
+#    남은 NORMAL swarm을 계속 Junction 방향으로 push
+#
+# 14. PHYSICAL BRANCH RETURN COMPLETE
+#    Parent Junction center 도달 후
+#    → Branch 내부 swarm의 실제 물리적 복귀 완료 여부 확인
+#
+#    복귀 완료
 #    → Backtracking Shepherd들을 NORMAL로 release
 #    → 현재 ACTIVE Branch를 VISITED로 변경
-#    → 탐색했던 Branch 입구의 Shepherd boundary 재형성
+#    → 해당 Branch Marker state도 VISITED로 변경
 #
-# 14. DFS CONTINUATION
-#    Branch order에서 다음 UNVISITED Branch 탐색
+#    → 해당 Branch의 Initial Shepherd state 초기화
+#    → 방금 탐색한 Branch 입구를 다시 Initial Shepherd boundary로 형성
+#    → physical sealing이 다시 완료될 때까지 대기
+#
+# 15. DFS CONTINUATION
+#    탐색 완료 Branch의 입구가 다시 봉쇄되면
+#    → SELECT_NEXT_BRANCH
+#
+#    branch_order에서 다음 UNVISITED Branch 탐색
 #
 #    UNVISITED Branch 존재
-#        → SELECT_NEXT_BRANCH
-#        → Branch open
+#        → Branch = ACTIVE
+#        → Branch Shepherd release
 #        → BRANCH_ENTRY
 #        → BRANCH_EXPLORE
+#        → Marker / Dead-end
 #        → Backtracking
-#        → 위 과정 반복
+#        → Parent Junction Return
+#        → Branch VISITED
+#        → Branch reseal
+#        → 반복
 #
 #    UNVISITED Branch 없음
 #        → ROOT_COMPLETE
 #
-# 15. FINAL BASE RETURN
-#    Root의 모든 Branch 탐색 완료
+# 16. FINAL BASE RETURN
+#    Root Junction의 모든 Branch 탐색 완료
+#    → Junction reference heading 복원
+#    → final push에 사용할 Branch / Shepherd group 선택
 #    → side Branch의 Shepherd / Marker release
-#    → swarm이 Root Junction으로 합류할 때까지 대기
-#    → 선택된 Shepherd group이 swarm을 Base 방향으로 push
+#    → side에 남아 있던 swarm이 Root Junction으로 합류할 때까지 대기
+#
+#    → Final Shepherd group이 swarm을 Base 방향으로 push
 #    → swarm의 Base 복귀 완료 확인
-#    → Shepherd release
-#    → Anchor도 Base 방향으로 최종 복귀
+#    → Final Shepherd release
+#
+#    → Anchor heading을 Base 방향으로 변경
+#    → Anchor가 corridor-following으로 Base 방향 최종 복귀
 #    → SYSTEM_COMPLETE
 #
-# 16. SPH SWARM MOTION (EVERY PHYSICS SUBSTEP)
+# 17. SPH SWARM MOTION (EVERY PHYSICS SUBSTEP)
 #    Spatial grid에서 주변 이웃 후보 탐색
-#    → density 계산
-#    → pressure 계산
+#    → density ρ_i 계산
+#    → pressure P_i 계산
 #    → pressure force + viscosity force 계산
-#    → f_SPH = f_press + f_vis
-#    → acceleration → velocity → position 적분
-#    → wall collision 처리
 #
-#    단, Marker / Frozen Shepherd는 위치 고정
-#    Backtracking Shepherd는 SPH가 아니라 별도의 physical push motion 사용
+#       f_SPH = f_press + f_vis
+#
+#    → acceleration
+#    → velocity
+#    → wall collision을 고려한 position integration
+#    → observed velocity 갱신
+#
+#    Backtracking 중 Shepherd와 NORMAL이 실제 접촉하면
+#    → contact acceleration을 NORMAL acceleration에 추가
+#
+#    단:
+#    → Marker / role_frozen Shepherd는 위치 고정
+#    → Backtracking PUSH Shepherd는 SPH integration 대상에서 제외
+#    → Final Base Push Shepherd 역시 별도 motion 사용
 #
 # 전체 핵심 흐름:
 #
 # Base
-# → Junction Detection
+# → Corridor Following + 360° LiDAR
+# → Adaptive W / Threshold T
+# → Junction Entrance Detection
+# → Threshold Freeze
+# → Stationary Persistence Verification
+# → Junction Confirmed
 # → Junction Center Estimation
 # → Branch Registration
-# → Initial Shepherd + Marker Formation
+# → Initial Shepherd Formation
+# → Initial Marker Creation
+# → Runtime Branch Order
 # → Select UNVISITED Branch
+# → Branch Entry
 # → Branch Exploration
 # → Marker / Dead-end
 # → Hop 0-2 Backtracking Shepherd Formation
 # → Pressure Push
+# → Reverse Flow Confirmation
 # → Flow Backtracking
-# → Parent Junction Return
+# → Parent Junction Entrance Detection
+# → Parent Junction Stationary Confirmation
+# → Parent Junction Center Return
+# → Physical Swarm Return Complete
 # → ACTIVE Branch = VISITED
+# → Branch Reseal
 # → Next UNVISITED Branch
 # → 모든 Branch 완료
-# → Swarm + Anchor Base Return
+# → Final Swarm Base Push
+# → Anchor Base Return
 # → SYSTEM_COMPLETE
-# =========================================================
 # =========================================================
 
 
