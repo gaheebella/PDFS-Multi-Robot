@@ -7555,6 +7555,26 @@ def main() -> None:
             # 6-3. Backtracking Shepherd Formation
             # Marker/Dead-end로 Branch 탐색이 종료되면 Anchor를 정지시키고,
             # Anchor 주변 NORMAL에서 Hop 0→1→2 통신 cohort를 구성해 Backtracking Shepherd로 전환한다.
+            #
+            #find_backtracking_seed()
+            # ↓
+            # Hop (Anchor에 가장 가까운 NORMAL을 seed로 선정)
+            #
+            # collect_backtracking_seed_one_two_hop()
+            # ↓
+            # Hop0 + Hop1 + Hop2 (hop 구조를 만듦)
+            #
+            # start_backtracking_shepherd_formation()
+            # ↓
+            # FORM
+            #
+            # relay_backtracking_shepherd_command()
+            # ↓
+            # 명령 전파 (실제 명령 전달)
+            #
+            # prepare_backtracking_shepherd_push()
+            # ↓
+            # PUSH
             # =================================================
             elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":
 
