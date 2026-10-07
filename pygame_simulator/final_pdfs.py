@@ -340,6 +340,15 @@ SWARM_RETURN_STABLE_SCANS = 3
 # reverse-flow 평가 대상으로 볼 것인지.
 BACKTRACK_FLOW_EVAL_HOPS = 3.0
 
+
+# 첫 번째 Backtracking Shepherd가 형성한
+# Anchor-relative reference depth 주변의 허용 오차.
+# Anchor가 특정 위치를 명령하는 것이 아니라,
+# 후속 robot이 자연스럽게 같은 깊이까지 도달했는지를 판단하는 용도.
+BACKTRACK_REFERENCE_DEPTH_TOLERANCE = (
+    0.75 * environment.GRID_SPACING
+)
+
 # Initial Shepherd formation
 ENTRANCE_CAPTURE_MARGIN = 2.0 * SIMULATION_LENGTH_SCALE
 
@@ -4282,110 +4291,327 @@ def find_backtracking_seed(
 
 
 # =========================================================
-# Backtracking Shepherd - Hop 0~2 Multi-hop Cohort 모집
+# Backtracking Shepherd - Anchor-rooted Communication Hop 0~2
 #
-# find_backtracking_seed()에서 선택한 NORMAL 1대를 Hop 0 seed로 사용하고,
-# Anchor 진행방향 뒤쪽의 NORMAL 로봇들을 대상으로 robot-to-robot COMM_RANGE 기반 Hop 1~2 cohort를 구성한다.
+# Anchor 자체를 communication Hop0으로 사용한다.
+# Hop1 = Anchor와 COMM_RANGE 이내에서 직접 통신 가능한 뒤쪽 robot
+# Hop2 = Hop1과 COMM_RANGE 이내에서 통신 가능한 추가 robot
 #
-# Hop 0 = find_backtracking_seed()에서 선택된 seed 1대
-# Hop 1 = Hop 0 seed와 COMM_RANGE 이내에서 직접 통신 가능한 NORMAL
-# Hop 2 = Hop 1 로봇과 COMM_RANGE 이내에서 직접 통신 가능하며 Hop 0/1에 포함되지 않은 추가 NORMAL
-#
-# 최종적으로 Hop 0 ∪ Hop 1 ∪ Hop 2를 Backtracking Shepherd 후보 cohort_ids로 반환한다.
-# 모든 공간 판단은 Anchor-relative local position과 robot-to-robot relative distance만 사용한다.
-#
-# 흐름:
-# Hop 0 seed → 뒤쪽 NORMAL 후보 추출 → Hop 1 모집 → Hop 2 모집 → 전체 cohort 반환
+# 실제 Shepherd 고정 여부는 여기서 결정하지 않는다.
+# 절대 위치는 사용하지 않고 Anchor-relative 위치만 사용한다.
 # =========================================================
-def collect_backtracking_seed_one_two_hop(
+def collect_backtracking_anchor_one_two_hop(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
-    seed_id: int,
+    held_ids: set[int],
 ) -> tuple[set[int], list[set[int]]]:
 
-    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
     local_position_by_id = {
         robot_id: local_position
-        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
+        for robot_id, local_position
+        in zip(observation.robot_ids, observation.relative_positions)
     }
 
-    # find_backtracking_seed()에서 선택된 Hop 0 seed의 local 위치 확인
-    seed_position = local_position_by_id.get(seed_id)
-    if seed_position is None:
-        return set(), [set(), set(), set()]
+    anchor_id = observation.lidar_robot_id
+    anchor_position = local_position_by_id.get(anchor_id)
 
-    # Hop 0 seed는 반드시 NORMAL이어야 함
-    seed_robot = robots_by_id[seed_id]
-    if seed_robot.role != "NORMAL":
-        return set(), [set(), set(), set()]
+    if anchor_position is None:
+        return set(), [{anchor_id}, set(), set()]
 
-    # Anchor 뒤쪽에 위치한 NORMAL만 multi-hop 모집 대상으로 사용 (로봇 ID, 로봇의 2차원 상대위치(Anchor 기준 상대좌표))
-    eligible: dict[int, pygame.Vector2] = {}
+    eligible: set[int] = set()
 
     for robot_id, local_position in local_position_by_id.items():
-        if robot_id == observation.lidar_robot_id:  # Anchor 자신 제외
+        if robot_id == anchor_id:
             continue
 
         robot = robots_by_id[robot_id]
-        if robot.role != "NORMAL":  # NORMAL만 모집
+
+        # 새 후보는 NORMAL, 이미 고정된 Shepherd는 topology 유지용으로 허용
+        if robot.role != "NORMAL" and robot_id not in held_ids:
             continue
 
-        if local_position.x >= -environment.ROBOT_RADIUS:  # Anchor 진행방향 뒤쪽만 모집
+        # Anchor 뒤쪽 robot만 Backtracking Shepherd 통신 후보
+        if local_position.x >= -environment.ROBOT_RADIUS:
             continue
 
-        eligible[robot_id] = local_position
+        eligible.add(robot_id)
 
-    # seed가 현재 모집 가능 영역에 없으면 cohort 형성 실패
-    if seed_id not in eligible:
-        return set(), [set(), set(), set()]
-
-    # Hop 0 = find_backtracking_seed()에서 선택된 NORMAL seed 1대
-    seed_layer = {seed_id}
-
-    # Hop 1 = Hop 0 seed와 robot-to-robot COMM_RANGE 이내에서 직접 통신 가능한 NORMAL
+    # Hop1 = Anchor와 직접 통신 가능
     one_hop: set[int] = set()
 
-    for candidate_id, candidate_position in eligible.items():
-        if candidate_id == seed_id:
-            continue
-
-        # "seed와 candidate 사이 거리가 COMM_RANGE 이하인가?"
-        if (candidate_position - seed_position).length() <= environment.COMM_RANGE:
+    for candidate_id in eligible:
+        if (
+            local_position_by_id[candidate_id] - anchor_position
+        ).length() <= environment.COMM_RANGE:
             one_hop.add(candidate_id)
 
-
-    # seed/Hop1 제외한 나머지 eligible 로봇
-    # → 각 Hop1 로봇과 거리 계산
-    # → COMM_RANGE 이내면
-    # → Hop2
-
-    # Hop 2 = Hop 1과 직접 통신 가능하며 Hop 0/1에 아직 포함되지 않은 추가 NORMAL
+    # Hop2 = Hop1 중 하나와 직접 통신 가능
     two_hop: set[int] = set()
 
-    # 각 Hop 1 로봇을 통신거리 검사 기준점으로 사용 (source_position 이 hop1 로봇의 상대위치)
     for source_id in one_hop:
-        source_position = eligible[source_id]
+        source_position = local_position_by_id[source_id]
 
-        # eligible.items()에는 이미 앞 단계에서 걸러진 “Anchor 뒤쪽의 NORMAL 로봇들”이 들어있음
-        # Anchor 뒤쪽의 eligible NORMAL 전체를 Hop 2 후보로 다시 검사
-        for candidate_id, candidate_position in eligible.items():
-            # 이미 seed(hop 0)이거나 hop1에 이미 들어간 로봇은 제외 -> 남는건 Anchor 뒤쪽 NORMAL 중에서 아직 Hop 0도 아니고 Hop 1도 아닌 로봇들
-            if candidate_id == seed_id or candidate_id in one_hop:
+        for candidate_id in eligible:
+            if candidate_id in one_hop:
                 continue
 
-            # candidate_position = 현재 검사 중인 Hop 2 후보 로봇의 Anchor-relative 위치
-            # source_position = 현재 기준이 되는 Hop 1 로봇의 Anchor-relative 위치  
-            relative_position = candidate_position - source_position
-
-            # 현재 Hop 1 로봇과 통신거리 이내인 로봇만 Hop 2에 추가
-            if relative_position.length() <= environment.COMM_RANGE:
+            if (
+                local_position_by_id[candidate_id] - source_position
+            ).length() <= environment.COMM_RANGE:
                 two_hop.add(candidate_id)
 
-    # Hop 0~2의 합집합을 최종 Backtracking Shepherd 후보 cohort로 구성
-    cohort_ids = seed_layer | one_hop | two_hop
+    communication_ids = one_hop | two_hop
 
-    # 전체 cohort와 Hop별 robot ID 집합을 함께 반환
-    return cohort_ids, [seed_layer, one_hop, two_hop]
+    # index 0은 Anchor 자체, 실제 Shepherd robot 집합에는 포함하지 않는다.
+    return communication_ids, [{anchor_id}, one_hop, two_hop]
+
+
+
+# =========================================================
+# Backtracking Shepherd - Reference-depth Recruitment
+#
+# 1. Anchor = communication Hop0
+# 2. Hop1 중 가장 먼저 앞까지 도달한 NORMAL을 reference Shepherd로 선택
+# 3. 그 robot이 현재 존재하는 Anchor-relative x를 reference depth로 저장
+# 4. 이후 Hop1/Hop2 robot이 자연스럽게 같은 depth 근처까지 오면
+#    Shepherd로 추가하고 그 자리에서 HOLD
+#
+# Anchor는 특정 위치로 이동하라는 명령을 주지 않는다.
+# =========================================================
+def select_physical_backtracking_recruits(
+    observation: LocalObservation,
+    communication_ids: set[int],
+    hop1_ids: set[int],
+    held_ids: set[int],
+    robots_by_id: dict[int, environment.Robot],
+    reference_depth: float | None,
+    reference_robot_id: int | None,
+) -> tuple[set[int], float | None, int | None]:
+
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    # 이미 Shepherd로 고정된 robot은 계속 유지
+    selected = set(held_ids)
+
+    # =====================================================
+    # 1. 아직 reference Shepherd가 없는 경우
+    # =====================================================
+    if reference_depth is None:
+
+        reference_candidates: list[tuple[float, int]] = []
+
+        # reference robot은 반드시 Anchor와 직접 통신하는 Hop1에서 선택
+        for candidate_id in hop1_ids:
+
+            robot = robots_by_id[candidate_id]
+
+            if robot.role != "NORMAL":
+                continue
+
+            position = local_position_by_id.get(candidate_id)
+
+            if position is None:
+                continue
+
+            # Anchor보다 뒤쪽에 있는 robot만 사용
+            if position.x >= -environment.ROBOT_RADIUS:
+                continue
+
+            # x가 클수록 Anchor 쪽으로 더 먼저 진행한 robot
+            reference_candidates.append(
+                (
+                    position.x,
+                    candidate_id,
+                )
+            )
+
+        # 아직 Hop1 robot이 없으면 기다림
+        if not reference_candidates:
+            return (
+                selected,
+                reference_depth,
+                reference_robot_id,
+            )
+
+        # Anchor 쪽으로 가장 먼저 도달한 Hop1 robot 선택
+        reference_depth, reference_robot_id = max(
+            reference_candidates
+        )
+
+        # 첫 robot은 바로 Shepherd로 고정
+        selected.add(
+            reference_robot_id
+        )
+
+    # =====================================================
+    # 2. 이후 Hop1/Hop2 robot 모집
+    # =====================================================
+    for candidate_id in communication_ids:
+
+        if candidate_id in selected:
+            continue
+
+        robot = robots_by_id[candidate_id]
+
+        if robot.role != "NORMAL":
+            continue
+
+        position = local_position_by_id.get(
+            candidate_id
+        )
+
+        if position is None:
+            continue
+
+        # Anchor를 이미 지나간 robot은 제외
+        if position.x >= -environment.ROBOT_RADIUS:
+            continue
+
+        # 첫 Shepherd가 형성한 depth 근처까지
+        # 자연스럽게 흘러온 robot만 추가 Shepherd로 고정
+        if abs(
+            position.x - reference_depth
+        ) > BACKTRACK_REFERENCE_DEPTH_TOLERANCE:
+            continue
+
+        selected.add(
+            candidate_id
+        )
+
+    return (
+        selected,
+        reference_depth,
+        reference_robot_id,
+    )
+
+
+# =========================================================
+# Backtracking Shepherd - Hop 0~2 Physical Width Coverage
+#
+# Hop 0~2 cohort가 현재 corridor의 좌우 폭을 충분히 덮고 있는지 검사한다.
+#
+# Hop 수는 2로 고정한다.
+# coverage가 부족하면 Shepherd로 확정하지 않고 다음 frame까지 기다린다.
+#
+# 모든 위치 판단은 Anchor-relative local position과
+# Anchor LiDAR의 좌/우 wall range만 사용한다.
+# =========================================================
+def backtracking_hop_cohort_is_fully_covered(
+    observation: LocalObservation,
+    cohort_ids: set[int],
+) -> tuple[bool, float]:
+
+    # cohort가 없으면 coverage 실패
+    if not cohort_ids:
+        return False, float("inf")
+
+    # Anchor 기준 각 로봇의 상대 위치
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+    }
+
+    # 현재 corridor의 좌/우 벽까지 거리
+    left_wall_range, right_wall_range = (extract_lateral_wall_ranges(observation.lidar_scan))
+
+    # 현재 통로 전체 폭
+    corridor_width = (left_wall_range + right_wall_range)
+
+    # LiDAR 값이 유효하지 않으면 coverage 판정 실패
+    if (
+        not math.isfinite(corridor_width)
+        or corridor_width <= 0.0
+    ):
+        return False, float("inf")
+
+    intervals: list[tuple[float, float]] = []
+
+    # 각 Shepherd 후보가 통로 가로 방향에서 차지하는 물리적 폭
+    coverage_half_span = max(
+        environment.ROBOT_RADIUS,
+        WALL_CONTACT_RADIUS,
+    )
+
+    for robot_id in cohort_ids:
+        position = local_position_by_id.get(robot_id)
+
+        if position is None:
+            continue
+
+        # Anchor-local y:
+        # 왼쪽은 음수, 오른쪽은 양수
+        #
+        # corridor 좌측 벽을 0으로 변환
+        center = (position.y + left_wall_range)
+
+        # 해당 로봇이 가로 방향에서 덮는 영역
+        left = max(
+            0.0,
+            center - coverage_half_span,
+        )
+
+        right = min(
+            corridor_width,
+            center + coverage_half_span,
+        )
+
+        if right >= left:
+            intervals.append(
+                (left, right)
+            )
+
+    # 통로를 덮는 로봇이 하나도 없음
+    if not intervals:
+        return False, corridor_width
+
+    # 왼쪽부터 coverage 검사
+    intervals.sort()
+
+    covered_until = 0.0
+    max_gap = 0.0
+
+    for left, right in intervals:
+
+        if left > covered_until:
+            max_gap = max(
+                max_gap,
+                left - covered_until,
+            )
+
+        covered_until = max(
+            covered_until,
+            right,
+        )
+
+    # 마지막 Shepherd 이후 오른쪽 벽까지 gap
+    if covered_until < corridor_width:
+        max_gap = max(
+            max_gap,
+            corridor_width - covered_until,
+        )
+
+    # Backtracking은 NORMAL 누출을 막아야 하므로
+    # Initial Shepherd보다 보수적으로 설정
+    gap_tolerance = (
+        0.25 * environment.ROBOT_RADIUS
+    )
+
+    covered = (
+        max_gap <= gap_tolerance
+    )
+
+    return covered, max_gap
 
 
 
@@ -4524,15 +4750,15 @@ def select_backtracking_formation_cohort(
 
 
 # =========================================================
-# Backtracking Shepherd - Formation Command Relay
+# Backtracking Shepherd - Anchor-rooted Command Relay
 #
-# Hop 0 seed에서 시작하여 선택된 Shepherd formation 내부의 COMM_RANGE 연결을 따라
-# FORM / PUSH / RELEASE 명령을 multi-hop으로 전달하고, 수신한 로봇에 해당 상태를 적용한다.
+# Anchor를 communication root(Hop0)로 사용하여
+# 선택된 Shepherd들에게 COMM_RANGE 기반 FORM/PUSH/RELEASE 명령을 전달한다.
+# Anchor 자체는 Shepherd role로 전환하지 않는다.
 # =========================================================
 def relay_backtracking_shepherd_command(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
-    seed_id: int,
     formation_ids: set[int],
     branch_id: str,
     command: str,
@@ -4540,31 +4766,30 @@ def relay_backtracking_shepherd_command(
     right_wall_range: float | None = None,
 ) -> set[int]:
 
-    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
-    local_position_by_id = {
-        robot_id: local_position
-        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
-    }
-
-    # Hop 0 seed가 formation 또는 현재 observation에 없으면 relay 실패
-    if seed_id not in formation_ids or seed_id not in local_position_by_id:
+    if not formation_ids:
         return set()
 
-    # Hop 0 seed가 최초 명령 수신자이며, 여기서부터 relay 시작
-    received = {seed_id}
-    frontier = {seed_id}
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(observation.robot_ids, observation.relative_positions)
+    }
 
-    # formation 내부에서 robot-to-robot COMM_RANGE를 따라 명령을 multi-hop 전파
-    while frontier:
-        next_frontier: set[int] = set()
+    anchor_id = observation.lidar_robot_id
+    anchor_position = local_position_by_id.get(anchor_id)
 
-        for source_id in frontier:
-            source_position = local_position_by_id.get(source_id)
-            if source_position is None:
-                continue
+    if anchor_position is None:
+        return set()
 
+    received: set[int] = set()
+    frontier_positions: list[pygame.Vector2] = [anchor_position]
+
+    # Anchor에서 시작하여 formation 내부 COMM_RANGE 연결을 따라 relay
+    while frontier_positions:
+        next_frontier_positions: list[pygame.Vector2] = []
+
+        for source_position in frontier_positions:
             for candidate_id in formation_ids:
-                # 이미 명령을 받은 Shepherd는 중복 relay 대상에서 제외
                 if candidate_id in received:
                     continue
 
@@ -4572,33 +4797,31 @@ def relay_backtracking_shepherd_command(
                 if candidate_position is None:
                     continue
 
-                # 현재 송신 Shepherd와 직접 통신 가능하면 다음 relay 수신자로 추가
-                if (candidate_position - source_position).length() <= environment.COMM_RANGE:
+                if (
+                    candidate_position - source_position
+                ).length() <= environment.COMM_RANGE:
                     received.add(candidate_id)
-                    next_frontier.add(candidate_id)
+                    next_frontier_positions.append(candidate_position)
 
-        # 이번 Hop에서 새로 수신한 Shepherd들이 다음 Hop의 송신자가 됨
-        frontier = next_frontier
+        frontier_positions = next_frontier_positions
 
-    # 실제로 relay 명령을 수신한 Shepherd들에게 command 적용
+    # 실제 명령을 받은 Shepherd에게만 상태 적용
     for robot_id in received:
         robot = robots_by_id[robot_id]
 
         if command == "FORM":
-            # Backtracking Shepherd로 전환하고 formation 형성 단계 시작
             robot.role = "SHEPHERD"
             robot.role_branch = branch_id
             robot.shepherd_mode = "FORM"
             robot.role_frozen = False
             robot.role_frozen_position = None
 
-            # formation 유지에 사용할 좌/우 wall range 저장
             if left_wall_range is not None:
                 robot.shepherd_left_wall_range = float(left_wall_range)
+
             if right_wall_range is not None:
                 robot.shepherd_right_wall_range = float(right_wall_range)
 
-            # 기존 NORMAL의 motion state 제거
             robot.velocity.update(0.0, 0.0)
             robot.acceleration.update(0.0, 0.0)
             robot.filtered_acceleration.update(0.0, 0.0)
@@ -4606,25 +4829,23 @@ def relay_backtracking_shepherd_command(
             robot.observed_velocity.update(0.0, 0.0)
 
         elif command == "PUSH":
-            # formation 완료 후 Junction 방향 Pressure Push 단계로 전환
             robot.shepherd_mode = "PUSH"
             robot.role_frozen = False
             robot.role_frozen_position = None
 
         elif command == "RELEASE":
-            # Backtracking 종료 후 Shepherd 역할을 해제하고 NORMAL로 복귀
             release_robot_to_normal(robot)
 
-    # 명령을 실제로 수신한 formation robot 수와 ID 출력
     print(
         "[ShepherdRelay] "
-        f"branch={branch_id} seed={seed_id} command={command} "
+        f"branch={branch_id} root=ANCHOR command={command} "
         f"received={len(received)}/{len(formation_ids)} "
         f"ids={sorted(received)}"
     )
 
-    # 실제로 relay 명령을 수신한 robot ID 반환
     return received
+
+
 
 
 # =========================================================
@@ -4638,12 +4859,10 @@ def start_backtracking_shepherd_formation(
     observation: LocalObservation,
     formation_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
-    seed_id: int,
     branch_id: str,
     event_valid: bool,
 ) -> bool:
 
-    # VISITED Marker / Dead-end 등 유효한 탐색 종료 이벤트가 아니면 Backtracking 시작 거부
     if not event_valid:
         print(
             "[BacktrackingFormationRejected] "
@@ -4651,20 +4870,19 @@ def start_backtracking_shepherd_formation(
         )
         return False
 
-    # Hop 0 seed에서 formation 전체로 FORM 명령을 multi-hop relay
+    if not formation_ids:
+        return False
+
     received_ids = relay_backtracking_shepherd_command(
         observation,
         robots_by_id,
-        seed_id,
         formation_ids,
         branch_id,
         command="FORM",
     )
 
-    # 선택된 formation의 모든 로봇이 FORM 명령을 수신했는지 확인
     all_received = (received_ids == formation_ids)
 
-    # 한 대라도 FORM 명령을 받지 못했다면 formation 시작 실패
     if not all_received:
         print(
             "[BacktrackingFormationRelayIncomplete] "
@@ -4674,18 +4892,15 @@ def start_backtracking_shepherd_formation(
         )
         return False
 
-    # formation 전체에 FORM 명령 전달이 완료되었음을 기록
     print(
         "[BacktrackingFormationBroadcast] "
         f"branch={branch_id} "
-        f"seed={seed_id} "
+        f"root=ANCHOR "
         f"count={len(formation_ids)} "
         f"ids={sorted(formation_ids)}"
     )
 
     return True
-
-
 
 # =========================================================
 # Backtracking Shepherd - Forward Wall Blocker Check
@@ -5213,27 +5428,21 @@ def prepare_backtracking_shepherd_push(
     observation: LocalObservation,
     chain_order: list[int],
     robots_by_id: dict[int, environment.Robot],
-    seed_id: int,
     active_branch_id: str,
 ) -> bool:
 
-    # 현재 Backtracking Shepherd formation 전체 ID 구성
     formation_ids = set(chain_order)
 
-    # Hop 0 seed에서 formation 전체로 PUSH 명령을 multi-hop relay
     received_ids = relay_backtracking_shepherd_command(
         observation,
         robots_by_id,
-        seed_id,
         formation_ids,
         active_branch_id,
         command="PUSH",
     )
 
-    # formation의 모든 Shepherd가 PUSH 명령을 받았는지 확인
     all_received = (received_ids == formation_ids)
 
-    # 한 대라도 PUSH 명령을 받지 못했다면 Pressure Push 시작 보류
     if not all_received:
         print(
             "[BacktrackingPushRelayIncomplete] "
@@ -5243,15 +5452,16 @@ def prepare_backtracking_shepherd_push(
         )
         return False
 
-    # formation 전체가 PUSH mode로 전환되어 실제 물리적 밀기 준비 완료
     print(
         "[BacktrackingShepherdReadyForPush] "
         f"branch={active_branch_id} "
-        f"seed={seed_id} "
+        f"root=ANCHOR "
         f"count={len(chain_order)}"
     )
 
     return True
+
+
 
 
 
@@ -7045,6 +7255,24 @@ def main() -> None:
     backtrack_formation_ids: set[int] = set()
     backtrack_chain_order: list[int] = []
 
+    # Backtracking formation이 완성되기 전
+    # Hop 0~2로 누적 모집 중인 Shepherd ID
+    backtrack_recruit_ids: set[int] = set()
+
+    # Hop별 누적 membership
+    # index 0 = Hop0, 1 = Hop1, 2 = Hop2
+    backtrack_hop_layers: list[set[int]] = [set(), set(), set()]
+
+
+    # Backtracking Shepherd formation의 기준 robot.
+    # Anchor와 직접 통신 가능한 Hop1 중 가장 먼저 앞까지 도달한 robot.
+    backtrack_reference_robot_id: int | None = None
+
+    # reference robot이 Shepherd로 고정된 순간의
+    # Anchor-relative longitudinal depth.
+    backtrack_reference_depth: float | None = None
+
+
     # Shepherd formation과 NORMAL reverse flow가 안정적으로 형성되었는지 확인하는 count
     backtrack_formation_stable_count = 0
     backtrack_reverse_stable_count = 0
@@ -7587,6 +7815,8 @@ def main() -> None:
                     backtrack_seed_id = None
                     backtrack_formation_ids.clear()
                     backtrack_chain_order.clear()
+                    backtrack_recruit_ids.clear()
+                    backtrack_hop_layers = [set(), set(), set()]
                     backtrack_formation_stable_count = 0
                     anchor_motion_mode = "BRANCH_EXPLORE"
 
@@ -7594,96 +7824,207 @@ def main() -> None:
                     if active_branch_id is None:
                         raise RuntimeError("BACKTRACK_WAIT_SHEPHERD without active branch.")
 
-                    # 6-3-2. 아직 Shepherd cohort가 확정되지 않았다면 Hop 기반 모집 시작
+                    # 6-3-2. 아직 최종 PUSH formation이 확정되지 않은 경우
                     if not backtrack_formation_ids:
 
-                        # Hop 0: Anchor에 가장 가까운 NORMAL을 seed로 선정
-                        if backtrack_seed_id is None:
-                            backtrack_seed_id = find_backtracking_seed(observation, robots_by_id)
+                        # =====================================================
+                        # 1. Anchor를 Hop0으로 하여 현재 Communication Hop1~2 계산
+                        # =====================================================
+                        communication_ids, current_hop_layers = (
+                            collect_backtracking_anchor_one_two_hop(
+                                observation,
+                                robots_by_id,
+                                backtrack_recruit_ids,
+                            )
+                        )
 
-                            # 새 seed가 실제로 선정된 경우 로그 출력
-                            if backtrack_seed_id is not None:
-                                print(
-                                    "[BacktrackingSeedSelected] "
-                                    f"branch={active_branch_id} "
-                                    f"seed={backtrack_seed_id} "
-                                    f"reason={backtrack_trigger_reason}"
-                                )
+                        backtrack_hop_layers = [
+                            set(layer)
+                            for layer in current_hop_layers
+                        ]
 
-                        # Seed가 없으면 Anchor는 정지하고 NORMAL swarm이 가까워질 때까지 대기
-                        if backtrack_seed_id is None:
+                        hop_counts = [
+                            len(layer)
+                            for layer in backtrack_hop_layers
+                        ]
+
+                        # =====================================================
+                        # 2. Hop1~2 중 Anchor 뒤 목표 depth band에 도착한 robot만
+                        #    실제 Physical Shepherd로 추가 모집
+                        # =====================================================
+                        (
+                            physical_ids,
+                            backtrack_reference_depth,
+                            backtrack_reference_robot_id,
+                        ) = select_physical_backtracking_recruits(
+                            observation,
+                            set(communication_ids),
+
+                            # current_hop_layers:
+                            # [0] = Anchor
+                            # [1] = Hop1
+                            # [2] = Hop2
+                            set(current_hop_layers[1]),
+
+                            set(backtrack_recruit_ids),
+                            robots_by_id,
+                            backtrack_reference_depth,
+                            backtrack_reference_robot_id,
+                        )
+
+                        newly_recruited = (
+                            physical_ids
+                            - backtrack_recruit_ids
+                        )
+
+                        # 이미 HOLD된 Shepherd는 유지하면서 신규 조건 만족 robot 누적
+                        backtrack_recruit_ids = set(
+                            physical_ids
+                        )
+
+                        role_debug(
+                            "backtrack-anchor-hop",
+                            "[BacktrackingAnchorHop] "
+                            f"branch={active_branch_id} "
+                            f"hop_counts={hop_counts} "
+                            f"communication={len(communication_ids)} "
+                            f"held={len(backtrack_recruit_ids)} "
+                            f"new={sorted(newly_recruited)} "
+                            f"reference_id={backtrack_reference_robot_id} "
+                            f"reference_depth={backtrack_reference_depth}",
+                        )
+
+                        # =====================================================
+                        # 3. 아직 capture 조건을 만족한 Shepherd가 없으면
+                        #    Anchor는 정지한 채 NORMAL 접근을 기다림
+                        # =====================================================
+                        if not backtrack_recruit_ids:
                             role_debug(
-                                "backtrack-seed-wait",
-                                "[BacktrackingSeedWait] "
-                                f"branch={active_branch_id} reason={backtrack_trigger_reason} seed=None",
+                                "backtrack-physical-wait",
+                                "[BacktrackingPhysicalWait] "
+                                f"branch={active_branch_id} "
+                                f"communication={len(communication_ids)} "
+                                "held=0",
                             )
 
                         else:
-                            # 6-3-3. Seed를 Hop 0으로 두고 COMM_RANGE를 따라 Hop 1, Hop 2까지 NORMAL 모집
-                            cohort_ids, hop_layers = collect_backtracking_seed_one_two_hop(
-                                observation, robots_by_id, backtrack_seed_id
+
+                            # =====================================================
+                            # 4. 현재까지 실제 선택된 Shepherd에게 FORM relay
+                            # =====================================================
+                            form_ready = (
+                                start_backtracking_shepherd_formation(
+                                    observation,
+                                    set(backtrack_recruit_ids),
+                                    robots_by_id,
+                                    active_branch_id,
+                                    backtrack_event_valid,
+                                )
                             )
-                            hop_counts = [len(layer) for layer in hop_layers]
 
-                            role_debug(
-                                "backtrack-seed-hop",
-                                "[BacktrackingSeedHop] "
-                                f"branch={active_branch_id} seed={backtrack_seed_id} "
-                                f"hop_counts={hop_counts} cohort={len(cohort_ids)}",
-                            )
-
-                            # Seed/cohort가 유효하지 않으면 다음 frame에서 seed부터 다시 선정
-                            if not cohort_ids:
-                                backtrack_seed_id = None
-
-                            else:
-                                # 6-3-4. Hop 0~2 전체 cohort를 Backtracking Shepherd formation으로 전환
-                                # required_count로 자르지 않고 모집된 NORMAL 전체를 사용
-                                formation_ready = start_backtracking_shepherd_formation(
-                                    observation, set(cohort_ids), robots_by_id,
-                                    backtrack_seed_id, active_branch_id, backtrack_event_valid,
+                            if not form_ready:
+                                role_debug(
+                                    "backtrack-form-wait",
+                                    "[BacktrackingFormWait] "
+                                    f"branch={active_branch_id} "
+                                    f"cohort={len(backtrack_recruit_ids)}",
                                 )
 
-                                if formation_ready:
-                                    captured_ids = sorted(cohort_ids)
+                            else:
 
-                                    # 같은 Shepherd cohort에 PUSH 명령 전달
-                                    push_ready = prepare_backtracking_shepherd_push(
-                                        observation, captured_ids, robots_by_id,
-                                        backtrack_seed_id, active_branch_id,
+                                # =================================================
+                                # 5. 실제 HOLD Shepherd들이 corridor width를
+                                #    좌우로 충분히 덮었는지 검사
+                                # =================================================
+                                (
+                                    backtrack_covered,
+                                    backtrack_max_gap,
+                                ) = backtracking_hop_cohort_is_fully_covered(
+                                    observation,
+                                    set(backtrack_recruit_ids),
+                                )
+
+                                role_debug(
+                                    "backtrack-coverage",
+                                    "[BacktrackingCoverage] "
+                                    f"branch={active_branch_id} "
+                                    f"hop_counts={hop_counts} "
+                                    f"cohort={len(backtrack_recruit_ids)} "
+                                    f"covered={backtrack_covered} "
+                                    f"max_gap={backtrack_max_gap:.3f}",
+                                )
+
+                                # coverage가 부족하면 기존 Shepherd는 HOLD 상태로 기다리고
+                                # 뒤에서 접근하는 NORMAL 중 조건 만족 robot을 계속 추가한다.
+                                if not backtrack_covered:
+                                    pass
+
+                                else:
+
+                                    # =================================================
+                                    # 6. corridor coverage 완료 → 최종 membership LOCK
+                                    # =================================================
+                                    captured_ids = sorted(
+                                        backtrack_recruit_ids
                                     )
 
-                                    # PUSH 전달 실패 시 NORMAL로 복구하고 다음 frame에서 재시도
+                                    backtrack_formation_ids = set(
+                                        captured_ids
+                                    )
+
+                                    backtrack_chain_order = list(
+                                        captured_ids
+                                    )
+
+                                    branch_states[
+                                        active_branch_id
+                                    ][
+                                        "backtrack_shepherd_ids"
+                                    ] = set(captured_ids)
+
+                                    backtrack_required_count = len(
+                                        captured_ids
+                                    )
+
+                                    # =================================================
+                                    # 7. coverage 완료 후에만 PUSH
+                                    # =================================================
+                                    push_ready = (
+                                        prepare_backtracking_shepherd_push(
+                                            observation,
+                                            captured_ids,
+                                            robots_by_id,
+                                            active_branch_id,
+                                        )
+                                    )
+
                                     if not push_ready:
-                                        release_shepherd_group(set(cohort_ids), robots_by_id)
-                                        backtrack_seed_id = None
+                                        backtrack_formation_ids.clear()
+                                        backtrack_chain_order.clear()
 
                                     else:
-                                        # 6-3-5. Shepherd membership LOCK
-                                        # Parent Junction 복귀 전까지 seed/hop/cohort를 재선정하지 않는다.
-                                        backtrack_formation_ids = set(captured_ids)
-                                        backtrack_chain_order = list(captured_ids)
-                                        branch_states[active_branch_id]["backtrack_shepherd_ids"] = set(captured_ids)
-                                        backtrack_required_count = len(captured_ids)
+                                        backtrack_push_yaw_deg = normalize_angle(
+                                            anchor_yaw_deg + 180.0
+                                        )
 
-                                        # 6-3-6. 현재 Anchor heading의 반대 방향을 Junction 복귀 방향으로 설정
-                                        backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
                                         anchor_yaw_deg = backtrack_push_yaw_deg
                                         backtrack_reverse_stable_count = 0
-
-                                        # 6-3-7. 실제 Pressure Push 전에 wall/collision recovery 단계 수행
                                         backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
                                         anchor_motion_mode = "BACKTRACK_WALL_DETACH"
 
                                         print(
                                             "[BacktrackingTopologyCaptured] "
-                                            f"branch={active_branch_id} reason={backtrack_trigger_reason} "
-                                            f"seed={backtrack_seed_id} hop_counts={hop_counts} "
-                                            f"captured={len(captured_ids)} ids={captured_ids} "
+                                            f"branch={active_branch_id} "
+                                            f"reason={backtrack_trigger_reason} "
+                                            f"root=ANCHOR "
+                                            f"hop_counts={hop_counts} "
+                                            f"captured={len(captured_ids)} "
+                                            f"max_gap={backtrack_max_gap:.3f} "
+                                            f"ids={captured_ids} "
                                             f"return_yaw={backtrack_push_yaw_deg:.2f} "
-                                            "topology_locked=True reformation=False"
+                                            "coverage=True "
+                                            "topology_locked=True"
                                         )
-
 
             # =================================================
             # 6-4. Backtracking Shepherd Wall Detach
@@ -8232,7 +8573,12 @@ def main() -> None:
                 release_shepherd_group(
                     set(backtrack_formation_ids), robots_by_id
                 )
+
                 branch_states[active_branch_id]["backtrack_shepherd_ids"].clear()
+
+                backtrack_recruit_ids.clear()
+                backtrack_hop_layers = [set(), set(), set()]
+
                 backtrack_formation_ids.clear()
                 backtrack_chain_order.clear()
 
@@ -8359,6 +8705,8 @@ def main() -> None:
                     backtrack_seed_id = None
                     backtrack_push_yaw_deg = None
                     backtrack_required_count = 0
+                    backtrack_recruit_ids.clear()
+                    backtrack_hop_layers = [set(), set(), set()]
                     backtrack_formation_ids.clear()
                     backtrack_chain_order.clear()
                     backtrack_formation_stable_count = 0
@@ -8657,6 +9005,22 @@ def main() -> None:
                 # FINAL_BASE_PUSH Shepherd는 별도 Final Push controller가 직접 이동시키므로 SPH 적분 제외
                 if anchor_motion_mode == "FINAL_BASE_PUSH" and robot.robot_id in final_push_ids:
                     robot.acceleration.update(0.0, 0.0)
+                    continue
+                
+                # Backtracking Shepherd 모집 중 FORM/HOLD 상태인 robot은
+                # 현재 위치에서 정지시켜 추가 NORMAL을 기다린다.
+                #
+                # 절대 위치 target은 저장하지 않는다.
+                # 단순히 motion integration만 중지한다.
+                if (
+                    anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD"
+                    and robot.robot_id in backtrack_recruit_ids
+                ):
+                    robot.velocity.update(0.0, 0.0)
+                    robot.acceleration.update(0.0, 0.0)
+                    robot.filtered_acceleration.update(0.0, 0.0)
+                    robot.commanded_velocity.update(0.0, 0.0)
+                    robot.observed_velocity.update(0.0, 0.0)
                     continue
 
                 # Backtracking Shepherd는 update_pressure_push()가 formation을 직접 이동시키므로 SPH 적분 제외
