@@ -78,6 +78,59 @@ def get_anchor_nearby_backtracking_normals(
     return nearby_ids
 
 
+
+def find_dynamic_recruitment_candidates(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_shepherd_ids: set[int],
+) -> list[int]:
+
+    # Anchor 주변 NORMAL 후보 탐색
+    nearby_ids = get_anchor_nearby_backtracking_normals(
+        observation,
+        robots_by_id,
+    )
+
+    # Anchor 기준 로봇별 상대 위치
+    positions = dict(zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ))
+
+    candidates = []
+
+    for robot_id in nearby_ids:
+
+        # 기존 Shepherd 제외
+        if robot_id in active_shepherd_ids:
+            continue
+
+        candidate_pos = positions.get(robot_id)
+
+        if candidate_pos is None:
+            continue
+
+        # 기존 Shepherd와 통신 거리 이내인지 확인
+        for shepherd_id in active_shepherd_ids:
+
+            shepherd_pos = positions.get(shepherd_id)
+
+            if shepherd_pos is None:
+                continue
+
+            distance = (
+                candidate_pos - shepherd_pos
+            ).length()
+
+            if distance <= environment.COMM_RANGE:
+                candidates.append(robot_id)
+                break
+
+    return sorted(candidates)
+
+
+
+
 # =========================================================
 # Backtracking Shepherd - Seed 선택
 #
@@ -537,6 +590,46 @@ def backtracking_forward_wall_blockers(
         pygame.Vector2(push_speed * dt, 0.0), return_yaw_deg
     )
 
+    if any(
+        not physical_is_walkable(
+            robots_by_id[robot_id].position + forward_delta,
+            robots_by_id[robot_id].radius,
+        )
+        for robot_id in active_ids
+    ):
+        print(
+            "[BacktrackHeadingCheck] "
+            f"return_yaw={return_yaw_deg:.2f} "
+            f"delta=({forward_delta.x:.4f}, {forward_delta.y:.4f})"
+        )
+
+    for robot_id in active_ids:
+        robot = robots_by_id[robot_id]
+
+        current_ok = physical_is_walkable(
+            robot.position,
+            robot.radius,
+        )
+
+        next_ok = physical_is_walkable(
+            robot.position + forward_delta,
+            robot.radius,
+        )
+
+        if not next_ok:
+            next_position = robot.position + forward_delta
+
+            print(
+                "[BacktrackForwardCollisionCheck] "
+                f"id={robot_id} "
+                f"current_ok={current_ok} "
+                f"next_ok={next_ok} "
+                f"current_pixel=({round(robot.position.x)}, {round(robot.position.y)}) "
+                f"next_pixel=({round(next_position.x)}, {round(next_position.y)}) "
+                f"current_position={robot.position} "
+                f"next_position={next_position}"
+            )
+
     # 예상 다음 위치가 이동 불가능한 Shepherd를 wall blocker로 반환
     # 실제 robot.position은 변경하지 않음
     return {
@@ -630,6 +723,15 @@ def detach_backtracking_shepherd_group_step(
     local_detach_delta = pygame.Vector2(0.0, lateral_sign * detach_speed * dt)
     world_detach_delta = anchor_local_to_world(local_detach_delta, return_yaw_deg)
 
+
+    print(
+        "[BacktrackFormationGeometry] "
+        f"count={len(active_ids)} "
+        f"left_room={minimum_left_room:.3f} "
+        f"right_room={minimum_right_room:.3f} "
+        f"positions={[(rid, round(local_position_by_id[rid].x, 2), round(local_position_by_id[rid].y, 2)) for rid in active_ids if rid in local_position_by_id]}"
+    )
+
     # formation 전체가 동일한 lateral delta로 이동 가능한지 미리 검사
     group_can_move = all(
         physical_is_walkable(
@@ -639,16 +741,56 @@ def detach_backtracking_shepherd_group_step(
         for robot_id in active_ids
     )
 
-    # 한 대라도 이동할 수 없다면 현재 방향을 유지한 채 detach 실패 반환
+    # 선택한 방향이 막히면 반대 방향 이동 가능 여부 확인
     if not group_can_move:
-        role_debug(
-            "backtrack-detach-no-room",
-            (
-                "[BacktrackDetachNoRoom] "
-                f"direction={chosen_direction} blocked_ids={sorted(blocked_ids)} "
-                f"left_room={minimum_left_room:.3f} right_room={minimum_right_room:.3f}"
-            ),
+        # LEFT/RIGHT 이동을 막는 Shepherd ID 확인
+        for direction_name, direction_sign in (
+            ("LEFT", -1.0),
+            ("RIGHT", 1.0),
+        ):
+            test_delta = anchor_local_to_world(
+                pygame.Vector2(
+                    0.0,
+                    direction_sign * detach_speed * dt,
+                ),
+                return_yaw_deg,
+            )
+
+            blocked_lateral_ids = [
+                robot_id
+                for robot_id in active_ids
+                if not physical_is_walkable(
+                    robots_by_id[robot_id].position + test_delta,
+                    robots_by_id[robot_id].radius,
+                )
+            ]
+
+            print(
+                "[BacktrackLateralBlockers] "
+                f"direction={direction_name} "
+                f"blocked_ids={blocked_lateral_ids}"
+            )
+            
+        opposite_direction = (
+            "RIGHT" if chosen_direction == "LEFT" else "LEFT"
         )
+
+        opposite_local_delta = pygame.Vector2(
+            0.0, -lateral_sign * detach_speed * dt
+        )
+        opposite_world_delta = anchor_local_to_world(
+            opposite_local_delta, return_yaw_deg
+        )
+
+        opposite_can_move = all(
+            physical_is_walkable(
+                robots_by_id[robot_id].position + opposite_world_delta,
+                robots_by_id[robot_id].radius,
+            )
+            for robot_id in active_ids
+        )
+
+        # 기존 방향을 유지하고 이동하지 않음
         return False, blocked_ids, chosen_direction
 
     # 실제 적용된 lateral 이동량으로 Shepherd 속도 계산

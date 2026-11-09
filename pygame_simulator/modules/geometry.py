@@ -139,14 +139,14 @@ def physical_is_walkable(
         ):
             return False
 
-        # 해당 pixel이 walkable_mask에서 0이면
-        # 벽/obstacle 등 이동 불가능한 영역이므로 충돌로 판단
-        if (
-            mask.get_at(
-                (px, py)
+        if mask.get_at((px, py)) == 0:
+            print(
+                "[WallCollisionPixel] "
+                f"position=({position.x:.4f}, {position.y:.4f}) "
+                f"center_pixel=({x}, {y}) "
+                f"blocked_pixel=({px}, {py}) "
+                f"radius={pixel_radius}"
             )
-            == 0
-        ):
             return False
 
     # 로봇 중심과 외곽의 모든 검사점이 이동 가능한 영역이면

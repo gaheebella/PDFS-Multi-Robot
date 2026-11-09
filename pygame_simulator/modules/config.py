@@ -1,6 +1,6 @@
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
-from map_geometry import (
+from .map_geometry import (
     SIMULATION_LENGTH_SCALE,
     KNOWN_CORRIDOR_WIDTH,
 )
@@ -118,6 +118,19 @@ MARKER_ACTIVATION_DISTANCE = (
 # Shepherd chain에서 이웃 로봇 사이의 목표 간격.
 # world 좌표 target이 아니라 robot-to-robot relative spacing.
 BACKTRACK_SHEPHERD_SPACING_RATIO = 1.0
+
+
+# ==========================================
+# Dynamic Backtracking Shepherd Recruitment
+# ==========================================
+
+# Dynamic Recruitment 활성화 여부
+ENABLE_DYNAMIC_RECRUITMENT = True
+
+# 기존 Backtracking 초기 모집 Hop 수
+BACKTRACK_INITIAL_HOPS = 2
+
+
 
 # =========================================================
 # Segmented Backtracking:

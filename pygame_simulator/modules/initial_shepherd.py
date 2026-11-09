@@ -432,14 +432,14 @@ def form_initial_junction_shepherd_boundaries(
             entrance_width = (branch["entrance_b"] - branch["entrance_a"]).length()
             half_width = 0.5 * entrance_width
 
-            print(
-                "[InitialShepherdCandidateDebug] "
-                f"id={robot_id} branch={branch_id} "
-                f"depth={depth:.2f} lateral={lateral:.2f} "
-                f"limit={half_width + environment.ROBOT_RADIUS + ENTRANCE_CAPTURE_MARGIN:.2f} "
-                f"received={robot_id in junction_message_received_ids} "
-                f"los={robot_has_direct_anchor_los(robot_id, observation)}"
-            )
+            # print(
+            #     "[InitialShepherdCandidateDebug] "
+            #     f"id={robot_id} branch={branch_id} "
+            #     f"depth={depth:.2f} lateral={lateral:.2f} "
+            #     f"limit={half_width + environment.ROBOT_RADIUS + ENTRANCE_CAPTURE_MARGIN:.2f} "
+            #     f"received={robot_id in junction_message_received_ids} "
+            #     f"los={robot_has_direct_anchor_los(robot_id, observation)}"
+            # )
 
             # 실제 Branch entrance 영역에 진입한 로봇만 후보로 인정
             if not robot_is_at_branch_entrance(local_position, branch):

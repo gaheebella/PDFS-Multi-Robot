@@ -18,3 +18,4 @@ pygame_simulator/.venv-sph-dfs/
 pygame_simulator/*.pre_*.py
 pygame_simulator/*.with_*.py
 pygame_simulator/*.bak-*
+debug.log

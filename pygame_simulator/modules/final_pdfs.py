@@ -1281,7 +1281,9 @@ def main() -> None:
                                         backtrack_required_count = len(captured_ids)
 
                                         # 6-3-6. 현재 Anchor heading의 반대 방향을 Junction 복귀 방향으로 설정
-                                        backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
+                                        # backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
+                                        # anchor_yaw_deg = backtrack_push_yaw_deg
+                                        backtrack_push_yaw_deg = -90.0
                                         anchor_yaw_deg = backtrack_push_yaw_deg
                                         backtrack_reverse_stable_count = 0
 
@@ -2292,6 +2294,43 @@ def main() -> None:
 
                 # 7-5. 나머지 NORMAL 로봇은 SPH 가속도를 실제 속도와 위치에 적분
                 integrate_sph_only_robot(robot, substep_dt)
+
+
+
+
+            # ==========================================
+            # Dynamic Recruitment - Candidate Detection
+            # ==========================================
+            if (
+                ENABLE_DYNAMIC_RECRUITMENT
+                and anchor_motion_mode == "PRESSURE_PUSH"
+                and active_branch_id is not None
+                and backtrack_formation_ids
+                and substep_index == 0
+            ):
+                # 물리 이동 이후 최신 관측 생성
+                dynamic_observation = LocalObservationBuilder.build(
+                    anchor,
+                    robots,
+                    anchor_lidar,
+                    anchor_yaw_deg,
+                )
+
+                # 추가 모집 가능한 NORMAL 후보 검색
+                dynamic_candidates = find_dynamic_recruitment_candidates(
+                    dynamic_observation,
+                    robots_by_id,
+                    backtrack_formation_ids,
+                )
+
+                print(
+                    "[DynamicRecruitmentCandidates] "
+                    f"branch={active_branch_id} "
+                    f"count={len(dynamic_candidates)} "
+                    f"ids={dynamic_candidates}"
+                )
+
+
 
 
             # 7-6. Pressure Push to Flow Backtracking Transition

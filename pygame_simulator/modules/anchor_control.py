@@ -760,12 +760,12 @@ def move_anchor_to_locked_center(
     # 지금까지의 누적 이동량을 빼서 Junction center까지 얼마나 더 이동해야 하는지 계산
     remaining = locked_target_local - traveled_local
 
-    print(
-        "[AnchorCenterTransit] "
-        f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
-        f"travel=({traveled_local.x:.2f},{traveled_local.y:.2f}) "
-        f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
-    )
+    # print(
+    #     "[AnchorCenterTransit] "
+    #     f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
+    #     f"travel=({traveled_local.x:.2f},{traveled_local.y:.2f}) "
+    #     f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
+    # )
 
     # 목표 center와의 남은 거리가 허용 오차 이내이면 Anchor를 정지시키고 이동 완료
     if remaining.length() <= ANCHOR_LOCAL_CENTER_TOLERANCE:
