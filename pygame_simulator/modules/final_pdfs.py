@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections import defaultdict, deque
+
 
 import math 
 import os
@@ -50,6 +52,8 @@ from pygame_simulator.modules.swarm_control import (
 )
 
 from pygame_simulator.modules.utils import role_debug
+
+
 
 
 
@@ -575,6 +579,23 @@ def main() -> None:
     # 초기 yaw로 시작하며 이후 선택된 Branch 방향에 따라 runtime으로 갱신
     anchor_yaw_deg = ANCHOR_YAW_DEG
 
+    # 로봇별 최근 이동 벡터 기록
+    robot_motion_history = defaultdict(
+        lambda: deque(maxlen=MOTION_HISTORY_FRAMES)
+    )
+
+    # 물리 프레임 시작 시 로봇 위치
+    frame_start_positions = {}
+
+    # Backtracking 발생 시점의 이동 이력 보존
+    backtrack_motion_snapshot = {}
+
+    # LiDAR 벽 관측점 시각화용
+    debug_wall_world = {
+        "left": [],
+        "right": [],
+    }
+
     # 현재 Junction에서 Branch local angle을 정의하는 기준 heading
     junction_reference_yaw_deg: float | None = None
 
@@ -608,8 +629,6 @@ def main() -> None:
     # Dead-end가 일시적인 LiDAR 관측이 아닌지 확인하기 위한 연속 검출 횟수
     dead_end_stable_count = 0
 
-    # Anchor 뒤에서 Backtracking Hop0 seed로 선택된 NORMAL robot
-    backtrack_seed_id: int | None = None
 
     # Backtracking Shepherd formation에 필요한 corridor width와 탐색 종료 원인
     backtrack_required_width = KNOWN_CORRIDOR_WIDTH
@@ -654,7 +673,7 @@ def main() -> None:
     detected_marker_id: int | None = None
     origin_marker_cleared = False
 
-    # Backtracking Shepherd 형성에 필요한 수와 실제 선택된 Hop0-2 cohort 정보
+    # Backtracking Shepherd 형성에 필요한 수와 Anchor-rooted cohort 정보
     backtrack_required_count = 0
     backtrack_formation_ids: set[int] = set()
     backtrack_chain_order: list[int] = []
@@ -737,6 +756,14 @@ def main() -> None:
 
         # 한 frame을 8개의 작은 물리 timestep으로 나누어 계산
         substep_dt = frame_dt / 8.0
+
+        # 화면 프레임 시작 시 NORMAL 로봇의 위치 저장
+        if not paused:
+            frame_start_positions = {
+                robot.robot_id: robot.position.copy()
+                for robot in swarm_robots
+                if robot.role == "NORMAL"
+            }
 
 
 
@@ -1084,11 +1111,19 @@ def main() -> None:
 
                     # 현재 LiDAR로 corridor width를 추정하고 Backtracking event 설정
                     backtrack_required_width = estimate_current_corridor_width(observation.lidar_scan)
-                    backtrack_seed_id = None
+
                     backtrack_trigger_reason = "MARKER"
                     backtrack_event_valid = True
                     dead_end_stable_count = 0
+
+                    # Backtracking 시작 시 NORMAL 이동 이력 저장
+                    backtrack_motion_snapshot = {
+                        rid: tuple(delta.copy() for delta in history)
+                        for rid, history in robot_motion_history.items()
+                    }
+
                     anchor_motion_mode = "BACKTRACK_WAIT_SHEPHERD"
+
 
                     print(
                         "[BacktrackTrigger] "
@@ -1111,9 +1146,16 @@ def main() -> None:
                         # 일정 frame 동안 계속 gap이 없으면 Dead-end 최종 확정
                         if dead_end_stable_count >= DEAD_END_CONFIRM_FRAMES:
                             backtrack_required_width = estimate_current_corridor_width(observation.lidar_scan)
-                            backtrack_seed_id = None
+
                             backtrack_trigger_reason = "DEAD_END"
                             backtrack_event_valid = True
+
+                            # Backtracking 시작 시 NORMAL 이동 이력 저장
+                            backtrack_motion_snapshot = {
+                                rid: tuple(delta.copy() for delta in history)
+                                for rid, history in robot_motion_history.items()
+                            }
+
                             anchor_motion_mode = "BACKTRACK_WAIT_SHEPHERD"
 
                             print(
@@ -1168,27 +1210,9 @@ def main() -> None:
             # =================================================
             # 6-3. Backtracking Shepherd Formation
             # Marker/Dead-end로 Branch 탐색이 종료되면 Anchor를 정지시키고,
-            # Anchor 주변 NORMAL에서 Hop 0→1→2 통신 cohort를 구성해 Backtracking Shepherd로 전환한다.
+            # Anchor=Hop 0에서 국소 밀도에 따라 선택된 k까지 NORMAL을 BFS 모집한다.
             #
-            #find_backtracking_seed()
-            # ↓
-            # Hop (Anchor에 가장 가까운 NORMAL을 seed로 선정)
-            #
-            # collect_backtracking_seed_one_two_hop()
-            # ↓
-            # Hop0 + Hop1 + Hop2 (hop 구조를 만듦)
-            #
-            # start_backtracking_shepherd_formation()
-            # ↓
-            # FORM
-            #
-            # relay_backtracking_shepherd_command()
-            # ↓
-            # 명령 전파 (실제 명령 전달)
-            #
-            # prepare_backtracking_shepherd_push()
-            # ↓
-            # PUSH
+            # Anchor-rooted Adaptive BFS → FORM relay → PUSH relay
             # =================================================
             elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":
 
@@ -1198,7 +1222,6 @@ def main() -> None:
                 # Marker/Dead-end가 실제 확인된 경우에만 Backtracking 허용
                 if not backtrack_event_valid:
                     print("[BacktrackBlocked] reason=NO_VALID_TERMINAL_EVENT")
-                    backtrack_seed_id = None
                     backtrack_formation_ids.clear()
                     backtrack_chain_order.clear()
                     backtrack_formation_stable_count = 0
@@ -1211,81 +1234,378 @@ def main() -> None:
                     # 6-3-2. 아직 Shepherd cohort가 확정되지 않았다면 Hop 기반 모집 시작
                     if not backtrack_formation_ids:
 
-                        # Hop 0: Anchor에 가장 가까운 NORMAL을 seed로 선정
-                        if backtrack_seed_id is None:
-                            backtrack_seed_id = find_backtracking_seed(observation, robots_by_id)
-
-                            # 새 seed가 실제로 선정된 경우 로그 출력
-                            if backtrack_seed_id is not None:
-                                print(
-                                    "[BacktrackingSeedSelected] "
-                                    f"branch={active_branch_id} "
-                                    f"seed={backtrack_seed_id} "
-                                    f"reason={backtrack_trigger_reason}"
-                                )
-
-                        # Seed가 없으면 Anchor는 정지하고 NORMAL swarm이 가까워질 때까지 대기
-                        if backtrack_seed_id is None:
-                            role_debug(
-                                "backtrack-seed-wait",
-                                "[BacktrackingSeedWait] "
-                                f"branch={active_branch_id} reason={backtrack_trigger_reason} seed=None",
+                        # Anchor = Hop 0. 밀도 기반 k 결정 후 통신 BFS 모집.
+                        cohort_ids, hop_layers, selected_k, local_density = (
+                            collect_backtracking_anchor_adaptive_hop(
+                                observation=observation,
+                                robots_by_id=robots_by_id,
+                                corridor_width=backtrack_required_width,
+                                policy=BACKTRACK_HOP_POLICY,
+                                fixed_k=BACKTRACK_FIXED_HOPS,
+                                max_k=BACKTRACK_MAX_HOPS,
                             )
+                        )
+                        hop_counts = [len(layer) for layer in hop_layers]
+                        print(
+                            "[AnchorRecruitment] "
+                            f"branch={active_branch_id} "
+                            f"selected_k={selected_k} "
+                            f"density={local_density:.6f} "
+                            f"hop_counts={hop_counts} count={len(cohort_ids)}"
+                        )
 
+                        # NORMAL이 Anchor 통신 그래프로 접근할 때까지 재시도
+                        if not cohort_ids:
+                            role_debug(
+                                "backtrack-anchor-wait",
+                                f"[BacktrackingAnchorWait] branch={active_branch_id} count=0",
+                            )
                         else:
-                            # 6-3-3. Seed를 Hop 0으로 두고 COMM_RANGE를 따라 Hop 1, Hop 2까지 NORMAL 모집
-                            cohort_ids, hop_layers = collect_backtracking_seed_one_two_hop(
-                                observation, robots_by_id, backtrack_seed_id
+                            # Anchor에서 FORM을 전파하고 전원 수신 확인
+                            formation_ready = start_backtracking_shepherd_formation(
+                                observation, set(cohort_ids), robots_by_id,
+                                active_branch_id, backtrack_event_valid,
                             )
-                            hop_counts = [len(layer) for layer in hop_layers]
+                            if formation_ready:
+                                captured_ids = sorted(cohort_ids)
 
-                            role_debug(
-                                "backtrack-seed-hop",
-                                "[BacktrackingSeedHop] "
-                                f"branch={active_branch_id} seed={backtrack_seed_id} "
-                                f"hop_counts={hop_counts} cohort={len(cohort_ids)}",
-                            )
-
-                            # Seed/cohort가 유효하지 않으면 다음 frame에서 seed부터 다시 선정
-                            if not cohort_ids:
-                                backtrack_seed_id = None
-
-                            else:
-                                # 6-3-4. Hop 0~2 전체 cohort를 Backtracking Shepherd formation으로 전환
-                                # required_count로 자르지 않고 모집된 NORMAL 전체를 사용
-                                formation_ready = start_backtracking_shepherd_formation(
-                                    observation, set(cohort_ids), robots_by_id,
-                                    backtrack_seed_id, active_branch_id, backtrack_event_valid,
-                                )
-
-                                if formation_ready:
-                                    captured_ids = sorted(cohort_ids)
-
-                                    # 같은 Shepherd cohort에 PUSH 명령 전달
-                                    push_ready = prepare_backtracking_shepherd_push(
-                                        observation, captured_ids, robots_by_id,
-                                        backtrack_seed_id, active_branch_id,
+                                for rid in captured_ids:
+                                    history = backtrack_motion_snapshot.get(rid, ())
+                                    total = sum(history, pygame.Vector2())
+                                    print(
+                                        "[ShepherdMotionHistory] "
+                                        f"id={rid} frames={len(history)} "
+                                        f"total=({total.x:.3f}, {total.y:.3f})"
                                     )
 
-                                    # PUSH 전달 실패 시 NORMAL로 복구하고 다음 frame에서 재시도
-                                    if not push_ready:
-                                        release_shepherd_group(set(cohort_ids), robots_by_id)
-                                        backtrack_seed_id = None
-
-                                    else:
+                                # Anchor를 Root로 PUSH 중계
+                                push_ready = prepare_backtracking_shepherd_push(
+                                    observation, captured_ids, robots_by_id,
+                                    active_branch_id,
+                                )
+                                if not push_ready:
+                                    release_shepherd_group(set(cohort_ids), robots_by_id)
+                                else:
                                         # 6-3-5. Shepherd membership LOCK
-                                        # Parent Junction 복귀 전까지 seed/hop/cohort를 재선정하지 않는다.
+                                        # Parent Junction 복귀 전까지 Anchor-rooted cohort를 재선정하지 않는다.
                                         backtrack_formation_ids = set(captured_ids)
                                         backtrack_chain_order = list(captured_ids)
                                         branch_states[active_branch_id]["backtrack_shepherd_ids"] = set(captured_ids)
                                         backtrack_required_count = len(captured_ids)
 
+                                        estimated_backtrack_yaw_deg = None
+                                        
+                                        group_return_direction, agreement = (
+                                            compute_collective_return_direction(
+                                                captured_ids,
+                                                backtrack_motion_snapshot,
+                                            )
+                                        )
+
+                                        if group_return_direction is None:
+                                            print(
+                                                "[CollectiveDirectionFailed] "
+                                                f"branch={active_branch_id} "
+                                                f"agreement={agreement:.3f}"
+                                            )
+                                        else:
+                                            computed_yaw = math.degrees(
+                                                math.atan2(
+                                                    group_return_direction.y,
+                                                    group_return_direction.x,
+                                                )
+                                            )
+
+                                            print(
+                                                "[CollectiveDirection] "
+                                                f"branch={active_branch_id} "
+                                                f"count={len(captured_ids)} "
+                                                f"agreement={agreement:.3f} "
+                                                f"return_yaw={computed_yaw:.2f}"
+                                            )
+
+
+                                            # ==========================================
+                                            # 검증 전용: 실제 Junction 방향과 비교
+                                            # ==========================================
+
+                                            # 실제 Root Junction 중심 (시뮬레이터 Ground Truth)
+                                            true_junction = pygame.Vector2(
+                                                environment.junction_rect.center
+                                            )
+
+                                            # 초기 Shepherd들의 현재 위치
+                                            shepherd_positions = [
+                                                robots_by_id[rid].position
+                                                for rid in captured_ids
+                                            ]
+
+                                            # Shepherd 집단 중심
+                                            group_center = sum(
+                                                shepherd_positions,
+                                                pygame.Vector2()
+                                            ) / len(shepherd_positions)
+
+                                            # 집단 중심에서 실제 Junction까지의 방향
+                                            true_return_vector = true_junction - group_center
+
+                                            if true_return_vector.length() > 1e-6:
+                                                true_return_yaw = math.degrees(
+                                                    math.atan2(
+                                                        true_return_vector.y,
+                                                        true_return_vector.x
+                                                    )
+                                                )
+
+                                                # 계산한 방향과 실제 방향의 최소 각도 차이
+                                                angle_error = abs(
+                                                    (computed_yaw - true_return_yaw + 180) % 360 - 180
+                                                )
+
+                                                print(
+                                                    "[ReturnDirectionValidation] "
+                                                    f"branch={active_branch_id} "
+                                                    f"computed={computed_yaw:.2f} "
+                                                    f"ground_truth={true_return_yaw:.2f} "
+                                                    f"error={angle_error:.2f}"
+                                                )
+
+                                            print(
+                                                    "[ReturnDirectionCheck] "
+                                                    f"branch={active_branch_id} "
+                                                    f"computed_yaw={computed_yaw:.2f} "
+                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                                    f"anchor_reverse_yaw={normalize_angle(anchor_yaw_deg + 180.0):.2f}"
+                                                )
+
+                                            # Shepherd들의 Anchor-local 상대 위치
+                                            relative_by_id = dict(
+                                                zip(
+                                                    observation.robot_ids,
+                                                    observation.relative_positions,
+                                                )
+                                            )
+
+                                            shepherd_positions_local = [
+                                                relative_by_id[rid]
+                                                for rid in captured_ids
+                                                if rid in relative_by_id
+                                            ]
+
+                                            # Anchor 기준 각 로봇의 상대 위치
+                                            relative_by_id = dict(
+                                                zip(
+                                                    observation.robot_ids,
+                                                    observation.relative_positions,
+                                                )
+                                            )
+
+                                            # # Anchor와 직접 통신하는 Hop 0 로봇을
+                                            # # LiDAR 통로 방향 측정 기준점으로 사용
+                                            # reference_shepherd_local = relative_by_id.get(
+                                                                    # )
+
+                                            # # 기존 평균 복귀 방향을 Anchor-local 좌표계로 변환
+                                            # average_return_direction_local = (
+                                            #     group_return_direction.rotate(-anchor_yaw_deg)
+                                            # )
+
+                                            # wall_debug = {}
+
+                                            # corridor_axis_local = estimate_shepherd_corridor_axis(
+                                            #     observation.lidar_scan,
+                                            #     reference_shepherd_local,
+                                            #     average_return_direction_local,
+                                            #     backtrack_required_width,
+                                            #     debug_out=wall_debug,
+                                            # )
+
+                                            # 1. 모집된 Shepherd들의 Anchor-local 위치 수집
+                                            shepherd_positions_local = {
+                                                rid: relative_by_id[rid]
+                                                for rid in captured_ids
+                                                if rid in relative_by_id
+                                            }
+
+                                            # 2. 집단 평균 복귀 방향을 Anchor-local 좌표계로 변환
+                                            average_return_direction_local = (
+                                                group_return_direction.rotate(-anchor_yaw_deg)
+                                            )
+
+                                            # 3. 1-Hop Shepherd 중 LiDAR 관측 품질이 가장 좋은 로봇 선택
+                                            reference_id, corridor_axis_local, wall_debug = (
+                                                select_best_shepherd_lidar_reference(
+                                                    scan=observation.lidar_scan,
+                                                    shepherd_positions_local=shepherd_positions_local,
+                                                    average_return_direction_local=average_return_direction_local,
+                                                    corridor_width=backtrack_required_width,
+                                                    comm_range=environment.COMM_RANGE,
+                                                    visibility_margin=2.0 * environment.ROBOT_RADIUS,
+                                                )
+                                            )
+
+                                            # 관측 순간의 Anchor 위치·방향으로 화면 좌표 변환
+                                            for side in ("left", "right"):
+                                                debug_wall_world[side] = [
+                                                    anchor.position + point.rotate(anchor_yaw_deg)
+                                                    for point in wall_debug.get(side, [])
+                                                ]
+
+                                            if corridor_axis_local is None:
+                                                print("[ShepherdCorridorAxis] status=NOT_AVAILABLE")
+
+                                            else:
+                                                # Anchor-local 방향을 시뮬레이터 공통 방향 기준으로 변환
+                                                corridor_axis_world = corridor_axis_local.rotate(
+                                                    anchor_yaw_deg
+                                                )
+
+                                                local_axis_yaw = math.degrees(
+                                                    math.atan2(
+                                                        corridor_axis_local.y,
+                                                        corridor_axis_local.x,
+                                                    )
+                                                )
+
+                                                world_axis_yaw = math.degrees(
+                                                    math.atan2(
+                                                        corridor_axis_world.y,
+                                                        corridor_axis_world.x,
+                                                    )
+                                                )
+
+                                                print(
+                                                    "[CorridorAxisTransform] "
+                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                                    f"local_axis={local_axis_yaw:.2f} "
+                                                    f"world_axis={world_axis_yaw:.2f}"
+                                                )
+
+                                                local_axis_yaw = math.degrees(
+                                                    math.atan2(
+                                                        corridor_axis_local.y,
+                                                        corridor_axis_local.x,
+                                                    )
+                                                )
+
+                                                world_axis_yaw = math.degrees(
+                                                    math.atan2(
+                                                        corridor_axis_world.y,
+                                                        corridor_axis_world.x,
+                                                    )
+                                                )
+
+                                                print(
+                                                    "[CorridorAxisTransform] "
+                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                                    f"local_axis={local_axis_yaw:.2f} "
+                                                    f"world_axis={world_axis_yaw:.2f}"
+                                                )
+
+                                                # 기존에 추가한 함수 사용
+                                                final_return_direction = select_corridor_return_direction(
+                                                    group_return_direction,
+                                                    corridor_axis_world,
+                                                )
+
+                                                # 추정된 복귀 벡터를 각도(degree)로 변환
+                                                if final_return_direction is not None:
+                                                    if final_return_direction.length_squared() > 1e-12:
+                                                        estimated_backtrack_yaw_deg = normalize_angle(
+                                                            math.degrees(
+                                                                math.atan2(
+                                                                    final_return_direction.y,
+                                                                    final_return_direction.x,
+                                                                )
+                                                            )
+                                                        )
+
+                                                        print(
+                                                            "[EstimatedBacktrackYaw] "
+                                                            f"branch={active_branch_id} "
+                                                            f"yaw={estimated_backtrack_yaw_deg:.2f}"
+                                                        )
+
+                                                if final_return_direction is None:
+                                                    print("[ShepherdCorridorReturn] status=AMBIGUOUS")
+
+                                                else:
+                                                    final_return_yaw = math.degrees(
+                                                        math.atan2(
+                                                            final_return_direction.y,
+                                                            final_return_direction.x,
+                                                        )
+                                                    )
+
+                                                    # 검증 전용: LiDAR 결합 복귀 방향과 실제 Junction 방향 비교
+                                                    true_junction = pygame.Vector2(
+                                                        environment.junction_rect.center
+                                                    )
+
+                                                    group_center = sum(
+                                                        (robots_by_id[rid].position for rid in captured_ids),
+                                                        pygame.Vector2()
+                                                    ) / len(captured_ids)
+
+                                                    true_return_vector = true_junction - group_center
+
+                                                    if true_return_vector.length() > 1e-6:
+                                                        true_yaw = math.degrees(
+                                                            math.atan2(
+                                                                true_return_vector.y,
+                                                                true_return_vector.x,
+                                                            )
+                                                        )
+
+                                                        error = abs(
+                                                            (final_return_yaw - true_yaw + 180) % 360 - 180
+                                                        )
+
+                                                        print(
+                                                            "[FusedDirectionValidation] "
+                                                            f"branch={active_branch_id} "
+                                                            f"fused_yaw={final_return_yaw:.2f} "
+                                                            f"ground_truth={true_yaw:.2f} "
+                                                            f"error={error:.2f}"
+                                                        )
+
+                                                    print(
+                                                        "[ShepherdCorridorReturn] "
+                                                        f"branch={active_branch_id} "
+                                                        f"average_yaw={computed_yaw:.2f} "
+                                                        f"final_yaw={final_return_yaw:.2f}"
+                                                    )
+
+
                                         # 6-3-6. 현재 Anchor heading의 반대 방향을 Junction 복귀 방향으로 설정
                                         # backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
                                         # anchor_yaw_deg = backtrack_push_yaw_deg
-                                        backtrack_push_yaw_deg = -90.0
-                                        anchor_yaw_deg = backtrack_push_yaw_deg
-                                        backtrack_reverse_stable_count = 0
+                                            print(
+                                                "[DirectionComparison] "
+                                                f"computed={computed_yaw:.2f} "
+                                                f"current_push=-90.00 "
+                                                f"difference={abs((computed_yaw + 90 + 180) % 360 - 180):.2f}"
+                                            )
+                                        
+                                        # LiDAR 기반 복귀 방향 추정이 성공한 경우에만 PUSH 허용
+                                        if estimated_backtrack_yaw_deg is None:
+                                            print(
+                                                "[BacktrackDirectionUnavailable] "
+                                                f"branch={active_branch_id} "
+                                                "PUSH_BLOCKED=True"
+                                            )
+                                            raise RuntimeError(
+                                                "Backtracking direction unavailable. PUSH not started."
+                                            )
+
+                                        backtrack_push_yaw_deg = estimated_backtrack_yaw_deg
+
+                                        print(
+                                            "[BacktrackDirectionApplied] "
+                                            f"branch={active_branch_id} "
+                                            f"source=ESTIMATED "
+                                            f"yaw={backtrack_push_yaw_deg:.2f}"
+                                        )
 
                                         # 6-3-7. 실제 Pressure Push 전에 wall/collision recovery 단계 수행
                                         backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
@@ -1294,7 +1614,7 @@ def main() -> None:
                                         print(
                                             "[BacktrackingTopologyCaptured] "
                                             f"branch={active_branch_id} reason={backtrack_trigger_reason} "
-                                            f"seed={backtrack_seed_id} hop_counts={hop_counts} "
+                                            f"root=ANCHOR selected_k={selected_k} hop_counts={hop_counts} "
                                             f"captured={len(captured_ids)} ids={captured_ids} "
                                             f"return_yaw={backtrack_push_yaw_deg:.2f} "
                                             "topology_locked=True reformation=False"
@@ -1390,7 +1710,7 @@ def main() -> None:
                     # 6-5-3. Anchor도 Backtracking Shepherd와 함께 return corridor를 따라 이동
                     follow_backtrack_corridor_with_comm_guard(
                         anchor, robots, anchor_lidar, set(backtrack_formation_ids),
-                        anchor_yaw_deg, substep_dt,
+                        anchor_yaw_deg, substep_dt, return_yaw_degrees=backtrack_push_yaw_deg,
                     )
 
 
@@ -1501,7 +1821,7 @@ def main() -> None:
                             # Anchor도 Shepherd와 함께 Parent Junction 방향으로 이동
                             follow_backtrack_corridor_with_comm_guard(
                                 anchor, robots, anchor_lidar, set(backtrack_formation_ids),
-                                anchor_yaw_deg, substep_dt,
+                                anchor_yaw_deg, substep_dt, return_yaw_degrees=backtrack_push_yaw_deg,
                             )
 
 
@@ -1873,7 +2193,6 @@ def main() -> None:
                 backtrack_event_valid = False
                 backtrack_trigger_reason = None
                 backtrack_push_yaw_deg = None
-                backtrack_seed_id = None
                 backtrack_formation_stable_count = 0
                 backtrack_reverse_stable_count = 0
 
@@ -1972,7 +2291,6 @@ def main() -> None:
                     dead_end_stable_count = 0
                     backtrack_event_valid = False
                     backtrack_trigger_reason = None
-                    backtrack_seed_id = None
                     backtrack_push_yaw_deg = None
                     backtrack_required_count = 0
                     backtrack_formation_ids.clear()
@@ -2471,6 +2789,33 @@ def main() -> None:
 
                 print("[BranchCycleStart] " f"order={branch_order}")
 
+        # 최근 15프레임 NORMAL 이동 벡터 기록
+        if not paused:
+            for robot in swarm_robots:
+                if robot.role != "NORMAL":
+                    continue
+
+                previous_position = frame_start_positions.get(robot.robot_id)
+
+                if previous_position is None:
+                    continue
+
+                displacement = robot.position - previous_position
+
+                robot_motion_history[robot.robot_id].append(
+                    displacement.copy()
+                )
+        if not paused and robot_motion_history:
+            sample_id = next(iter(robot_motion_history))
+            history = robot_motion_history[sample_id]
+
+            if len(history) == MOTION_HISTORY_FRAMES:
+                role_debug(
+                    "motion-history",
+                    f"[MotionHistory] robot={sample_id} "
+                    f"frames={len(history)} "
+                    f"total={sum(history, pygame.Vector2())}"
+                )
 
         # =====================================================
         # 12. End of Physics Substeps
@@ -2553,6 +2898,24 @@ def main() -> None:
             screen, robots, color_reference_density, anchor,
             anchor_lidar, junction_detected, anchor_yaw_deg,
         )
+
+        # LiDAR가 선택한 왼쪽 벽 관측점: 빨강
+        for point in debug_wall_world["left"]:
+            pygame.draw.circle(
+                screen,
+                (255, 60, 60),
+                (round(point.x), round(point.y)),
+                3,
+            )
+
+        # LiDAR가 선택한 오른쪽 벽 관측점: 파랑
+        for point in debug_wall_world["right"]:
+            pygame.draw.circle(
+                screen,
+                (50, 120, 255),
+                (round(point.x), round(point.y)),
+                3,
+            )
 
         draw_controls(
             screen, font, paused, show_comm_links,

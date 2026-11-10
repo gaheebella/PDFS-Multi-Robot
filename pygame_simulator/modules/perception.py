@@ -1678,3 +1678,320 @@ def register_outgoing_branches(
     return branches
 
 
+def estimate_shepherd_corridor_axis(
+    scan,
+    reference_shepherd_local,
+    approximate_return_direction_local,
+    corridor_width,
+    debug_out=None,
+):
+    """Infer an undirected corridor axis from Anchor-visible opposite walls.
+
+    The approximate return direction is deliberately NOT used for wall selection.
+    It is retained in the signature for compatibility with existing callers.
+    """
+    if debug_out is not None:
+        debug_out.clear()
+
+    if reference_shepherd_local is None or corridor_width <= 0:
+        return None
+
+    # Neighboring LiDAR returns yield local wall tangents.
+    segments = []
+    count = len(scan.ranges)
+    for i in range(count):
+        j = (i + 1) % count
+        r1, r2 = scan.ranges[i], scan.ranges[j]
+        if not (0 < r1 < scan.max_range - 1.0 and
+                0 < r2 < scan.max_range - 1.0):
+            continue
+        a1 = math.radians(scan.angles_deg[i])
+        a2 = math.radians(scan.angles_deg[j])
+        p1 = pygame.Vector2(r1 * math.cos(a1), r1 * math.sin(a1))
+        p2 = pygame.Vector2(r2 * math.cos(a2), r2 * math.sin(a2))
+        d = p2 - p1
+        if not (0.01 < d.length() < corridor_width * 0.2):
+            continue
+        midpoint = (p1 + p2) * 0.5
+        if (midpoint - reference_shepherd_local).length() > 2.0 * corridor_width:
+            continue
+        segments.append((midpoint, d.normalize()))
+
+    if len(segments) < 10:
+        print("[ShepherdCorridorAxis] status=NOT_AVAILABLE reason=FEW_SEGMENTS")
+        return None
+
+    def fit_axis(points):
+        center = sum(points, pygame.Vector2()) / len(points)
+        xx = xy = yy = 0.0
+        for p in points:
+            v = p - center
+            xx += v.x * v.x
+            xy += v.x * v.y
+            yy += v.y * v.y
+        if xx + yy < 1e-6:
+            return None, center
+        theta = 0.5 * math.atan2(2 * xy, xx - yy)
+        return pygame.Vector2(math.cos(theta), math.sin(theta)), center
+
+    # Generate orientation candidates from actual LiDAR wall segments.
+    # This avoids assuming that corridors are horizontal or vertical.
+    orientation_bins = set()
+    for _, tangent in segments:
+        degrees = math.degrees(math.atan2(tangent.y, tangent.x)) % 180.0
+        orientation_bins.add(int(round(degrees / 5.0)) % 36)
+
+    best = None
+    max_angle_deviation = math.cos(math.radians(18.0))
+    for bin_id in sorted(orientation_bins):
+        theta = math.radians(bin_id * 5.0)
+        axis = pygame.Vector2(math.cos(theta), math.sin(theta))
+        normal = pygame.Vector2(-axis.y, axis.x)
+        left, right = [], []
+
+        for point, tangent in segments:
+            if abs(tangent.dot(axis)) < max_angle_deviation:
+                continue
+            offset = point - reference_shepherd_local
+            longitudinal = offset.dot(axis)
+            lateral = offset.dot(normal)
+            if abs(longitudinal) > 1.25 * corridor_width:
+                continue
+            if not (0.20 * corridor_width < abs(lateral) < 0.85 * corridor_width):
+                continue
+            if lateral > 0:
+                left.append(point)
+            else:
+                right.append(point)
+
+        if len(left) < 5 or len(right) < 5:
+            continue
+
+        left_axis, left_center = fit_axis(left)
+        right_axis, right_center = fit_axis(right)
+        if left_axis is None or right_axis is None:
+            continue
+        if (abs(left_axis.dot(right_axis)) < 0.95 or
+                abs(left_axis.dot(axis)) < max_angle_deviation or
+                abs(right_axis.dot(axis)) < max_angle_deviation):
+                        continue
+
+        # 두 벽의 방향을 같은 쪽으로 정렬
+        if left_axis.dot(axis) < 0:
+            left_axis = -left_axis
+
+        if right_axis.dot(axis) < 0:
+            right_axis = -right_axis
+
+        refined_axis = (left_axis + right_axis).normalize()
+        refined_normal = pygame.Vector2(
+            -refined_axis.y,
+            refined_axis.x,
+        )
+
+        signed_left = (
+            left_center - reference_shepherd_local
+        ).dot(refined_normal)
+
+        signed_right = (
+            right_center - reference_shepherd_local
+        ).dot(refined_normal)
+
+        if signed_left * signed_right >= 0:
+            continue
+
+        width = abs(signed_left - signed_right)
+        width_error = abs(width - corridor_width) / corridor_width
+
+        if width_error > 0.20:
+            continue
+
+        left_span = (
+            max(p.dot(refined_axis) for p in left)
+            - min(p.dot(refined_axis) for p in left)
+        )
+
+        right_span = (
+            max(p.dot(refined_axis) for p in right)
+            - min(p.dot(refined_axis) for p in right)
+        )
+
+        if min(left_span, right_span) < 0.35 * corridor_width:
+            continue
+
+        ref_projection = reference_shepherd_local.dot(refined_axis)
+
+        if any(
+            ref_projection
+            < min(p.dot(refined_axis) for p in side)
+            - 0.25 * corridor_width
+            or ref_projection
+            > max(p.dot(refined_axis) for p in side)
+            + 0.25 * corridor_width
+            for side in (left, right)
+        ):
+            continue
+
+        balance = (
+            abs(abs(signed_left) - abs(signed_right))
+            / corridor_width
+        )
+
+        score = (
+            width_error,
+            balance,
+            -min(left_span, right_span),
+            -(len(left) + len(right)),
+        )
+
+        if best is None or score < best[0]:
+            best = (
+                score,
+                refined_axis,
+                left,
+                right,
+                width,
+                left_span,
+                right_span,
+            )
+
+    if best is None:
+        print(
+            "[ShepherdCorridorAxis] "
+            "status=NOT_AVAILABLE reason=NO_VALID_WALL_PAIR"
+        )
+        return None
+
+    score, axis, left, right, width, left_span, right_span = best
+
+    if debug_out is not None:
+        debug_out["left"] = [p.copy() for p in left]
+        debug_out["right"] = [p.copy() for p in right]
+        debug_out["parallelism"] = abs(
+            fit_axis(left)[0].dot(fit_axis(right)[0])
+        )
+        debug_out["width_error_ratio"] = score[0]
+        debug_out["left_span"] = left_span
+        debug_out["right_span"] = right_span
+
+    print(
+        "[ShepherdCorridorAxis] status=VALID "
+        f"local_axis_yaw={math.degrees(math.atan2(axis.y, axis.x)):.2f} "
+        f"width={width:.2f} error_ratio={score[0]:.3f} "
+        f"left={len(left)} right={len(right)}"
+    )
+
+    return axis
+
+
+
+def select_best_shepherd_lidar_reference(
+    scan,
+    shepherd_positions_local,
+    average_return_direction_local,
+    corridor_width,
+    comm_range,
+    visibility_margin,
+):
+    best_id = None
+    best_axis = None
+    best_debug = None
+    best_score = None
+
+    for rid, position in shepherd_positions_local.items():
+
+        # 1. Anchor와 직접 통신 가능한 1-Hop인지 확인
+        distance = position.length()
+
+        if distance < 1e-6 or distance > comm_range:
+            continue
+
+        # 2. LiDAR 최대 측정 거리 확인
+        if distance > scan.max_range:
+            continue
+
+        # 3. Anchor에서 해당 Shepherd 방향의 LiDAR ray 탐색
+        bearing = math.degrees(
+            math.atan2(position.y, position.x)
+        )
+
+        nearest_index = min(
+            range(len(scan.angles_deg)),
+            key=lambda i: abs(
+                (scan.angles_deg[i] - bearing + 180.0)
+                % 360.0 - 180.0
+            )
+        )
+
+        measured_range = scan.ranges[nearest_index]
+
+        # Shepherd보다 가까운 곳에 벽이 있다면 제외
+        if measured_range < distance - visibility_margin:
+            continue
+
+        
+        candidate_debug = {}
+
+        axis = estimate_shepherd_corridor_axis(
+            scan,
+            position,
+            average_return_direction_local,
+            corridor_width,
+            debug_out=candidate_debug,
+        )
+
+        if axis is None:
+            continue
+
+        # 5. 통로 벽 추정 품질 확인
+        parallelism = candidate_debug.get("parallelism")
+        width_error = candidate_debug.get("width_error_ratio")
+        left_span = candidate_debug.get("left_span")
+        right_span = candidate_debug.get("right_span")
+
+        if None in (
+            parallelism,
+            width_error,
+            left_span,
+            right_span,
+        ):
+            continue
+
+        # 폭 오차가 가장 작은 후보 우선
+        # 동률이면 평행도와 관측 길이 비교
+        score = (
+            width_error,
+            -parallelism,
+            -min(left_span, right_span),
+        )
+
+        print(
+            "[ShepherdReferenceCandidate] "
+            f"id={rid} "
+            f"distance={distance:.2f} "
+            f"parallelism={parallelism:.3f} "
+            f"width_error={width_error:.3f} "
+            f"score={score}"
+        )
+
+        if best_score is None or score < best_score:
+            best_score = score
+            best_id = rid
+            best_axis = axis
+            best_debug = candidate_debug
+
+    if best_id is None:
+        print(
+            "[ShepherdReferenceSelection] "
+            "status=NOT_AVAILABLE"
+        )
+        return None, None, {}
+
+    print(
+        "[ShepherdReferenceSelection] "
+        f"status=SELECTED "
+        f"id={best_id} "
+        f"score={best_score}"
+    )
+
+    return best_id, best_axis, best_debug
