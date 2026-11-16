@@ -19,3 +19,7 @@ pygame_simulator/*.pre_*.py
 pygame_simulator/*.with_*.py
 pygame_simulator/*.bak-*
 debug.log
+
+# Debug logs
+*.log
+.DS_Store

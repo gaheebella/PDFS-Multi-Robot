@@ -602,6 +602,7 @@ def main() -> None:
     # Anchor state machine:
     # ROOT_SETUP → BRANCH_ENTRY → BRANCH_EXPLORE → BACKTRACK_WAIT_SHEPHERD → PRESSURE_PUSH → FLOW_BACKTRACK → BACKTRACK_CORNER_TURN → RETURN_JUNCTION_ENTRANCE
     anchor_motion_mode = "ROOT_SETUP"
+    shepherd_motion_mode = "RIGID"
 
     # 동일 상태의 반복 로그를 방지하고 실제 state transition만 기록
     last_logged_anchor_motion_mode: str | None = None
@@ -687,6 +688,7 @@ def main() -> None:
 
     # Backtracking 중 통과한 corner 수를 기록하는 diagnostic 값
     backtrack_corner_count = 0
+    backtrack_corner_plan = None  # frozen Anchor-local corner reference
 
     # 시뮬레이션 시작 시 Anchor의 초기 360° LiDAR scan 수행
     anchor_lidar.scan(anchor.position, anchor_yaw_deg)
@@ -1263,8 +1265,12 @@ def main() -> None:
                         else:
                             # Anchor에서 FORM을 전파하고 전원 수신 확인
                             formation_ready = start_backtracking_shepherd_formation(
-                                observation, set(cohort_ids), robots_by_id,
-                                active_branch_id, backtrack_event_valid,
+                                observation=observation,
+                                formation_ids=set(cohort_ids),
+                                robots_by_id=robots_by_id,
+                                seed_id=None,
+                                branch_id=active_branch_id,
+                                event_valid=backtrack_event_valid,
                             )
                             if formation_ready:
                                 captured_ids = sorted(cohort_ids)
@@ -1280,8 +1286,11 @@ def main() -> None:
 
                                 # Anchor를 Root로 PUSH 중계
                                 push_ready = prepare_backtracking_shepherd_push(
-                                    observation, captured_ids, robots_by_id,
-                                    active_branch_id,
+                                    observation=observation,
+                                    chain_order=captured_ids,
+                                    robots_by_id=robots_by_id,
+                                    seed_id=None,
+                                    active_branch_id=active_branch_id,
                                 )
                                 if not push_ready:
                                     release_shepherd_group(set(cohort_ids), robots_by_id)
@@ -1687,17 +1696,44 @@ def main() -> None:
                 )
 
                 if pressure_wall_blockers:
-                    # Wall에 막히면 PUSH를 중단하고 6-4 Wall Detach로 전환
-                    stop_anchor(anchor)
-                    backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
-                    backtrack_wall_detach_direction = None
-                    anchor_motion_mode = "BACKTRACK_WALL_DETACH"
+                    # The Anchor must confirm a corner from LiDAR: a wall alone
+                    # does not prove a turn. Keep wall-detach otherwise.
+                    pressure_corner_angle = detect_backtrack_corner(observation.lidar_scan)
+                    if pressure_corner_angle is not None:
+                        received = relay_backtracking_shepherd_command(
+                            observation=observation,
+                            robots_by_id=robots_by_id,
+                            seed_id=None,
+                            formation_ids=set(backtrack_formation_ids),
+                            branch_id=active_branch_id,
+                            command="SET_FLEXIBLE",
+                        )
+                        if received == backtrack_formation_ids:
+                            backtrack_corner_exit_stable_count = 0
+                            backtrack_corner_count += 1
+                            shepherd_motion_mode = "FLEXIBLE"
+                            backtrack_corner_plan = create_backtrack_corner_plan(
+                                observation.lidar_scan, anchor_yaw_deg,
+                                backtrack_push_yaw_deg, pressure_corner_angle,
+                                backtrack_required_width, environment.ROBOT_RADIUS,
+                            )
+                            anchor_motion_mode = "BACKTRACK_CORNER_TURN"
+                            print(f'[BacktrackCornerDetected] source=PRESSURE_PUSH '
+                                  f'angle={pressure_corner_angle:.2f}')
+                        else:
+                            stop_anchor(anchor)
+                    else:
+                        stop_anchor(anchor)
+                        backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
+                        backtrack_wall_detach_direction = None
+                        anchor_motion_mode = "BACKTRACK_WALL_DETACH"
 
-                    print(
-                        "[PressurePushWallRecovery] "
-                        f"branch={active_branch_id} blocked_ids={sorted(pressure_wall_blockers)} "
-                        "resume=PRESSURE_PUSH"
-                    )
+                    if anchor_motion_mode == "BACKTRACK_WALL_DETACH":
+                        print(
+                            "[PressurePushWallRecovery] "
+                            f"branch={active_branch_id} blocked_ids={sorted(pressure_wall_blockers)} "
+                            "resume=PRESSURE_PUSH"
+                        )
 
                 else:
                     # 6-5-2. Wall 문제가 없으면 Shepherd formation을 유지하며 Junction 방향으로 Pressure Push
@@ -1778,18 +1814,32 @@ def main() -> None:
                     backtrack_corner_angle = detect_backtrack_corner(observation.lidar_scan)
 
                     if backtrack_corner_angle is not None:
-                        # Corner에서도 기존 Shepherd ID와 topology를 그대로 유지
+                        # Anchor 명령 수신 완료 후에만 같은 Shepherd 그룹을 FLEXIBLE로 전환
                         stop_anchor(anchor)
-                        backtrack_corner_exit_stable_count = 0
-                        backtrack_corner_count += 1
-                        anchor_motion_mode = "BACKTRACK_CORNER_TURN"
-
-                        print(
-                            "[BacktrackCornerDetected] "
-                            f"branch={active_branch_id} corner_angle={backtrack_corner_angle:.2f} "
-                            f"shepherd_count={len(backtrack_formation_ids)} "
-                            "release=False same_cohort=True"
+                        received = relay_backtracking_shepherd_command(
+                            observation=observation,
+                            robots_by_id=robots_by_id,
+                            seed_id=None,
+                            formation_ids=set(backtrack_formation_ids),
+                            branch_id=active_branch_id,
+                            command="SET_FLEXIBLE",
                         )
+                        if received == backtrack_formation_ids:
+                            backtrack_corner_exit_stable_count = 0
+                            backtrack_corner_count += 1
+                            shepherd_motion_mode = "FLEXIBLE"
+                            backtrack_corner_plan = create_backtrack_corner_plan(
+                                observation.lidar_scan, anchor_yaw_deg,
+                                backtrack_push_yaw_deg, backtrack_corner_angle,
+                                backtrack_required_width, environment.ROBOT_RADIUS,
+                            )
+                            anchor_motion_mode = "BACKTRACK_CORNER_TURN"
+                            print(
+                                "[BacktrackCornerDetected] "
+                                f"branch={active_branch_id} corner_angle={backtrack_corner_angle:.2f} "
+                                f"shepherd_count={len(backtrack_formation_ids)} "
+                                "release=False same_cohort=True"
+                            )
 
                     else:
                         # 6-6-4. Straight corridor에서는 PUSH 전에 Shepherd wall blocker 확인
@@ -1831,71 +1881,230 @@ def main() -> None:
             # Anchor의 LiDAR free-gap 코너링을 Shepherd들이 함께 따라가며 새로운 return corridor에 정렬한다.
             # =================================================
             elif anchor_motion_mode == "BACKTRACK_CORNER_TURN":
+                if backtrack_corner_plan is None:
+                    raise RuntimeError("BACKTRACK_CORNER_TURN without corner plan")
 
-                # 6-7-1. 현재 LiDAR에서 코너를 빠져나갈 수 있는 free gap 탐색
+                # 6-7-1. Anchor keeps sensing its own free gap as before.
                 target_gap_angle = find_branch_free_gap(observation.lidar_scan)
-
                 if target_gap_angle is None:
-                    # 진행 가능한 gap이 없으면 Anchor와 Shepherd를 이동시키지 않고 대기
                     stop_anchor(anchor)
                     backtrack_corner_exit_stable_count = 0
-
                     role_debug(
                         "backtrack-corner-gap-wait",
                         f"[BacktrackCornerTurnWait] branch={active_branch_id} reason=NO_FREE_GAP",
                     )
-
                 else:
-                    # 6-7-2. 동일 Shepherd cohort가 Anchor의 코너링 motion을 함께 수행
-                    # Shepherd release/re-recruit/ID 변경 없이 기존 topology 유지
-                    new_anchor_yaw, _corner_delta, corner_motion_ok = move_anchor_with_backtracking_shepherds(
-                        anchor, observation.lidar_scan, set(backtrack_formation_ids),
-                        robots_by_id, anchor_yaw_deg, target_gap_angle, substep_dt,
+                    # Anchor is only allowed to keep this step if the Shepherd cohort
+                    # also makes physical progress. Save a reversible tentative move.
+                    corner_anchor_position_before = anchor.position.copy()
+                    corner_anchor_previous_before = anchor.previous_position.copy()
+                    corner_anchor_yaw_before = anchor_yaw_deg
+                    corner_anchor_commanded_before = anchor.commanded_velocity.copy()
+                    corner_anchor_velocity_before = anchor.velocity.copy()
+                    corner_plan_displacement_before = backtrack_corner_plan.anchor_displacement_local.copy()
+                    new_anchor_yaw, corner_delta = move_anchor_through_free_gap(
+                        anchor, observation.lidar_scan, anchor_yaw_deg,
+                        target_gap_angle, substep_dt,
+                    )
+                    anchor_yaw_deg = new_anchor_yaw
+                    # Candidate Anchor movement is NOT committed until the
+                    # current 21-Shepherd relay graph remains connected.
+                    # Use the same Anchor-relative observation as the relay code.
+                    candidate_position = anchor.position.copy()
+                    candidate_yaw = anchor_yaw_deg
+                    candidate_world_step = candidate_position - corner_anchor_position_before
+                    candidate_accepted = False
+                    accepted_fraction = 0.0
+                    for fraction in (1.0, 0.75, 0.5, 0.25, 0.125, 0.0):
+                        anchor.position.update(
+                            corner_anchor_position_before + candidate_world_step * fraction
+                        )
+                        # Do not put Anchor inside a solid wall or on top of another robot.
+                        if not physical_is_walkable(anchor.position, anchor.radius):
+                            continue
+                        if any(
+                            (anchor.position - robots_by_id[rid].position).length()
+                            < anchor.radius + robots_by_id[rid].radius - 1e-5
+                            for rid in backtrack_formation_ids
+                            if rid in robots_by_id
+                        ):
+                            continue
+                        anchor_lidar.scan(anchor.position, candidate_yaw)
+                        trial_obs = LocalObservationBuilder.build(
+                            anchor, robots, anchor_lidar, candidate_yaw,
+                        )
+                        rel = {
+                            rid: p for rid, p in zip(
+                                trial_obs.robot_ids, trial_obs.relative_positions,
+                            ) if rid in backtrack_formation_ids
+                        }
+                        # BFS from all Shepherds directly reachable by Anchor.
+                        reached = {
+                            rid for rid, pos in rel.items()
+                            if pos.length() <= environment.COMM_RANGE
+                        }
+                        frontier = set(reached)
+                        while frontier:
+                            following = set()
+                            for source in frontier:
+                                following.update(
+                                    rid for rid, pos in rel.items()
+                                    if rid not in reached
+                                    and (pos - rel[source]).length()
+                                        <= environment.COMM_RANGE
+                                )
+                            reached.update(following)
+                            frontier = following
+                        if reached == set(backtrack_formation_ids):
+                            candidate_accepted = True
+                            accepted_fraction = fraction
+                            break
+                    if not candidate_accepted:
+                        anchor.position.update(corner_anchor_position_before)
+                        anchor_yaw_deg = corner_anchor_yaw_before
+                        corner_delta = pygame.Vector2(0.0, 0.0)
+                        stop_anchor(anchor)
+                    elif accepted_fraction < 1.0:
+                        # The tentative full step is shortened, never enlarged.
+                        actual_world_step = anchor.position - corner_anchor_position_before
+                        corner_delta = world_offset_to_anchor_local(
+                            actual_world_step, anchor_yaw_deg,
+                        )
+                        anchor.velocity.update(actual_world_step / substep_dt)
+                        anchor.commanded_velocity.update(anchor.velocity)
+                        anchor.observed_velocity.update(anchor.velocity)
+                    anchor.previous_position.update(corner_anchor_position_before)
+                    anchor_lidar.scan(anchor.position, anchor_yaw_deg)
+                    if substep_index == 0 and (not candidate_accepted or accepted_fraction < 1.0):
+                        print(
+                            '[CornerConnectivityGuard] '
+                            f'accepted={candidate_accepted} '
+                            f'fraction={accepted_fraction:.3f} '
+                            f'comm_range={environment.COMM_RANGE:.2f}'
+                        )
+
+                    advance_backtrack_corner_plan(
+                        backtrack_corner_plan, corner_delta, anchor_yaw_deg,
                     )
 
-                    if corner_motion_ok:
-                        anchor_yaw_deg = new_anchor_yaw
-
-                    # 6-7-3. 코너 이후 새로운 straight corridor에 정렬되었는지 확인
-                    corridor_reacquired = backtrack_corridor_reacquired(
-                        observation.lidar_scan, target_gap_angle
+                    # Refresh Anchor-relative observation after Anchor has moved.
+                    anchor_lidar.scan(anchor.position, anchor_yaw_deg)
+                    corner_observation = LocalObservationBuilder.build(
+                        anchor, robots, anchor_lidar, anchor_yaw_deg,
                     )
+                    direction_by_id, cleared_ids = backtrack_corner_shepherd_directions(
+                        backtrack_corner_plan, corner_observation, anchor_yaw_deg,
+                        set(backtrack_formation_ids), environment.ROBOT_RADIUS,
+                    )
+                    
+                    shepherd_distances = [
+                        (
+                            rid,
+                            (robots_by_id[rid].position - anchor.position).length()
+                        )
+                        for rid in backtrack_formation_ids
+                        if rid in robots_by_id
+                    ]
 
-                    # 연속된 안정 관측으로 corner 탈출 여부 확인
+                    if shepherd_distances and substep_index == 0:
+                        nearest_id, nearest_distance = min(
+                            shepherd_distances,
+                            key=lambda item: item[1]
+                        )
+
+                        print(
+                            "[CornerCommunicationDistance] "
+                            f"nearest_id={nearest_id} "
+                            f"nearest_distance={nearest_distance:.2f} "
+                            f"comm_range={environment.COMM_RANGE:.2f}"
+                        )
+                    
+                    
+                    # Anchor sends independent old/new yaw decisions per Shepherd
+                    # through the same multi-hop graph. No absolute target points.
+                    received = relay_backtracking_shepherd_command(
+                        observation=corner_observation,
+                        robots_by_id=robots_by_id,
+                        seed_id=None,
+                        formation_ids=set(backtrack_formation_ids),
+                        branch_id=active_branch_id,
+                        command="SET_TURN_DIRECTIONS",
+                        turn_yaw_by_id=direction_by_id,
+                    )
+                    if received == backtrack_formation_ids:
+                        backtrack_contact_accelerations, corner_moved, corner_blocked = (
+                            update_flexible_corner_push(
+                                backtrack_chain_order, robots_by_id,
+                                anchor_yaw_deg, substep_dt,
+                            )
+                        )
+                    else:
+                        stop_anchor(anchor)
+                        corner_moved, corner_blocked = 0, len(backtrack_formation_ids)
+                        backtrack_corner_exit_stable_count = 0
+
+                    # If all Shepherds are immobilized (or the turn command was
+                    # not delivered), do NOT let the Anchor wander through free
+                    # gaps on its own. Restore both physical and plan odometry.
+                    if corner_moved == 0:
+                        anchor.position.update(corner_anchor_position_before)
+                        anchor.previous_position.update(corner_anchor_previous_before)
+                        anchor_yaw_deg = corner_anchor_yaw_before
+                        backtrack_corner_plan.anchor_displacement_local.update(
+                            corner_plan_displacement_before
+                        )
+                        stop_anchor(anchor)
+                        anchor_lidar.scan(anchor.position, anchor_yaw_deg)
+                        print(
+                            '[CornerAnchorHeldForShepherds] '
+                            f'branch={active_branch_id} '
+                            f'blocked={corner_blocked}/{len(backtrack_formation_ids)} '
+                            f'received={len(received)}/{len(backtrack_formation_ids)}'
+                        ) if substep_index == 0 else None
+
+                    # 6-7-2. Exit only after ALL Shepherds have entered the new
+                    # corridor. Anchor wall symmetry is NOT an exit condition.
+                    all_cleared = bool(backtrack_formation_ids) and (
+                        backtrack_formation_ids <= cleared_ids
+                    )
                     if substep_index == 0:
-                        if corridor_reacquired and corner_motion_ok:
+                        if all_cleared and received == backtrack_formation_ids:
                             backtrack_corner_exit_stable_count += 1
                         else:
                             backtrack_corner_exit_stable_count = 0
-
                         print(
-                            "[BacktrackCornerTurn] "
-                            f"branch={active_branch_id} corner_index={backtrack_corner_count} "
-                            f"gap_angle={target_gap_angle:.2f} yaw={anchor_yaw_deg:.2f} "
-                            f"aligned={corridor_reacquired} motion_ok={corner_motion_ok} "
-                            f"stable={backtrack_corner_exit_stable_count}/{BACKTRACK_CORNER_EXIT_STABLE_SCANS} "
-                            f"same_shepherds={len(backtrack_formation_ids)}"
+                            "[BacktrackCornerProgress] "
+                            f"branch={active_branch_id} turned={len(backtrack_corner_plan.turned_ids)} "
+                            f"cleared={len(cleared_ids)}/{len(backtrack_formation_ids)} "
+                            f"moved={corner_moved} blocked={corner_blocked} "
+                            f"stable={backtrack_corner_exit_stable_count}/{BACKTRACK_CORNER_EXIT_STABLE_SCANS}"
                         )
 
-                    # 6-7-4. 새로운 corridor 정렬이 안정적으로 확인되면 corner 통과 완료
-                    if backtrack_corner_exit_stable_count >= BACKTRACK_CORNER_EXIT_STABLE_SCANS:
-
-                        # 현재 Anchor heading을 새로운 Junction 복귀 방향으로 갱신
-                        backtrack_push_yaw_deg = anchor_yaw_deg
-                        backtrack_corner_exit_stable_count = 0
-
-                        # 새로운 corridor 기준으로 Parent Junction entrance detector 재학습
-                        reset_junction_entrance_detector(anchor_lidar)
-
-                        # Shepherd를 다시 모집하지 않고 동일 cohort로 Flow Backtracking 재개
-                        anchor_motion_mode = "FLOW_BACKTRACK"
-
-                        print(
-                            "[BacktrackCornerExit] "
-                            f"branch={active_branch_id} corner_index={backtrack_corner_count} "
-                            f"new_return_yaw={backtrack_push_yaw_deg:.2f} "
-                            f"same_shepherd_count={len(backtrack_formation_ids)} recruit=False"
+                    if (backtrack_corner_exit_stable_count
+                            >= BACKTRACK_CORNER_EXIT_STABLE_SCANS):
+                        received_rigid = relay_backtracking_shepherd_command(
+                            observation=corner_observation,
+                            robots_by_id=robots_by_id,
+                            seed_id=None,
+                            formation_ids=set(backtrack_formation_ids),
+                            branch_id=active_branch_id,
+                            command="SET_RIGID",
                         )
+                        if received_rigid == backtrack_formation_ids:
+                            shepherd_motion_mode = "RIGID"
+                            backtrack_push_yaw_deg = backtrack_corner_plan.new_yaw_deg
+                            backtrack_corner_exit_stable_count = 0
+                            backtrack_corner_plan = None
+                            reset_junction_entrance_detector(anchor_lidar)
+                            anchor_motion_mode = "FLOW_BACKTRACK"
+                            print(
+                                "[BacktrackCornerExit] "
+                                f"branch={active_branch_id} corner_index={backtrack_corner_count} "
+                                f"new_return_yaw={backtrack_push_yaw_deg:.2f} "
+                                f"same_shepherd_count={len(backtrack_formation_ids)} recruit=False"
+                            )
+                        else:
+                            stop_anchor(anchor)
 
 
             # =================================================
@@ -2598,6 +2807,7 @@ def main() -> None:
                     anchor_motion_mode in (
                         "PRESSURE_PUSH",
                         "FLOW_BACKTRACK",
+                        "BACKTRACK_CORNER_TURN",
                         "RETURN_JUNCTION_ENTRANCE",
                         "RETURN_CENTER_ESTIMATE",
                         "RETURN_CENTER_TRANSIT",

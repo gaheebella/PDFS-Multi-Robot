@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from dataclasses import dataclass, field
 
 import pygame
 
@@ -247,229 +248,164 @@ def follow_backtrack_corridor_with_comm_guard(
     dt: float,
     return_yaw_degrees: float | None = None,
 ) -> pygame.Vector2:
-    """Follow the REAR of the Shepherd cohort along its return heading.
+    """Follow the Shepherd cohort with local relative observations.
 
-    All follower selection and communication checks use Anchor-local observations.
-    A robot-to-robot BFS, rather than direct links to every Shepherd, checks the
-    captured multi-hop communication tree after tentative Anchor motion.
-    The heading is kept separate from the Anchor LiDAR's yaw frame.
+    Do not require the Anchor to be behind *every* Shepherd. Use the nearest
+    Shepherd ahead on the return axis for collision-limited forward tracking.
+    When no Shepherd is ahead and direct contact was lost, approach the nearest
+    Shepherd at a guarded low speed. Never move through a robot or wall.
     """
-    if return_yaw_degrees is None:
+    if return_yaw_degrees is None or dt <= 0.0:
         stop_anchor(anchor)
-        role_debug('anchor-rear-follow-hold', '[AnchorRearFollowHold] reason=NO_RETURN_YAW')
         return pygame.Vector2()
 
     observation = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
-    robots_by_id = {robot.robot_id: robot for robot in robots}
     local_by_id = dict(zip(observation.robot_ids, observation.relative_positions))
     local_vel_by_id = dict(zip(observation.robot_ids, observation.velocities))
-
-    # The return heading expressed in the actual Anchor/LiDAR local frame.
-    return_axis_local = world_offset_to_anchor_local(
-        anchor_local_to_world(pygame.Vector2(1, 0), return_yaw_degrees),
-        yaw_degrees,
-    )
-    lateral_axis_local = pygame.Vector2(-return_axis_local.y, return_axis_local.x)
+    robots_by_id = {robot.robot_id: robot for robot in robots}
     active_ids = {
         rid for rid in shepherd_ids
         if rid in local_by_id and rid in robots_by_id
         and robots_by_id[rid].role == 'SHEPHERD'
     }
-    if not active_ids:
+    if not active_ids or active_ids != shepherd_ids:
         stop_anchor(anchor)
-        role_debug('anchor-rear-follow-hold', '[AnchorRearFollowHold] reason=NO_SHEPHERD')
+        print(f'[AnchorCohortHold] reason=MISSING_SHEPHERDS observed={len(active_ids)}/{len(shepherd_ids)}')
         return pygame.Vector2()
 
-    # All active Shepherds must be ahead in the RETURN direction; this prevents
-    # the Anchor overtaking the rearmost Shepherd. No target world coordinates.
-    offsets = {rid: local_by_id[rid].dot(return_axis_local) for rid in active_ids}
-    rear_id = min(active_ids, key=lambda rid: offsets[rid])
-    rear_gap = offsets[rear_id]
-    target_gap = max(2.0 * environment.ROBOT_RADIUS, environment.GRID_SPACING)
-    gap_error = rear_gap - target_gap
+    return_axis = world_offset_to_anchor_local(
+        anchor_local_to_world(pygame.Vector2(1, 0), return_yaw_degrees),
+        yaw_degrees,
+    )
+    forward_offsets = {rid: local_by_id[rid].dot(return_axis) for rid in active_ids}
+    nearest_id = min(active_ids, key=lambda rid: local_by_id[rid].length_squared())
+    nearest_distance = local_by_id[nearest_id].length()
+    direct_before = {
+        rid for rid in active_ids
+        if local_by_id[rid].length() <= environment.COMM_RANGE
+    }
+    minimum_clearance = 2.0 * environment.ROBOT_RADIUS + 1e-3
+    desired_gap = max(minimum_clearance, environment.GRID_SPACING)
 
-    # 간격이 목표값과 같아도 Shepherd가 전진 중이면 같이 이동한다.
-    # 단, Anchor가 최후방 Shepherd보다 앞에 있으면 추종을 시작하지 않는다.
-    if rear_gap <= 0.0:
-        stop_anchor(anchor)
-        role_debug(
-            'anchor-rear-follow-hold',
-            f'[AnchorRearFollowHold] reason=ANCHOR_NOT_BEHIND '
-            f'rear={rear_id} gap={rear_gap:.2f}',
+    # A Shepherd behind the Anchor is not a reason to stop following a
+    # different Shepherd ahead. This was the ANCHOR_NOT_BEHIND deadlock.
+    ahead_ids = [rid for rid in active_ids if forward_offsets[rid] > 0.0]
+    if ahead_ids:
+        follow_id = min(ahead_ids, key=lambda rid: forward_offsets[rid])
+        gap = forward_offsets[follow_id]
+        follow_speed = max(0.0, local_vel_by_id[follow_id].dot(return_axis))
+        forward_speed = max(0.0, min(
+            ANCHOR_FORWARD_SPEED,
+            follow_speed + 1.5 * (gap - desired_gap),
+            follow_speed + (gap - minimum_clearance) / dt,
+        ))
+        left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
+        lateral_speed = max(
+            -ANCHOR_MAX_LATERAL_SPEED,
+            min(ANCHOR_MAX_LATERAL_SPEED,
+                ANCHOR_LATERAL_GAIN * (right_range - left_range)),
         )
-        return pygame.Vector2()
-
-    rear_speed = max(0.0, local_vel_by_id[rear_id].dot(return_axis_local))
-    forward_speed = max(
-        0.0,
-        min(ANCHOR_FORWARD_SPEED, rear_speed + 1.5 * gap_error),
-    )
-
-    # 이번 프레임에 최후방 Shepherd를 추월하거나 지나치게 접근하지 않도록
-    # 실제 이동 가능한 전진 속도에 상한을 둔다.
-    minimum_gap = 2.0 * environment.ROBOT_RADIUS
-    safe_speed_cap = rear_speed + (rear_gap - minimum_gap) / max(dt, environment.EPSILON)
-    forward_speed = min(forward_speed, max(0.0, safe_speed_cap))
-    
-    print(
-    "[AnchorFollowSpeedDebug] "
-    f"rear_speed={rear_speed:.3f} "
-    f"anchor_speed={forward_speed:.3f} "
-    f"anchor_max={ANCHOR_FORWARD_SPEED:.3f} "
-    f"gap={rear_gap:.3f} "
-    f"target={target_gap:.3f} "
-    f"gap_error={gap_error:.3f}"
-)
-
-    if forward_speed <= 0.0:
+        lateral_speed = max(-0.25 * forward_speed, min(0.25 * forward_speed, lateral_speed))
+        requested_velocity = return_axis * forward_speed + pygame.Vector2(0.0, lateral_speed)
+        mode = 'FOLLOW_AHEAD'
+    elif not direct_before and nearest_distance > minimum_clearance:
+        # Recovery is allowed only while disconnected; target is a measured
+        # relative vector to a Shepherd, not an absolute world position.
+        direction = local_by_id[nearest_id].normalize()
+        requested_velocity = direction * min(0.35 * ANCHOR_FORWARD_SPEED,
+                                             0.5 * (nearest_distance - minimum_clearance) / dt)
+        follow_id = nearest_id
+        mode = 'RECOVER_DIRECT_LINK'
+    else:
         stop_anchor(anchor)
-        role_debug(
-            'anchor-rear-follow-hold',
-            f'[AnchorRearFollowHold] reason=GAP_SAFETY '
-            f'rear={rear_id} gap={rear_gap:.2f} '
-            f'target={target_gap:.2f} rear_speed={rear_speed:.3f}',
-        )
+        print(f'[AnchorCohortHold] reason=NO_SAFE_FORWARD_OR_RECOVERY '
+              f'nearest={nearest_distance:.3f} direct={len(direct_before)}')
         return pygame.Vector2()
 
-    # LiDAR rays are still evaluated in yaw_degrees (the real sensor frame).
-    left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
-    lateral_error = right_range - left_range
-    lateral_speed = max(
-        -ANCHOR_MAX_LATERAL_SPEED,
-        min(ANCHOR_MAX_LATERAL_SPEED, ANCHOR_LATERAL_GAIN * lateral_error),
-    )
-    # Reduce sideways correction while near the rearmost Shepherd.
-    lateral_speed = max(-0.25 * forward_speed, min(0.25 * forward_speed, lateral_speed))
-    local_velocity = return_axis_local * forward_speed + pygame.Vector2(0, lateral_speed)
-
-    before_position = anchor.position.copy()
-    before_previous = anchor.previous_position.copy()
-    local_delta = integrate_anchor_local_command(anchor, local_velocity, yaw_degrees, dt)
-
-    actual_forward_delta = local_delta.dot(return_axis_local)
-
-    print(
-        "[AnchorActualMotionDebug] "
-        f"command_speed={forward_speed:.3f} "
-        f"expected_forward_delta={forward_speed * dt:.5f} "
-        f"actual_forward_delta={actual_forward_delta:.5f} "
-        f"actual_speed={actual_forward_delta / max(dt, environment.EPSILON):.3f} "
-        f"rear_speed={rear_speed:.3f} "
-        f"gap={rear_gap:.3f}"
-    )
-
-    # Multi-hop connectivity after the tentative motion. Communication graph
-    # uses Anchor-relative measurements, never global-map coordinates.
-    post_observation = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
-    post_local = dict(zip(post_observation.robot_ids, post_observation.relative_positions))
-    remaining = active_ids.intersection(post_local)
-
-    # 실제 이동 후에도 후방 최소 간격이 유지되는지 검사한다.
-    post_rear_gap = min(
-        (post_local[rid].dot(return_axis_local) for rid in remaining),
-        default=float('-inf'),
-    )
-    if post_rear_gap < minimum_gap - 1e-6:
-        anchor.position.update(before_position)
-        anchor.previous_position.update(before_previous)
+    if requested_velocity.length_squared() <= 1e-12:
         stop_anchor(anchor)
-        role_debug(
-            'anchor-rear-follow-hold',
-            f'[AnchorRearFollowHold] reason=POST_GAP_SAFETY '
-            f'gap={rear_gap:.3f}->{post_rear_gap:.3f} min={minimum_gap:.3f}',
-        )
         return pygame.Vector2()
 
-    reached = set()
-    frontier = deque(
-        rid for rid in remaining
+    # Check clearance from ALL nearby robots, not just the rearmost Shepherd.
+    # The physics engine may use robot world positions for collision checks;
+    # the controller chooses motion using only Anchor-local observations.
+    def collision_free_at_local_delta(delta: pygame.Vector2) -> bool:
+        for rid, pos in local_by_id.items():
+            if rid == observation.lidar_robot_id or rid not in robots_by_id:
+                continue
+            separation = (pos - delta).length()
+            limit = anchor.radius + robots_by_id[rid].radius
+            if separation < limit - 1e-5 and separation < pos.length() - 1e-7:
+                return False
+        return True
+
+    full_delta = requested_velocity * dt
+    safe_fraction = 1.0
+    if not collision_free_at_local_delta(full_delta):
+        lo, hi = 0.0, 1.0
+        for _ in range(15):
+            mid = (lo + hi) * 0.5
+            if collision_free_at_local_delta(full_delta * mid):
+                lo = mid
+            else:
+                hi = mid
+        safe_fraction = lo
+    if safe_fraction < 1e-4:
+        stop_anchor(anchor)
+        print(f'[AnchorCohortHold] reason=ROBOT_CLEARANCE mode={mode} follow={follow_id}')
+        return pygame.Vector2()
+
+    prev_pos = anchor.position.copy()
+    prev_previous = anchor.previous_position.copy()
+    local_delta = integrate_anchor_local_command(
+        anchor, requested_velocity * safe_fraction, yaw_degrees, dt,
+    )
+    post_obs = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+    post_local = dict(zip(post_obs.robot_ids, post_obs.relative_positions))
+    present = active_ids & set(post_local)
+    direct_after = {
+        rid for rid in present
         if post_local[rid].length() <= environment.COMM_RANGE
-    )
-    reached.update(frontier)
+    }
+    reached = set(direct_after)
+    frontier = deque(direct_after)
     while frontier:
         rid = frontier.popleft()
-        for other in remaining - reached:
+        for other in present - reached:
             if (post_local[other] - post_local[rid]).length() <= environment.COMM_RANGE:
                 reached.add(other)
                 frontier.append(other)
 
-    # Anchor와 직접 통신 가능한 Shepherd 확인
-    direct_ids = [
-        rid for rid in remaining
-        if post_local[rid].length() <= environment.COMM_RANGE
-    ]
-
-    # Anchor와 가장 가까운 Shepherd까지의 거리
-    nearest_distance = min(
-        (post_local[rid].length() for rid in remaining),
-        default=float("inf"),
-    )
-
-    print(
-        "[AnchorRearFollowConnectivityDebug] "
-        f"observed={len(remaining)}/{len(active_ids)} "
-        f"direct_ids={sorted(direct_ids)} "
-        f"nearest_distance={nearest_distance:.3f} "
-        f"comm_range={environment.COMM_RANGE:.3f} "
-        f"reachable={len(reached)}/{len(active_ids)} "
-        f"rear_id={rear_id} "
-        f"rear_gap={rear_gap:.3f}"
-    )
-
-
-
-    
-    # If contact was already lost, do not block a safe attempt to regain it.
-    # Use only locally observed relative distances; never disable the guard
-    # for an already connected cohort.
-    before_nearest = min(
-        (local_by_id[rid].length() for rid in active_ids),
-        default=float("inf"),
-    )
-    post_nearest = min(
-        (post_local[rid].length() for rid in remaining),
-        default=float("inf"),
-    )
-    before_has_direct = before_nearest <= environment.COMM_RANGE
-    recovery_step = (
-        not before_has_direct
-        and bool(remaining)
-        and post_nearest < before_nearest - 1e-7
-        and local_delta.length_squared() > 1e-12
-    )
-    connectivity_ok = bool(remaining) and reached == active_ids
-
-    if not connectivity_ok and not recovery_step:
-        anchor.position.update(before_position)
-        anchor.previous_position.update(before_previous)
+    nearest_after = min((post_local[rid].length() for rid in present), default=float('inf'))
+    # Protect a previously connected communication tree. If it is already
+    # incomplete, permit only a motion that improves the nearest distance.
+    connected_after = reached == active_ids
+    before_reached = set(direct_before)
+    before_frontier = deque(direct_before)
+    while before_frontier:
+        rid = before_frontier.popleft()
+        for other in active_ids - before_reached:
+            if (local_by_id[other] - local_by_id[rid]).length() <= environment.COMM_RANGE:
+                before_reached.add(other)
+                before_frontier.append(other)
+    connected_before = before_reached == active_ids
+    approach_ok = nearest_after < nearest_distance - 1e-7
+    if not connected_after and (connected_before or not approach_ok):
+        anchor.position.update(prev_pos)
+        anchor.previous_position.update(prev_previous)
         stop_anchor(anchor)
-        role_debug(
-            'anchor-rear-follow-hold',
-            f'[AnchorRearFollowHold] reason=CONNECTIVITY_NOT_RECOVERING '
-            f'connected={len(reached)}/{len(active_ids)} '
-            f'nearest={before_nearest:.3f}->{post_nearest:.3f}',
-        )
+        print(f'[AnchorCohortHold] reason=COMM_GUARD mode={mode} '
+              f'direct={len(direct_before)}->{len(direct_after)} '
+              f'reachable={len(reached)}/{len(active_ids)} '
+              f'nearest={nearest_distance:.3f}->{nearest_after:.3f}')
         return pygame.Vector2()
 
-    if recovery_step:
-        role_debug(
-            'anchor-rear-follow-recovery',
-            f'[AnchorRearFollowRecovery] '
-            f'nearest={before_nearest:.3f}->{post_nearest:.3f} '
-            f'comm_range={environment.COMM_RANGE:.3f} '
-            f'actual_delta={local_delta.length():.4f} '
-            f'connected={len(reached)}/{len(active_ids)}',
-        )
-
-    role_debug(
-        'anchor-rear-follow',
-        f'[AnchorRearFollow] rear={rear_id} gap={rear_gap:.2f} '
-        f'target={target_gap:.2f} speed={forward_speed:.2f} '
-        f'return_yaw={return_yaw_degrees:.2f} actual_delta={local_delta.length():.4f} '
-        f'connected={len(reached)}/{len(active_ids)}',
-    )
+    print(f'[AnchorCohortFollow] mode={mode} follow={follow_id} '
+          f'direct={len(direct_before)}->{len(direct_after)} '
+          f'reachable={len(reached)}/{len(active_ids)} '
+          f'nearest={nearest_distance:.3f}->{nearest_after:.3f} '
+          f'delta={local_delta.length():.4f}')
     return local_delta
-
 
 
 # Anchor가 특정 로봇 그룹 전체에 직접 명령을 전달할 수 있는 통신 범위 내에 있는지 확인한다.
@@ -793,6 +729,104 @@ def trim_backtracking_shepherds_to_corridor(
 
     # 계속 사용할 Shepherd와 NORMAL로 해제한 Shepherd ID를 각각 반환
     return kept_ids, released_ids
+
+
+# ---------------------------------------------------------
+# Shared corner gate in a frozen Anchor-local frame.
+# All decisions use LiDAR, relative observations and local odometry,
+# never a global map position or a robot-specific target point.
+# This is a first-pass centerline approximation for corridor corners.
+# ---------------------------------------------------------
+@dataclass
+class BacktrackCornerPlan:
+    entry_yaw_deg: float
+    old_yaw_deg: float
+    new_yaw_deg: float
+    old_axis: pygame.Vector2
+    new_axis: pygame.Vector2
+    gate_local: pygame.Vector2
+    width: float
+    anchor_displacement_local: pygame.Vector2 = field(default_factory=pygame.Vector2)
+    turned_ids: set[int] = field(default_factory=set)
+    turn_start_new_progress: dict[int, float] = field(default_factory=dict)
+    cleared_ids: set[int] = field(default_factory=set)
+
+
+def create_backtrack_corner_plan(
+    scan: LidarScan,
+    anchor_yaw_deg: float,
+    old_return_yaw_deg: float,
+    turn_angle_deg: float,
+    width: float,
+    robot_radius: float,
+) -> BacktrackCornerPlan:
+    """Anchor decides one shared corner reference; no robot waypoints."""
+    old_axis = pygame.Vector2(1, 0).rotate(old_return_yaw_deg - anchor_yaw_deg)
+    new_yaw_deg = normalize_angle(anchor_yaw_deg + turn_angle_deg)
+    new_axis = pygame.Vector2(1, 0).rotate(new_yaw_deg - anchor_yaw_deg)
+    # Range toward previous return heading, in the current LiDAR frame.
+    front_distance = lidar_range_at_local_angle(
+        scan, normalize_angle(old_return_yaw_deg - anchor_yaw_deg)
+    )
+    # Estimated intersection between corridor centerlines. This is a
+    # heuristic, NOT yet a measured corner-center estimate.
+    gate_distance = max(0.0, front_distance - 0.5 * width - robot_radius)
+    return BacktrackCornerPlan(
+        entry_yaw_deg=anchor_yaw_deg,
+        old_yaw_deg=old_return_yaw_deg,
+        new_yaw_deg=new_yaw_deg,
+        old_axis=old_axis.normalize(),
+        new_axis=new_axis.normalize(),
+        gate_local=old_axis.normalize() * gate_distance,
+        width=width,
+    )
+
+
+def advance_backtrack_corner_plan(
+    plan: BacktrackCornerPlan,
+    anchor_delta_current_local: pygame.Vector2,
+    current_anchor_yaw_deg: float,
+) -> None:
+    """Integrate measured Anchor-local displacement in the frozen entry frame."""
+    plan.anchor_displacement_local += anchor_delta_current_local.rotate(
+        current_anchor_yaw_deg - plan.entry_yaw_deg
+    )
+
+
+def backtrack_corner_shepherd_directions(
+    plan: BacktrackCornerPlan,
+    observation: LocalObservation,
+    current_anchor_yaw_deg: float,
+    shepherd_ids: set[int],
+    robot_radius: float,
+) -> tuple[dict[int, float], set[int]]:
+    """Anchor issues old/new heading per ID; no individual destination point."""
+    local_positions = dict(zip(observation.robot_ids, observation.relative_positions))
+    directions: dict[int, float] = {}
+    visible_ids = set(local_positions) & shepherd_ids
+    for rid in visible_ids:
+        # Current Anchor-relative observation -> frozen corner-entry frame.
+        robot_in_entry = (
+            plan.anchor_displacement_local
+            + local_positions[rid].rotate(current_anchor_yaw_deg - plan.entry_yaw_deg)
+        )
+        from_gate = robot_in_entry - plan.gate_local
+        old_progress = from_gate.dot(plan.old_axis)
+        new_progress = from_gate.dot(plan.new_axis)
+        if old_progress >= 0.0 and rid not in plan.turned_ids:
+            plan.turned_ids.add(rid)
+            plan.turn_start_new_progress[rid] = new_progress
+        if rid in plan.turned_ids:
+            directions[rid] = plan.new_yaw_deg
+            # A robot is clear only once it has moved sufficiently into
+            # the next corridor, not just started turning.
+            # Require actual forward progress since this robot switched.
+            if (new_progress - plan.turn_start_new_progress[rid]
+                    >= max(3.0 * robot_radius, 0.4 * plan.width)):
+                plan.cleared_ids.add(rid)
+        else:
+            directions[rid] = plan.old_yaw_deg
+    return directions, set(plan.cleared_ids)
 
 
 # “코너인가 + 어느 방향으로 꺾어야 하는가”를 판단해서 각도를 반환하는 함수 (직접 앵커를 움직이는 함수는 아님)

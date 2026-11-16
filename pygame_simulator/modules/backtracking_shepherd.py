@@ -78,61 +78,8 @@ def get_anchor_nearby_backtracking_normals(
     return nearby_ids
 
 
-
-def find_dynamic_recruitment_candidates(
-    observation: LocalObservation,
-    robots_by_id: dict[int, environment.Robot],
-    active_shepherd_ids: set[int],
-) -> list[int]:
-
-    # Anchor 주변 NORMAL 후보 탐색
-    nearby_ids = get_anchor_nearby_backtracking_normals(
-        observation,
-        robots_by_id,
-    )
-
-    # Anchor 기준 로봇별 상대 위치
-    positions = dict(zip(
-        observation.robot_ids,
-        observation.relative_positions,
-    ))
-
-    candidates = []
-
-    for robot_id in nearby_ids:
-
-        # 기존 Shepherd 제외
-        if robot_id in active_shepherd_ids:
-            continue
-
-        candidate_pos = positions.get(robot_id)
-
-        if candidate_pos is None:
-            continue
-
-        # 기존 Shepherd와 통신 거리 이내인지 확인
-        for shepherd_id in active_shepherd_ids:
-
-            shepherd_pos = positions.get(shepherd_id)
-
-            if shepherd_pos is None:
-                continue
-
-            distance = (
-                candidate_pos - shepherd_pos
-            ).length()
-
-            if distance <= environment.COMM_RANGE:
-                candidates.append(robot_id)
-                break
-
-    return sorted(candidates)
-
-
-
-
 # =========================================================
-# Backtracking Shepherd - Anchor-rooted 모집
+# Backtracking Shepherd - Seed 선택
 #
 # VISITED Marker 또는 Dead-end 감지 후 Backtracking Shepherd를 형성하기 위해
 # Anchor 바로 뒤쪽에 있는 NORMAL 로봇 중 seed 1대를 선택한다.
@@ -159,94 +106,153 @@ def find_dynamic_recruitment_candidates(
 #
 # 모든 위치 판단은 Anchor-relative local position을 사용한다.
 # =========================================================
-def collect_backtracking_anchor_adaptive_hop(
+def find_backtracking_seed(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
-    corridor_width: float,
-    policy: str = "INVERSE",
-    fixed_k: int = 2,
-    max_k: int = 3,
-) -> tuple[set[int], list[set[int]], int, float]:
-    """Anchor Root(Hop 0)에서 후방 NORMAL을 Adaptive k-Hop BFS로 모집.
+) -> int | None:
 
-    밀도 임계값은 잠정 실험 가설: 직접 통신 가능한 NORMAL 수가
-    통로 폭에서 유도한 required_count 미만/2배 이상인지 비교.
-    반환: (cohort_ids, [빈 Hop0, Hop1, ...], selected_k, density).
-    """
-    if max_k < 1:
-        raise ValueError("max_k must be >= 1")
-    positions = dict(zip(observation.robot_ids, observation.relative_positions))
-    eligible = {
-        rid: pos for rid, pos in positions.items()
-        if rid != observation.lidar_robot_id
-        and rid in robots_by_id
-        and robots_by_id[rid].role == "NORMAL"
-        and pos.x < -environment.ROBOT_RADIUS
-    }
-    direct = {
-        rid for rid, pos in eligible.items()
-        if pos.length() <= environment.COMM_RANGE
-    }
-    # Anchor 뒤쪽 반원 영역 기준 관측 밀도: 시험용 단순 근사.
-    area = 0.5 * math.pi * environment.COMM_RANGE ** 2
-    density = len(direct) / area if area > 0 else 0.0
-    required_count = required_backtracking_crowd_count(corridor_width)
-    low_density = required_count / area if area > 0 else 0.0
-    high_density = 2 * required_count / area if area > 0 else 0.0
-    if policy == "FIXED":
-        selected_k = fixed_k
-    elif policy == "INVERSE":
-        selected_k = 3 if density < low_density else (1 if density >= high_density else 2)
-    elif policy == "PROPORTIONAL":
-        selected_k = 1 if density < low_density else (3 if density >= high_density else 2)
-    else:
-        raise ValueError(f"Unknown Adaptive Hop policy: {policy}")
-    selected_k = min(max(1, selected_k), max_k)
+    candidates: list[tuple[float, int]] = []
 
-    # Layer 0은 Anchor 자체이므로 NORMAL ID가 없다.
-    layers: list[set[int]] = [set()]
-    visited = set()
-    frontier = set(direct)
-    for depth in range(1, selected_k + 1):
-        layer = frontier - visited
-        layers.append(layer)
-        visited.update(layer)
-        frontier = {
-            rid for rid, pos in eligible.items()
-            if rid not in visited and any(
-                (pos - eligible[src]).length() <= environment.COMM_RANGE
-                for src in layer
-            )
-        }
+    for robot_id, local_position in zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ):
+        # Anchor 자신 제외
+        if robot_id == observation.lidar_robot_id:
+            continue
+        robot = robots_by_id[robot_id]
 
-    print(
-        "[AnchorAdaptiveHop] "
-        f"policy={policy} density={density:.6f} "
-        f"low_threshold={low_density:.6f} high_threshold={high_density:.6f} "
-        f"required_count={required_count} selected_k={selected_k} "
-        f"hop_counts={[len(layer) for layer in layers]} total={len(visited)}"
-    )
-    return visited, layers, selected_k, density
+        # NORMAL만 seed 후보
+        if robot.role != "NORMAL":
+            continue
+
+        # Anchor 진행방향 기준 뒤쪽 로봇만 선택
+        if local_position.x >= -environment.ROBOT_RADIUS:
+            continue
+
+        distance = local_position.length()
+
+        # Anchor와 직접 통신 가능한 범위만 선택
+        if distance > environment.COMM_RANGE:
+            continue
+
+        candidates.append((distance, robot_id))
+
+    if not candidates:
+        return None
+
+    # Anchor와 직접 통신 가능한 NORMAL 중 가장 가까운 로봇을
+    # Backtracking seed로 선택
+    candidates.sort()
+    return candidates[0][1]
 
 
-def get_anchor_rooted_backtracking_candidates(
+# =========================================================
+# Backtracking Shepherd - Hop 0~2 Multi-hop Cohort 모집
+#
+# find_backtracking_seed()에서 선택한 NORMAL 1대를 Hop 0 seed로 사용하고,
+# Anchor 진행방향 뒤쪽의 NORMAL 로봇들을 대상으로 robot-to-robot COMM_RANGE 기반 Hop 1~2 cohort를 구성한다.
+#
+# Hop 0 = find_backtracking_seed()에서 선택된 seed 1대
+# Hop 1 = Hop 0 seed와 COMM_RANGE 이내에서 직접 통신 가능한 NORMAL
+# Hop 2 = Hop 1 로봇과 COMM_RANGE 이내에서 직접 통신 가능하며 Hop 0/1에 포함되지 않은 추가 NORMAL
+#
+# 최종적으로 Hop 0 ∪ Hop 1 ∪ Hop 2를 Backtracking Shepherd 후보 cohort_ids로 반환한다.
+# 모든 공간 판단은 Anchor-relative local position과 robot-to-robot relative distance만 사용한다.
+#
+# 흐름:
+# Hop 0 seed → 뒤쪽 NORMAL 후보 추출 → Hop 1 모집 → Hop 2 모집 → 전체 cohort 반환
+# =========================================================
+def collect_backtracking_seed_one_two_hop(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
+    seed_id: int | None,
 ) -> tuple[set[int], list[set[int]]]:
-    """Backward-compatible fixed 2-Hop Anchor-rooted wrapper."""
-    ids, layers, _, _ = collect_backtracking_anchor_adaptive_hop(
-        observation, robots_by_id, KNOWN_CORRIDOR_WIDTH,
-        policy="FIXED", fixed_k=2, max_k=2,
-    )
-    return ids, layers
+
+    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
+    }
+
+    # find_backtracking_seed()에서 선택된 Hop 0 seed의 local 위치 확인
+    seed_position = local_position_by_id.get(seed_id)
+    if seed_position is None:
+        return set(), [set(), set(), set()]
+
+    # Hop 0 seed는 반드시 NORMAL이어야 함
+    seed_robot = robots_by_id[seed_id]
+    if seed_robot.role != "NORMAL":
+        return set(), [set(), set(), set()]
+
+    # Anchor 뒤쪽에 위치한 NORMAL만 multi-hop 모집 대상으로 사용 (로봇 ID, 로봇의 2차원 상대위치(Anchor 기준 상대좌표))
+    eligible: dict[int, pygame.Vector2] = {}
+
+    for robot_id, local_position in local_position_by_id.items():
+        if robot_id == observation.lidar_robot_id:  # Anchor 자신 제외
+            continue
+
+        robot = robots_by_id[robot_id]
+        if robot.role != "NORMAL":  # NORMAL만 모집
+            continue
+
+        if local_position.x >= -environment.ROBOT_RADIUS:  # Anchor 진행방향 뒤쪽만 모집
+            continue
+
+        eligible[robot_id] = local_position
+
+    # seed가 현재 모집 가능 영역에 없으면 cohort 형성 실패
+    if seed_id not in eligible:
+        return set(), [set(), set(), set()]
+
+    # Hop 0 = find_backtracking_seed()에서 선택된 NORMAL seed 1대
+    seed_layer = {seed_id}
+
+    # Hop 1 = Hop 0 seed와 robot-to-robot COMM_RANGE 이내에서 직접 통신 가능한 NORMAL
+    one_hop: set[int] = set()
+
+    for candidate_id, candidate_position in eligible.items():
+        if candidate_id == seed_id:
+            continue
+
+        # "seed와 candidate 사이 거리가 COMM_RANGE 이하인가?"
+        if (candidate_position - seed_position).length() <= environment.COMM_RANGE:
+            one_hop.add(candidate_id)
 
 
-def collect_backtracking_anchor_one_two_hop(
-    observation: LocalObservation,
-    robots_by_id: dict[int, environment.Robot],
-) -> tuple[set[int], list[set[int]]]:
-    """Backward-compatible fixed 2-Hop Anchor-rooted wrapper."""
-    return get_anchor_rooted_backtracking_candidates(observation, robots_by_id)
+    # seed/Hop1 제외한 나머지 eligible 로봇
+    # → 각 Hop1 로봇과 거리 계산
+    # → COMM_RANGE 이내면
+    # → Hop2
+
+    # Hop 2 = Hop 1과 직접 통신 가능하며 Hop 0/1에 아직 포함되지 않은 추가 NORMAL
+    two_hop: set[int] = set()
+
+    # 각 Hop 1 로봇을 통신거리 검사 기준점으로 사용 (source_position 이 hop1 로봇의 상대위치)
+    for source_id in one_hop:
+        source_position = eligible[source_id]
+
+        # eligible.items()에는 이미 앞 단계에서 걸러진 “Anchor 뒤쪽의 NORMAL 로봇들”이 들어있음
+        # Anchor 뒤쪽의 eligible NORMAL 전체를 Hop 2 후보로 다시 검사
+        for candidate_id, candidate_position in eligible.items():
+            # 이미 seed(hop 0)이거나 hop1에 이미 들어간 로봇은 제외 
+            # -> 남는건 Anchor 뒤쪽 NORMAL 중에서 아직 Hop 0도 아니고 Hop 1도 아닌 로봇들
+            if candidate_id == seed_id or candidate_id in one_hop:
+                continue
+
+            # candidate_position = 현재 검사 중인 Hop 2 후보 로봇의 Anchor-relative 위치
+            # source_position = 현재 기준이 되는 Hop 1 로봇의 Anchor-relative 위치  
+            relative_position = candidate_position - source_position
+
+            # 현재 Hop 1 로봇과 통신거리 이내인 로봇만 Hop 2에 추가
+            if relative_position.length() <= environment.COMM_RANGE:
+                two_hop.add(candidate_id)
+
+    # Hop 0~2의 합집합을 최종 Backtracking Shepherd 후보 cohort로 구성
+    cohort_ids = seed_layer | one_hop | two_hop
+
+    # 전체 cohort와 Hop별 robot ID 집합을 함께 반환
+    return cohort_ids, [seed_layer, one_hop, two_hop]
 
 
 # =========================================================
@@ -286,33 +292,50 @@ def required_backtracking_crowd_count(corridor_width: float) -> int:
 # Hop 0~2로 모집된 cohort에서 seed를 반드시 포함하고,
 # seed와 가까운 순서로 required_count만큼 최종 Backtracking Shepherd를 선택한다.
 # =========================================================
-def select_backtracking_anchor_formation_cohort(
+def select_backtracking_formation_cohort(
     observation: LocalObservation,
     cohort_ids: set[int],
+    seed_id: int,
     required_count: int,
 ) -> set[int]:
-    """선택된 집합 내부에 Anchor-rooted 통신 경로가 남도록 BFS prefix 선택."""
-    positions = dict(zip(observation.robot_ids, observation.relative_positions))
-    pending = set(cohort_ids) & set(positions)
-    selected: set[int] = set()
-    frontier = [rid for rid in pending if positions[rid].length() <= environment.COMM_RANGE]
-    frontier.sort(key=lambda rid: (positions[rid].length(), rid))
-    while frontier and len(selected) < required_count:
-        rid = frontier.pop(0)
-        if rid in selected:
-            continue
-        selected.add(rid)
-        pending.discard(rid)
-        neighbors = sorted(
-            (other for other in pending if
-             (positions[other] - positions[rid]).length() <= environment.COMM_RANGE),
-            key=lambda other: ((positions[other] - positions[rid]).length(), other),
-        )
-        for other in neighbors:
-            if other not in frontier:
-                frontier.append(other)
-    return selected
 
+    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position
+        in zip(observation.robot_ids, observation.relative_positions)
+    }
+
+    # seed가 모집된 cohort 또는 현재 observation에 없으면 선택 실패
+    if seed_id not in cohort_ids or seed_id not in local_position_by_id:
+        return set()
+
+    # Hop 0 seed의 Anchor-relative local 위치
+    seed_position = local_position_by_id[seed_id]
+
+    # 전체 Hop 0~2 cohort에서 seed를 제외한 선택 후보 구성
+    other_candidates = [
+        robot_id
+        for robot_id in cohort_ids
+        if robot_id != seed_id and robot_id in local_position_by_id
+    ]
+
+    # 절대 위치가 아닌 seed와 각 후보 사이의 상대거리 기준으로 가까운 순서 정렬
+    other_candidates.sort(
+        key=lambda robot_id:
+        (local_position_by_id[robot_id] - seed_position).length()
+    )
+
+    # Hop 0 seed는 최종 Shepherd formation에 반드시 포함
+    selected = {seed_id}
+
+    # required_count를 맞추기 위해 seed 외에 추가로 필요한 로봇 수 계산
+    remaining_count = max(0, required_count - 1)
+
+    # seed와 가까운 후보부터 필요한 수만큼 최종 Shepherd로 선택
+    selected.update(other_candidates[:remaining_count])
+
+    return selected
 
 
 # =========================================================
@@ -324,65 +347,162 @@ def select_backtracking_anchor_formation_cohort(
 def relay_backtracking_shepherd_command(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
+    seed_id: int | None,
     formation_ids: set[int],
     branch_id: str,
     command: str,
     left_wall_range: float | None = None,
     right_wall_range: float | None = None,
+    turn_yaw_by_id: dict[int, float] | None = None,
 ) -> set[int]:
-    """Anchor로부터 1-Hop 전송, 수신한 로봇으로부터 2-Hop 이상 중계.
 
-    모집은 최대 2-Hop이며, 전파는 형성된 cohort 내부 연결을 검증함.
-    """
-    positions = dict(zip(observation.robot_ids, observation.relative_positions))
-    reachable = set(formation_ids) & set(positions) & set(robots_by_id)
-    # 통신 그래프의 root는 Anchor(상대 좌표 원점)
-    received = {
-        rid for rid in reachable
-        if positions[rid].length() <= environment.COMM_RANGE
+    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
+    local_position_by_id = {
+        robot_id: local_position
+        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
     }
-    frontier = set(received)
+
+    if seed_id is None:
+        # Anchor에서 직접 통신 가능한 Formation 로봇들에게 최초 전달
+        received = {
+            robot_id
+            for robot_id in formation_ids
+            if robot_id in local_position_by_id
+            and local_position_by_id[robot_id].length()
+            <= environment.COMM_RANGE
+        }
+
+        frontier = set(received)
+
+    else:
+        # 기존 NORMAL Seed 기반 전파 방식 유지
+        if seed_id not in formation_ids or seed_id not in local_position_by_id:
+            return set()
+        
+        received = {seed_id}
+        frontier = {seed_id}
+
+    # formation 내부에서 robot-to-robot COMM_RANGE를 따라 명령을 multi-hop 전파
     while frontier:
         next_frontier: set[int] = set()
-        for sender_id in frontier:
-            for rid in reachable - received:
-                if (positions[rid] - positions[sender_id]).length() <= environment.COMM_RANGE:
-                    next_frontier.add(rid)
-        received.update(next_frontier)
+
+        for source_id in frontier:
+            source_position = local_position_by_id.get(source_id)
+            if source_position is None:
+                continue
+
+            for candidate_id in formation_ids:
+                # 이미 명령을 받은 Shepherd는 중복 relay 대상에서 제외
+                if candidate_id in received:
+                    continue
+
+                # 통신 거리 검사
+                candidate_position = local_position_by_id.get(candidate_id)
+                if candidate_position is None:
+                    continue
+
+                # 현재 송신 Shepherd와 직접 통신 가능하면 다음 relay 수신자로 추가
+                if (candidate_position - source_position).length() <= environment.COMM_RANGE:
+                    received.add(candidate_id)
+                    next_frontier.add(candidate_id)
+
+        # 이번 Hop에서 새로 수신한 Shepherd들이 다음 Hop의 송신자가 됨
         frontier = next_frontier
-    for rid in sorted(received):
-        robot = robots_by_id[rid]
+
+    # 이동 모드 전환은 그룹 전체에 명령이 전달될 수 있을 때만 원자적으로 적용한다.
+    # 일부만 변경하면 RIGID/FLEXIBLE 로봇이 혼재하므로 아무에게도 적용하지 않는다.
+    if command in ("SET_RIGID", "SET_FLEXIBLE", "SET_TURN_DIRECTIONS") and (
+        received != formation_ids
+        or any(
+            robots_by_id[rid].role != "SHEPHERD"
+            or robots_by_id[rid].role_branch != branch_id
+            or getattr(robots_by_id[rid], "shepherd_mode", None) != "PUSH"
+            for rid in formation_ids
+        )
+    ):
+        print(
+            "[ShepherdMotionCommandPending] "
+            f"branch={branch_id} command={command} "
+            f"missing={sorted(formation_ids - received)}"
+        )
+        return received
+
+    if command == "SET_TURN_DIRECTIONS" and (
+        turn_yaw_by_id is None or set(turn_yaw_by_id) != formation_ids
+        or any(not math.isfinite(yaw) for yaw in turn_yaw_by_id.values())
+        or any(getattr(robots_by_id[rid], "shepherd_motion_mode", None) != "FLEXIBLE"
+               for rid in formation_ids)
+    ):
+        print(f"[ShepherdTurnCommandPending] branch={branch_id} reason=INVALID_PAYLOAD_OR_MODE")
+        return set()
+
+    # 실제로 relay 명령을 수신한 Shepherd들에게 command 적용
+    for robot_id in received:
+        robot = robots_by_id[robot_id]
+
         if command == "FORM":
+            # Backtracking Shepherd로 전환하고 formation 형성 단계 시작
             robot.role = "SHEPHERD"
             robot.role_branch = branch_id
             robot.shepherd_mode = "FORM"
+            robot.shepherd_motion_mode = None
+            robot.shepherd_turn_yaw_deg = None
             robot.role_frozen = False
             robot.role_frozen_position = None
+
+            # formation 유지에 사용할 좌/우 wall range 저장
             if left_wall_range is not None:
                 robot.shepherd_left_wall_range = float(left_wall_range)
             if right_wall_range is not None:
                 robot.shepherd_right_wall_range = float(right_wall_range)
+
+            # 기존 NORMAL의 motion state 제거
             robot.velocity.update(0.0, 0.0)
             robot.acceleration.update(0.0, 0.0)
             robot.filtered_acceleration.update(0.0, 0.0)
             robot.commanded_velocity.update(0.0, 0.0)
             robot.observed_velocity.update(0.0, 0.0)
+
         elif command == "PUSH":
+            # formation 완료 후 Junction 방향 Pressure Push 단계로 전환
             robot.shepherd_mode = "PUSH"
+            robot.shepherd_motion_mode = "RIGID"
+            robot.shepherd_turn_yaw_deg = None
             robot.role_frozen = False
             robot.role_frozen_position = None
+
+        elif command == "SET_FLEXIBLE":
+            if (robot.role == "SHEPHERD"
+                    and robot.role_branch == branch_id
+                    and robot.shepherd_mode == "PUSH"):
+                robot.shepherd_motion_mode = "FLEXIBLE"
+
+        elif command == "SET_TURN_DIRECTIONS":
+            # Anchor-selected heading; robot does not autonomously choose old/new segment.
+            robot.shepherd_turn_yaw_deg = float(turn_yaw_by_id[robot_id])
+
+        elif command == "SET_RIGID":
+            if (robot.role == "SHEPHERD"
+                    and robot.role_branch == branch_id
+                    and robot.shepherd_mode == "PUSH"):
+                # 이 시점의 실제 로봇 위치를 유지한다. 기존 대형 복원은 하지 않는다.
+                robot.shepherd_motion_mode = "RIGID"
+                robot.shepherd_turn_yaw_deg = None
+
         elif command == "RELEASE":
+            # Backtracking 종료 후 Shepherd 역할을 해제하고 NORMAL로 복귀
             release_robot_to_normal(robot)
-        else:
-            raise ValueError(f"Unknown Shepherd command: {command}")
+
+    # 명령을 실제로 수신한 formation robot 수와 ID 출력
     print(
         "[ShepherdRelay] "
-        f"branch={branch_id} root=ANCHOR command={command} "
+        f"branch={branch_id} seed={seed_id} command={command} "
         f"received={len(received)}/{len(formation_ids)} "
         f"ids={sorted(received)}"
     )
-    return received
 
+    # 실제로 relay 명령을 수신한 robot ID 반환
+    return received
 
 
 # =========================================================
@@ -396,32 +516,52 @@ def start_backtracking_shepherd_formation(
     observation: LocalObservation,
     formation_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
+    seed_id: int | None,
     branch_id: str,
     event_valid: bool,
 ) -> bool:
-    """Anchor-root FORM relay: 전체 수신 확인 후 FORM 성공 처리."""
+
+    # VISITED Marker / Dead-end 등 유효한 탐색 종료 이벤트가 아니면 Backtracking 시작 거부
     if not event_valid:
-        print("[BacktrackingFormationRejected] reason=NO_VALID_TERMINAL_EVENT")
+        print(
+            "[BacktrackingFormationRejected] "
+            "reason=NO_VALID_TERMINAL_EVENT"
+        )
         return False
-    received = relay_backtracking_shepherd_command(
-        observation, robots_by_id, formation_ids, branch_id, command="FORM"
+
+    # Hop 0 seed에서 formation 전체로 FORM 명령을 multi-hop relay
+    received_ids = relay_backtracking_shepherd_command(
+        observation,
+        robots_by_id,
+        seed_id,
+        formation_ids,
+        branch_id,
+        command="FORM",
     )
-    if received != formation_ids:
+
+    # 선택된 formation의 모든 로봇이 FORM 명령을 수신했는지 확인
+    all_received = (received_ids == formation_ids)
+
+    # 한 대라도 FORM 명령을 받지 못했다면 formation 시작 실패
+    if not all_received:
         print(
             "[BacktrackingFormationRelayIncomplete] "
-            f"branch={branch_id} root=ANCHOR "
-            f"received={len(received)} required={len(formation_ids)}"
+            f"branch={branch_id} "
+            f"received={len(received_ids)} "
+            f"required={len(formation_ids)}"
         )
-        # 일부 로봇만 FORM으로 남지 않도록 원복
-        release_shepherd_group(received, robots_by_id)
         return False
+
+    # formation 전체에 FORM 명령 전달이 완료되었음을 기록
     print(
         "[BacktrackingFormationBroadcast] "
-        f"branch={branch_id} root=ANCHOR count={len(formation_ids)} "
+        f"branch={branch_id} "
+        f"seed={seed_id} "
+        f"count={len(formation_ids)} "
         f"ids={sorted(formation_ids)}"
     )
-    return True
 
+    return True
 
 
 # =========================================================
@@ -455,46 +595,6 @@ def backtracking_forward_wall_blockers(
     forward_delta = anchor_local_to_world(
         pygame.Vector2(push_speed * dt, 0.0), return_yaw_deg
     )
-
-    if any(
-        not physical_is_walkable(
-            robots_by_id[robot_id].position + forward_delta,
-            robots_by_id[robot_id].radius,
-        )
-        for robot_id in active_ids
-    ):
-        print(
-            "[BacktrackHeadingCheck] "
-            f"return_yaw={return_yaw_deg:.2f} "
-            f"delta=({forward_delta.x:.4f}, {forward_delta.y:.4f})"
-        )
-
-    for robot_id in active_ids:
-        robot = robots_by_id[robot_id]
-
-        current_ok = physical_is_walkable(
-            robot.position,
-            robot.radius,
-        )
-
-        next_ok = physical_is_walkable(
-            robot.position + forward_delta,
-            robot.radius,
-        )
-
-        if not next_ok:
-            next_position = robot.position + forward_delta
-
-            print(
-                "[BacktrackForwardCollisionCheck] "
-                f"id={robot_id} "
-                f"current_ok={current_ok} "
-                f"next_ok={next_ok} "
-                f"current_pixel=({round(robot.position.x)}, {round(robot.position.y)}) "
-                f"next_pixel=({round(next_position.x)}, {round(next_position.y)}) "
-                f"current_position={robot.position} "
-                f"next_position={next_position}"
-            )
 
     # 예상 다음 위치가 이동 불가능한 Shepherd를 wall blocker로 반환
     # 실제 robot.position은 변경하지 않음
@@ -589,15 +689,6 @@ def detach_backtracking_shepherd_group_step(
     local_detach_delta = pygame.Vector2(0.0, lateral_sign * detach_speed * dt)
     world_detach_delta = anchor_local_to_world(local_detach_delta, return_yaw_deg)
 
-
-    print(
-        "[BacktrackFormationGeometry] "
-        f"count={len(active_ids)} "
-        f"left_room={minimum_left_room:.3f} "
-        f"right_room={minimum_right_room:.3f} "
-        f"positions={[(rid, round(local_position_by_id[rid].x, 2), round(local_position_by_id[rid].y, 2)) for rid in active_ids if rid in local_position_by_id]}"
-    )
-
     # formation 전체가 동일한 lateral delta로 이동 가능한지 미리 검사
     group_can_move = all(
         physical_is_walkable(
@@ -607,56 +698,16 @@ def detach_backtracking_shepherd_group_step(
         for robot_id in active_ids
     )
 
-    # 선택한 방향이 막히면 반대 방향 이동 가능 여부 확인
+    # 한 대라도 이동할 수 없다면 현재 방향을 유지한 채 detach 실패 반환
     if not group_can_move:
-        # LEFT/RIGHT 이동을 막는 Shepherd ID 확인
-        for direction_name, direction_sign in (
-            ("LEFT", -1.0),
-            ("RIGHT", 1.0),
-        ):
-            test_delta = anchor_local_to_world(
-                pygame.Vector2(
-                    0.0,
-                    direction_sign * detach_speed * dt,
-                ),
-                return_yaw_deg,
-            )
-
-            blocked_lateral_ids = [
-                robot_id
-                for robot_id in active_ids
-                if not physical_is_walkable(
-                    robots_by_id[robot_id].position + test_delta,
-                    robots_by_id[robot_id].radius,
-                )
-            ]
-
-            print(
-                "[BacktrackLateralBlockers] "
-                f"direction={direction_name} "
-                f"blocked_ids={blocked_lateral_ids}"
-            )
-            
-        opposite_direction = (
-            "RIGHT" if chosen_direction == "LEFT" else "LEFT"
+        role_debug(
+            "backtrack-detach-no-room",
+            (
+                "[BacktrackDetachNoRoom] "
+                f"direction={chosen_direction} blocked_ids={sorted(blocked_ids)} "
+                f"left_room={minimum_left_room:.3f} right_room={minimum_right_room:.3f}"
+            ),
         )
-
-        opposite_local_delta = pygame.Vector2(
-            0.0, -lateral_sign * detach_speed * dt
-        )
-        opposite_world_delta = anchor_local_to_world(
-            opposite_local_delta, return_yaw_deg
-        )
-
-        opposite_can_move = all(
-            physical_is_walkable(
-                robots_by_id[robot_id].position + opposite_world_delta,
-                robots_by_id[robot_id].radius,
-            )
-            for robot_id in active_ids
-        )
-
-        # 기존 방향을 유지하고 이동하지 않음
         return False, blocked_ids, chosen_direction
 
     # 실제 적용된 lateral 이동량으로 Shepherd 속도 계산
@@ -715,11 +766,12 @@ def update_pressure_push(
     if not shepherd_ids:
         return contact_accelerations
 
-    # 현재 실제 SHEPHERD이면서 PUSH mode인 로봇만 Pressure Push에 사용
+    # RIGID 명령을 받은 PUSH Shepherd만 강체 이동
     active_ids = [
         robot_id for robot_id in shepherd_ids
         if robots_by_id[robot_id].role == "SHEPHERD"
         and getattr(robots_by_id[robot_id], "shepherd_mode", None) == "PUSH"
+        and getattr(robots_by_id[robot_id], "shepherd_motion_mode", None) == "RIGID"
     ]
 
     if not active_ids:
@@ -886,6 +938,125 @@ def update_pressure_push(
 # [Final Base Push] 단계
 # 전체 탐색 종료 후 final Shepherd들을 Base 방향으로 이동시켜
 # 남아 있는 swarm을 최종적으로 Base 쪽으로 밀어낸다.
+
+def update_flexible_corner_push(
+    shepherd_ids: list[int],
+    robots_by_id: dict[int, environment.Robot],
+    return_yaw_deg: float,
+    dt: float,
+) -> tuple[dict[int, pygame.Vector2], int, int]:
+    """Corner-only independent Shepherd motion, without global targets or rigid offsets.
+
+    Returns contact accelerations, count of actually moving Shepherds, and count blocked.
+    NORMAL robots remain SPH-only; Shepherds locally steer away from walls/robots.
+    """
+    contacts: dict[int, pygame.Vector2] = {}
+    active_ids = [rid for rid in shepherd_ids if rid in robots_by_id
+                  and robots_by_id[rid].role == 'SHEPHERD'
+                  and getattr(robots_by_id[rid], 'shepherd_mode', None) == 'PUSH'
+                  and getattr(robots_by_id[rid], 'shepherd_motion_mode', None) == 'FLEXIBLE']
+    active_set = set(active_ids)
+    speed = BACKTRACK_PUSH_SPEED_RATIO * environment.INITIAL_SAFE_MAX_SPEED
+    if speed <= environment.EPSILON or dt <= 0.0:
+        return contacts, 0, len(active_ids)
+
+    moved = 0
+    blocked = 0
+    block_causes = {'NO_HEADING': 0, 'WALL': 0,
+                    'SHEPHERD': 0, 'NORMAL': 0}
+    blocked_samples = []
+    # Right/left alternatives let each Shepherd negotiate the turn individually.
+    # No world target, teleportation, formation copy or direct NORMAL commands.
+    for rid in active_ids:
+        robot = robots_by_id[rid]
+        old = robot.position.copy()
+        # Direction must have been sent by Anchor using the multi-hop relay.
+        commanded_yaw = getattr(robot, "shepherd_turn_yaw_deg", None)
+        if commanded_yaw is None:
+            blocked += 1
+            block_causes['NO_HEADING'] += 1
+            if len(blocked_samples) < 5:
+                blocked_samples.append((rid, 'NO_HEADING'))
+            robot.velocity.update(0, 0)
+            robot.observed_velocity.update(0, 0)
+            robot.commanded_velocity.update(0, 0)
+            continue
+        forward = anchor_local_to_world(pygame.Vector2(1, 0), commanded_yaw).normalize()
+        selected = None
+        rejected_reasons = set()
+        selected_normals: list[tuple[int, pygame.Vector2]] = []
+        # A corner can require a wider local detour than +/-30 degrees.
+        # These remain local headings, not global goal/target positions.
+        for turn_deg in (0, -15, 15, -30, 30, -45, 45, -60, 60, -75, 75, -90, 90):
+            heading = forward.rotate(turn_deg)
+            candidate = old + heading * speed * dt
+            if not physical_is_walkable(candidate, robot.radius):
+                rejected_reasons.add('WALL')
+                continue
+            normal_contacts = []
+            blocked_by_robot = False
+            for other_id, other in robots_by_id.items():
+                if other_id == rid:
+                    continue
+                separation = candidate - other.position
+                min_sep = robot.radius + other.radius
+                if separation.length_squared() >= min_sep * min_sep:
+                    continue
+                # Pre-existing overlap may be reduced but not worsened.
+                current_sep_sq = (old - other.position).length_squared()
+                if separation.length_squared() + 1e-7 >= current_sep_sq:
+                    continue
+                if other_id in active_set:
+                    rejected_reasons.add('SHEPHERD')
+                    blocked_by_robot = True
+                    break
+                if other.role == 'NORMAL':
+                    rejected_reasons.add('NORMAL')
+                    push = other.position - old
+                    if push.length_squared() > environment.EPSILON:
+                        push = push.normalize()
+                    else:
+                        push = heading
+                    if push.dot(heading) > 0:
+                        normal_contacts.append((other_id, push))
+                blocked_by_robot = True
+                break
+            if blocked_by_robot:
+                # At contact, apply physical force to NORMAL but do not teleport through it.
+                for other_id, direction in normal_contacts:
+                    force = direction * (BACKTRACK_CONTACT_ACCEL_RATIO * environment.MAX_ACCELERATION)
+                    contacts[other_id] = contacts.get(other_id, pygame.Vector2()) + force
+                continue
+            selected = heading
+            selected_normals = normal_contacts
+            break
+        robot.previous_position.update(old)
+        if selected is None:
+            blocked += 1
+            for reason in rejected_reasons:
+                block_causes[reason] += 1
+            if len(blocked_samples) < 5:
+                blocked_samples.append((rid, ','.join(sorted(rejected_reasons)) or 'UNKNOWN'))
+            robot.velocity.update(0, 0)
+            robot.observed_velocity.update(0, 0)
+            robot.commanded_velocity.update(forward * speed)
+        else:
+            delta = selected * speed * dt
+            robot.position.update(old + delta)
+            robot.velocity.update(selected * speed)
+            robot.observed_velocity.update(selected * speed)
+            robot.commanded_velocity.update(selected * speed)
+            moved += 1
+        robot.acceleration.update(0, 0)
+    role_debug('flexible-corner-push',
+               f'[FlexibleCornerPush] moved={moved} blocked={blocked} total={len(active_ids)} '
+               f'return_yaw={return_yaw_deg:.2f}')
+    if blocked == len(active_ids) and active_ids:
+        role_debug('flexible-corner-block-causes',
+                   f'[FlexibleCornerBlockCauses] causes={block_causes} '
+                   f'samples={blocked_samples}')
+    return contacts, moved, blocked
+
 def update_final_base_push(
     final_push_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
@@ -1035,26 +1206,45 @@ def prepare_backtracking_shepherd_push(
     observation: LocalObservation,
     chain_order: list[int],
     robots_by_id: dict[int, environment.Robot],
+    seed_id,
     active_branch_id: str,
 ) -> bool:
-    """Anchor-root PUSH relay: 현재도 통신 경로가 유지되는지 확인."""
+
+    # 현재 Backtracking Shepherd formation 전체 ID 구성
     formation_ids = set(chain_order)
-    received = relay_backtracking_shepherd_command(
-        observation, robots_by_id, formation_ids, active_branch_id, command="PUSH"
+
+    # Hop 0 seed에서 formation 전체로 PUSH 명령을 multi-hop relay
+    received_ids = relay_backtracking_shepherd_command(
+        observation,
+        robots_by_id,
+        seed_id,
+        formation_ids,
+        active_branch_id,
+        command="PUSH",
     )
-    if received != formation_ids:
+
+    # formation의 모든 Shepherd가 PUSH 명령을 받았는지 확인
+    all_received = (received_ids == formation_ids)
+
+    # 한 대라도 PUSH 명령을 받지 못했다면 Pressure Push 시작 보류
+    if not all_received:
         print(
             "[BacktrackingPushRelayIncomplete] "
-            f"branch={active_branch_id} root=ANCHOR "
-            f"received={len(received)} required={len(formation_ids)}"
+            f"branch={active_branch_id} "
+            f"received={len(received_ids)} "
+            f"required={len(formation_ids)}"
         )
         return False
+
+    # formation 전체가 PUSH mode로 전환되어 실제 물리적 밀기 준비 완료
     print(
         "[BacktrackingShepherdReadyForPush] "
-        f"branch={active_branch_id} root=ANCHOR count={len(chain_order)}"
+        f"branch={active_branch_id} "
+        f"seed={seed_id} "
+        f"count={len(chain_order)}"
     )
-    return True
 
+    return True
 
 
 # Shepherd - Release to Normal
@@ -1074,6 +1264,8 @@ def release_robot_to_normal(
 
     # FORM/PUSH 등 Shepherd 전용 동작 mode 제거
     robot.shepherd_mode = None
+    robot.shepherd_motion_mode = None
+    robot.shepherd_turn_yaw_deg = None
 
     # 이전 Shepherd 동작이 NORMAL 움직임에 남지 않도록 motion state 초기화
     robot.velocity.update(0.0, 0.0)
@@ -1102,6 +1294,9 @@ def release_shepherd_group(
         # SHEPHERD → NORMAL로 복귀하고 Branch 및 고정 상태 제거
         robot.role = "NORMAL"
         robot.role_branch = None
+        robot.shepherd_mode = None
+        robot.shepherd_motion_mode = None
+        robot.shepherd_turn_yaw_deg = None
         robot.role_frozen = False
         robot.role_frozen_position = None
 
@@ -1222,6 +1417,76 @@ def swarm_base_return_complete(
     return True
 
 
+def collect_backtracking_anchor_adaptive_hop(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    corridor_width: float,
+    policy: str = "INVERSE",
+    fixed_k: int = 2,
+    max_k: int = 3,
+) -> tuple[set[int], list[set[int]], int, float]:
+    """Anchor Root(Hop 0)에서 후방 NORMAL을 Adaptive k-Hop BFS로 모집.
+
+    밀도 임계값은 잠정 실험 가설: 직접 통신 가능한 NORMAL 수가
+    통로 폭에서 유도한 required_count 미만/2배 이상인지 비교.
+    반환: (cohort_ids, [빈 Hop0, Hop1, ...], selected_k, density).
+    """
+    if max_k < 1:
+        raise ValueError("max_k must be >= 1")
+    positions = dict(zip(observation.robot_ids, observation.relative_positions))
+    eligible = {
+        rid: pos for rid, pos in positions.items()
+        if rid != observation.lidar_robot_id
+        and rid in robots_by_id
+        and robots_by_id[rid].role == "NORMAL"
+        and pos.x < -environment.ROBOT_RADIUS
+    }
+    direct = {
+        rid for rid, pos in eligible.items()
+        if pos.length() <= environment.COMM_RANGE
+    }
+    # Anchor 뒤쪽 반원 영역 기준 관측 밀도: 시험용 단순 근사.
+    area = 0.5 * math.pi * environment.COMM_RANGE ** 2
+    density = len(direct) / area if area > 0 else 0.0
+    required_count = required_backtracking_crowd_count(corridor_width)
+    low_density = required_count / area if area > 0 else 0.0
+    high_density = 2 * required_count / area if area > 0 else 0.0
+    if policy == "FIXED":
+        selected_k = fixed_k
+    elif policy == "INVERSE":
+        selected_k = 3 if density < low_density else (1 if density >= high_density else 2)
+    elif policy == "PROPORTIONAL":
+        selected_k = 1 if density < low_density else (3 if density >= high_density else 2)
+    else:
+        raise ValueError(f"Unknown Adaptive Hop policy: {policy}")
+    selected_k = min(max(1, selected_k), max_k)
+
+    # Layer 0은 Anchor 자체이므로 NORMAL ID가 없다.
+    layers: list[set[int]] = [set()]
+    visited = set()
+    frontier = set(direct)
+    for depth in range(1, selected_k + 1):
+        layer = frontier - visited
+        layers.append(layer)
+        visited.update(layer)
+        frontier = {
+            rid for rid, pos in eligible.items()
+            if rid not in visited and any(
+                (pos - eligible[src]).length() <= environment.COMM_RANGE
+                for src in layer
+            )
+        }
+
+    print(
+        "[AnchorAdaptiveHop] "
+        f"policy={policy} density={density:.6f} "
+        f"low_threshold={low_density:.6f} high_threshold={high_density:.6f} "
+        f"required_count={required_count} selected_k={selected_k} "
+        f"hop_counts={[len(layer) for layer in layers]} total={len(visited)}"
+    )
+    return visited, layers, selected_k, density
+
+
 def compute_collective_return_direction(
     
     captured_ids,
@@ -1255,6 +1520,7 @@ def compute_collective_return_direction(
     return -direction_sum.normalize(), agreement
 
 
+
 def select_corridor_return_direction(
     average_return_direction,
     corridor_axis,
@@ -1283,3 +1549,54 @@ def select_corridor_return_direction(
         return axis
 
     return -axis
+
+
+def find_dynamic_recruitment_candidates(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_shepherd_ids: set[int],
+) -> list[int]:
+
+    # Anchor 주변 NORMAL 후보 탐색
+    nearby_ids = get_anchor_nearby_backtracking_normals(
+        observation,
+        robots_by_id,
+    )
+
+    # Anchor 기준 로봇별 상대 위치
+    positions = dict(zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ))
+
+    candidates = []
+
+    for robot_id in nearby_ids:
+
+        # 기존 Shepherd 제외
+        if robot_id in active_shepherd_ids:
+            continue
+
+        candidate_pos = positions.get(robot_id)
+
+        if candidate_pos is None:
+            continue
+
+        # 기존 Shepherd와 통신 거리 이내인지 확인
+        for shepherd_id in active_shepherd_ids:
+
+            shepherd_pos = positions.get(shepherd_id)
+
+            if shepherd_pos is None:
+                continue
+
+            distance = (
+                candidate_pos - shepherd_pos
+            ).length()
+
+            if distance <= environment.COMM_RANGE:
+                candidates.append(robot_id)
+                break
+
+    return sorted(candidates)
+
