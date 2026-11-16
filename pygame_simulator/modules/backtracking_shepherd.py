@@ -354,6 +354,7 @@ def relay_backtracking_shepherd_command(
     left_wall_range: float | None = None,
     right_wall_range: float | None = None,
     turn_yaw_by_id: dict[int, float] | None = None,
+    target_ids: set[int] | None = None,
 ) -> set[int]:
 
     # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
@@ -436,8 +437,16 @@ def relay_backtracking_shepherd_command(
         print(f"[ShepherdTurnCommandPending] branch={branch_id} reason=INVALID_PAYLOAD_OR_MODE")
         return set()
 
-    # 실제로 relay 명령을 수신한 Shepherd들에게 command 적용
-    for robot_id in received:
+    
+    # 실제로 명령을 실행할 로봇 선택
+    # target_ids=None이면 기존 방식대로 수신 로봇 전체에 적용
+    if target_ids is None:
+        apply_ids = set(received)
+    else:
+        apply_ids = received & target_ids
+
+    # 명령을 수신한 로봇 중 실제 대상에게만 적용
+    for robot_id in apply_ids:
         robot = robots_by_id[robot_id]
 
         if command == "FORM":
@@ -1485,6 +1494,163 @@ def collect_backtracking_anchor_adaptive_hop(
         f"hop_counts={[len(layer) for layer in layers]} total={len(visited)}"
     )
     return visited, layers, selected_k, density
+
+
+
+
+def compute_runtime_anchor_hops(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_branch_id: str,
+) -> dict[int, int]:
+    """현재 Anchor-rooted 통신 그래프의 최소 Hop 수를 계산한다.
+
+    NORMAL 중 Anchor 후방 후보 및 현재 Branch의 SHEPHERD만
+    그래프에 포함한다. 역할과 로봇 위치는 변경하지 않는다.
+    """
+
+    # 1. 현재 Anchor 기준 상대 위치를 ID별로 저장
+    positions = dict(zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ))
+
+    # 2. BFS에 참여할 로봇 선택
+    eligible = {}
+
+    for rid, pos in positions.items():
+
+        # Anchor 자신 또는 존재하지 않는 로봇 제외
+        if rid == observation.lidar_robot_id or rid not in robots_by_id:
+            continue
+
+        robot = robots_by_id[rid]
+
+        # 현재 Backtracking Branch의 기존 Shepherd
+        current_shepherd = (
+            robot.role == "SHEPHERD"
+            and robot.role_branch == active_branch_id
+        )
+
+        # 신규 모집 가능한 후방 NORMAL
+        recruitable_normal = (
+            robot.role == "NORMAL"
+            and pos.x < -environment.ROBOT_RADIUS
+        )
+
+        if current_shepherd or recruitable_normal:
+            eligible[rid] = pos
+
+    # 3. Anchor와 직접 통신 가능한 로봇을 Hop 1로 설정
+    hops = {}
+
+    frontier = [
+        rid for rid, pos in eligible.items()
+        if pos.length() <= environment.COMM_RANGE
+    ]
+
+    for rid in frontier:
+        hops[rid] = 1
+
+    # 4. BFS를 이용하여 Hop 2, 3, ... 계산
+    depth = 1
+
+    while frontier:
+        next_frontier = []
+
+        for source_id in frontier:
+            source_pos = eligible[source_id]
+
+            for rid, pos in eligible.items():
+
+                # 이미 최소 Hop을 계산한 로봇 제외
+                if rid in hops:
+                    continue
+
+                # 로봇 간 통신 가능 여부 검사
+                if (
+                    pos - source_pos
+                ).length() <= environment.COMM_RANGE:
+
+                    hops[rid] = depth + 1
+                    next_frontier.append(rid)
+
+        frontier = next_frontier
+        depth += 1
+
+    # 5. 현재 Anchor 기준 로봇별 최소 Hop 반환
+    return hops
+
+
+
+
+
+def compute_dynamic_shepherd_role_changes(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_branch_id: str,
+    max_hops: int = 2,
+) -> tuple[set[int], set[int], set[int]]:
+    """현재 Hop 수를 기준으로 Shepherd 역할 전환 대상을 계산한다.
+
+    Returns:
+        to_recruit: NORMAL -> SHEPHERD 후보
+        to_release: SHEPHERD -> NORMAL 해제 후보
+        to_keep: SHEPHERD 역할 유지 대상
+
+    주의:
+        실제 robot.role은 변경하지 않는다.
+        해제 후보에 포함되더라도 명령 전달 가능성은 별도 확인한다.
+    """
+
+    if max_hops < 1:
+        raise ValueError("max_hops must be >= 1")
+
+    # 1. 현재 Anchor 기준 최소 Hop 수 계산
+    hops = compute_runtime_anchor_hops(
+        observation=observation,
+        robots_by_id=robots_by_id,
+        active_branch_id=active_branch_id,
+    )
+
+    # 2. 역할 전환 결과를 저장할 집합
+    to_recruit: set[int] = set()
+    to_release: set[int] = set()
+    to_keep: set[int] = set()
+
+    # 3. 현재 관측된 로봇만 확인
+    for rid in observation.robot_ids:
+
+        # Anchor 자신 또는 존재하지 않는 로봇 제외
+        if rid == observation.lidar_robot_id:
+            continue
+
+        robot = robots_by_id.get(rid)
+        if robot is None:
+            continue
+
+        hop = hops.get(rid)
+
+        # 4. 현재 Branch의 기존 SHEPHERD
+        if (
+            robot.role == "SHEPHERD"
+            and robot.role_branch == active_branch_id
+        ):
+            if hop is not None and hop <= max_hops:
+                to_keep.add(rid)
+            else:
+                to_release.add(rid)
+
+        # 5. 새로 모집 가능한 NORMAL
+        elif robot.role == "NORMAL":
+            if hop is not None and hop <= max_hops:
+                to_recruit.add(rid)
+
+        # MARKER 및 다른 Branch의 SHEPHERD는 변경하지 않음
+
+    return to_recruit, to_release, to_keep
+
+
 
 
 def compute_collective_return_direction(
