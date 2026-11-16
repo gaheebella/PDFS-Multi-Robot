@@ -1678,6 +1678,7 @@ def register_outgoing_branches(
     return branches
 
 
+
 def estimate_shepherd_corridor_axis(
     scan,
     reference_shepherd_local,
@@ -1685,142 +1686,323 @@ def estimate_shepherd_corridor_axis(
     corridor_width,
     debug_out=None,
 ):
-    """Infer an undirected corridor axis from Anchor-visible opposite walls.
-
-    The approximate return direction is deliberately NOT used for wall selection.
-    It is retained in the signature for compatibility with existing callers.
     """
+    Anchor의 LiDAR 데이터를 이용해 Shepherd가 위치한 통로의 축 방향을 추정합니다.
+
+    입력:
+        scan: Anchor의 LiDAR 스캔 데이터
+        reference_shepherd_local: Anchor 기준 Shepherd의 상대 위치 (x, y)
+        approximate_return_direction_local: 기존 코드와의 호환성을 위해 유지 (실제로 사용하지 않음)
+        corridor_width: 예상 통로 너비
+        debug_out: 분석용 디버그 정보 저장 딕셔너리 (선택)
+
+    반환:
+        axis: 통로의 축 방향을 나타내는 단위벡터
+        None: 유효한 양쪽 벽을 찾지 못한 경우
+
+    주의:
+        통로 축은 방향성이 없는 축입니다.
+        따라서 반환값은 복귀 방향을 의미하지 않으며,
+        axis와 -axis는 동일한 통로 축을 나타냅니다.
+    """
+
+    # ============================================================
+    # 1. 초기화 및 입력값 검사
+    # ============================================================
+
+    # 이전에 저장된 디버그 정보 초기화
     if debug_out is not None:
         debug_out.clear()
 
+    # Shepherd 위치가 없거나 통로 너비가 유효하지 않으면 종료
     if reference_shepherd_local is None or corridor_width <= 0:
         return None
 
-    # Neighboring LiDAR returns yield local wall tangents.
+    # ============================================================
+    # 2. LiDAR 데이터에서 벽의 짧은 선분 추출
+    # ============================================================
+
+    # 각 선분의 (중점, 방향 단위벡터)를 저장
     segments = []
+
+    # LiDAR 측정값의 개수
     count = len(scan.ranges)
+
     for i in range(count):
+
+        # 현재 측정점과 다음 측정점을 연결
+        # 마지막 측정점 다음에는 첫 번째 측정점을 사용
         j = (i + 1) % count
+
+        # 두 측정점까지의 거리
         r1, r2 = scan.ranges[i], scan.ranges[j]
+
+        # 유효하지 않거나 최대 측정거리에 가까운 값 제외
         if not (0 < r1 < scan.max_range - 1.0 and
                 0 < r2 < scan.max_range - 1.0):
             continue
+
+        # LiDAR 측정 각도를 도(degree)에서 라디안으로 변환
         a1 = math.radians(scan.angles_deg[i])
         a2 = math.radians(scan.angles_deg[j])
+
+        # 극좌표(거리, 각도)를 직교좌표(x, y)로 변환
+        # Anchor를 원점으로 하는 로컬 좌표계
         p1 = pygame.Vector2(r1 * math.cos(a1), r1 * math.sin(a1))
         p2 = pygame.Vector2(r2 * math.cos(a2), r2 * math.sin(a2))
+
+        # 두 측정점을 연결하는 벡터
         d = p2 - p1
+
+        # 선분 길이가 너무 짧거나 너무 길면 제외
+        # 긴 선분은 벽의 불연속 구간일 가능성이 있으므로 제외
         if not (0.01 < d.length() < corridor_width * 0.2):
             continue
+
+        # 두 측정점의 중간 위치
         midpoint = (p1 + p2) * 0.5
+
+        # Shepherd에서 너무 멀리 떨어진 벽은 제외
+        # Shepherd 주변 반경 2 × 통로 너비 이내만 사용
         if (midpoint - reference_shepherd_local).length() > 2.0 * corridor_width:
             continue
+
+        # 선분의 중점과 정규화된 방향벡터 저장
         segments.append((midpoint, d.normalize()))
 
+    # 벽 선분이 10개 미만이면 추정할 데이터가 부족함
     if len(segments) < 10:
         print("[ShepherdCorridorAxis] status=NOT_AVAILABLE reason=FEW_SEGMENTS")
         return None
 
+    # ============================================================
+    # 3. 여러 점으로부터 벽의 대표 방향 추정 (PCA 방식)
+    # ============================================================
+
     def fit_axis(points):
+        """
+        여러 벽 측정점의 분포를 이용해 대표 축 방향을 계산합니다.
+
+        점들이 가장 길게 퍼져 있는 방향을 벽의 방향으로 추정합니다.
+        2차원 공분산 행렬의 주축을 구하는 방식입니다.
+        """
+
+        # 모든 점의 평균 위치 (중심점)
         center = sum(points, pygame.Vector2()) / len(points)
+
+        # 점들의 분포를 나타내는 값
         xx = xy = yy = 0.0
+
         for p in points:
+
+            # 중심점 기준 상대 위치
             v = p - center
+
+            # 공분산 행렬에 사용되는 성분 누적
             xx += v.x * v.x
             xy += v.x * v.y
             yy += v.y * v.y
+
+        # 점들이 거의 같은 위치에 모여 있으면
+        # 안정적인 방향을 추정하기 어려움
         if xx + yy < 1e-6:
             return None, center
+
+        # 2차원 점 분포의 주축 각도 계산
         theta = 0.5 * math.atan2(2 * xy, xx - yy)
+
+        # 각도를 단위 방향벡터로 변환
         return pygame.Vector2(math.cos(theta), math.sin(theta)), center
 
-    # Generate orientation candidates from actual LiDAR wall segments.
-    # This avoids assuming that corridors are horizontal or vertical.
+    # ============================================================
+    # 4. 실제 LiDAR 선분에서 통로 방향 후보 생성
+    # ============================================================
+
+    # 후보 방향을 5도 간격으로 묶어 중복을 줄임
     orientation_bins = set()
+
     for _, tangent in segments:
-        degrees = math.degrees(math.atan2(tangent.y, tangent.x)) % 180.0
+
+        # 선분 방향을 각도로 변환
+        # 0~180도 범위만 사용 (반대 방향은 같은 축)
+        degrees = math.degrees(
+            math.atan2(tangent.y, tangent.x)
+        ) % 180.0
+
+        # 5도 간격의 방향 구간에 할당
         orientation_bins.add(int(round(degrees / 5.0)) % 36)
 
+    # 가장 적합한 양쪽 벽 후보를 저장할 변수
     best = None
+
+    # 후보 축과 벽 방향 사이의 허용 각도 오차: 18도
+    # 벡터 내적을 이용해 평행 여부 판단
     max_angle_deviation = math.cos(math.radians(18.0))
+
+    # ============================================================
+    # 5. 각 통로 방향 후보에 대해 Shepherd 양쪽 벽 탐색
+    # ============================================================
+
     for bin_id in sorted(orientation_bins):
+
+        # 현재 후보 방향을 각도로 변환
         theta = math.radians(bin_id * 5.0)
+
+        # 통로의 길이 방향 후보 벡터
         axis = pygame.Vector2(math.cos(theta), math.sin(theta))
+
+        # 통로 길이 방향에 수직인 벡터
+        # 양쪽 벽을 구분하는 기준으로 사용
         normal = pygame.Vector2(-axis.y, axis.x)
+
+        # Shepherd 양쪽의 벽 측정점
         left, right = [], []
 
         for point, tangent in segments:
+
+            # 벽 선분이 통로 후보 방향과 거의 평행한지 검사
+            # |내적| >= cos(18도)인 선분만 사용
             if abs(tangent.dot(axis)) < max_angle_deviation:
                 continue
+
+            # Shepherd를 기준으로 벽 측정점의 상대 위치
             offset = point - reference_shepherd_local
+
+            # 통로 길이 방향 거리
             longitudinal = offset.dot(axis)
+
+            # 통로 좌우 방향 거리 (부호 포함)
             lateral = offset.dot(normal)
+
+            # Shepherd 기준 앞뒤로 너무 먼 벽 제외
             if abs(longitudinal) > 1.25 * corridor_width:
                 continue
+
+            # Shepherd로부터 예상 통로 너비의
+            # 20%~85% 범위에 있는 벽만 선택
             if not (0.20 * corridor_width < abs(lateral) < 0.85 * corridor_width):
                 continue
+
+            # 수직 방향 거리의 부호로 양쪽 벽 분류
+            # left/right는 현재 후보 축 기준의 상대적 구분
             if lateral > 0:
                 left.append(point)
             else:
                 right.append(point)
 
+        # 양쪽 벽에서 각각 최소 5개의 점이 필요
         if len(left) < 5 or len(right) < 5:
             continue
 
+        # ========================================================
+        # 6. 양쪽 벽의 실제 방향을 각각 추정
+        # ========================================================
+
         left_axis, left_center = fit_axis(left)
         right_axis, right_center = fit_axis(right)
+
+        # 어느 한쪽 벽이라도 방향 추정에 실패하면 제외
         if left_axis is None or right_axis is None:
             continue
+
+        # 다음 세 가지 조건 검사:
+        # 1) 양쪽 벽의 방향이 서로 거의 평행한가?
+        # 2) 왼쪽 벽이 후보 통로 축과 평행한가?
+        # 3) 오른쪽 벽이 후보 통로 축과 평행한가?
+        #
+        # 0.95는 양쪽 벽의 평행성 기준
+        # max_angle_deviation은 후보 축과의 허용 오차 기준
         if (abs(left_axis.dot(right_axis)) < 0.95 or
                 abs(left_axis.dot(axis)) < max_angle_deviation or
                 abs(right_axis.dot(axis)) < max_angle_deviation):
-                        continue
+            continue
 
-        # 두 벽의 방향을 같은 쪽으로 정렬
+        # ========================================================
+        # 7. 양쪽 벽의 방향을 통일하고 통로 축 보정
+        # ========================================================
+
+        # PCA로 추정한 벽 방향은 부호가 반대일 수 있음
+        # 따라서 두 벽 모두 후보 통로 축과 같은 방향으로 정렬
         if left_axis.dot(axis) < 0:
             left_axis = -left_axis
 
         if right_axis.dot(axis) < 0:
             right_axis = -right_axis
 
+        # 두 벽의 방향을 평균하여 최종 통로 축 후보 계산
         refined_axis = (left_axis + right_axis).normalize()
+
+        # 보정된 통로 축에 수직인 방향 계산
         refined_normal = pygame.Vector2(
             -refined_axis.y,
             refined_axis.x,
         )
 
+        # ========================================================
+        # 8. Shepherd가 실제로 두 벽 사이에 있는지 검사
+        # ========================================================
+
+        # Shepherd 기준 왼쪽 벽 중심까지의 수직 방향 거리
         signed_left = (
             left_center - reference_shepherd_local
         ).dot(refined_normal)
 
+        # Shepherd 기준 오른쪽 벽 중심까지의 수직 방향 거리
         signed_right = (
             right_center - reference_shepherd_local
         ).dot(refined_normal)
 
+        # 두 벽 중심이 Shepherd 기준 같은 쪽에 있으면 제외
+        # 서로 반대 부호여야 Shepherd가 두 벽 사이에 있음
         if signed_left * signed_right >= 0:
             continue
 
+        # ========================================================
+        # 9. 실제 벽 사이 거리와 예상 통로 너비 비교
+        # ========================================================
+
+        # 양쪽 벽 중심 사이의 수직 방향 거리
         width = abs(signed_left - signed_right)
+
+        # 예상 통로 너비와 실제 측정 너비의 상대 오차
         width_error = abs(width - corridor_width) / corridor_width
 
+        # 너비 오차가 20%를 초과하면 잘못된 벽 후보로 판단
         if width_error > 0.20:
             continue
 
+        # ========================================================
+        # 10. 양쪽 벽이 충분히 길게 관측되었는지 검사
+        # ========================================================
+
+        # 왼쪽 벽 점들이 통로 길이 방향으로 퍼진 범위
         left_span = (
             max(p.dot(refined_axis) for p in left)
             - min(p.dot(refined_axis) for p in left)
         )
 
+        # 오른쪽 벽 점들이 통로 길이 방향으로 퍼진 범위
         right_span = (
             max(p.dot(refined_axis) for p in right)
             - min(p.dot(refined_axis) for p in right)
         )
 
+        # 양쪽 벽 모두 예상 통로 너비의 35% 이상
+        # 길이로 관측되어야 유효한 벽으로 인정
         if min(left_span, right_span) < 0.35 * corridor_width:
             continue
 
+        # ========================================================
+        # 11. Shepherd가 양쪽 벽의 관측 구간과 겹치는지 검사
+        # ========================================================
+
+        # Shepherd 위치를 통로 축에 투영
         ref_projection = reference_shepherd_local.dot(refined_axis)
 
+        # 양쪽 벽 각각에 대해 검사:
+        # Shepherd의 길이 방향 위치가 벽의 관측 구간에서
+        # 너무 멀리 벗어나 있으면 해당 후보 제외
+        # 허용 여유: 통로 너비의 25%
         if any(
             ref_projection
             < min(p.dot(refined_axis) for p in side)
@@ -1832,11 +2014,30 @@ def estimate_shepherd_corridor_axis(
         ):
             continue
 
+        # ========================================================
+        # 12. 양쪽 벽과 Shepherd 사이의 거리 균형 평가
+        # ========================================================
+
+        # Shepherd에서 양쪽 벽까지의 거리 차이를 계산
+        # 값이 작을수록 Shepherd가 통로 중앙에 가까움
         balance = (
             abs(abs(signed_left) - abs(signed_right))
             / corridor_width
         )
 
+        # ========================================================
+        # 13. 가장 적합한 통로 후보 선택
+        # ========================================================
+
+        # Python의 튜플 비교는 왼쪽 항목부터 순서대로 진행
+        #
+        # 우선순위:
+        # 1) 통로 너비 오차가 작은 후보
+        # 2) Shepherd가 중앙에 가까운 후보
+        # 3) 양쪽 벽의 최소 관측 길이가 긴 후보
+        # 4) 사용된 벽 측정점이 많은 후보
+        #
+        # 음수(-)는 값이 클수록 우선하도록 하기 위한 처리
         score = (
             width_error,
             balance,
@@ -1844,6 +2045,7 @@ def estimate_shepherd_corridor_axis(
             -(len(left) + len(right)),
         )
 
+        # 기존 최적 후보보다 점수가 좋으면 갱신
         if best is None or score < best[0]:
             best = (
                 score,
@@ -1855,6 +2057,11 @@ def estimate_shepherd_corridor_axis(
                 right_span,
             )
 
+    # ============================================================
+    # 14. 최종 후보 존재 여부 검사
+    # ============================================================
+
+    # 모든 조건을 통과한 양쪽 벽 후보가 없으면 추정 실패
     if best is None:
         print(
             "[ShepherdCorridorAxis] "
@@ -1862,17 +2069,35 @@ def estimate_shepherd_corridor_axis(
         )
         return None
 
+    # 가장 적합한 후보의 결과를 꺼냄
     score, axis, left, right, width, left_span, right_span = best
 
+    # ============================================================
+    # 15. 디버깅용 정보 저장
+    # ============================================================
+
     if debug_out is not None:
+
+        # 선택된 양쪽 벽의 측정점
         debug_out["left"] = [p.copy() for p in left]
         debug_out["right"] = [p.copy() for p in right]
+
+        # 두 벽의 평행 정도
+        # 1에 가까울수록 평행
         debug_out["parallelism"] = abs(
             fit_axis(left)[0].dot(fit_axis(right)[0])
         )
+
+        # 예상 통로 너비 대비 상대 오차
         debug_out["width_error_ratio"] = score[0]
+
+        # 양쪽 벽의 관측 길이
         debug_out["left_span"] = left_span
         debug_out["right_span"] = right_span
+
+    # ============================================================
+    # 16. 결과 로그 출력
+    # ============================================================
 
     print(
         "[ShepherdCorridorAxis] status=VALID "
@@ -1881,6 +2106,12 @@ def estimate_shepherd_corridor_axis(
         f"left={len(left)} right={len(right)}"
     )
 
+    # ============================================================
+    # 17. 최종 통로 축 방향 반환
+    # ============================================================
+
+    # Anchor 로컬 좌표계 기준 통로 축 단위벡터
+    # 실제 복귀 이동 방향은 별도로 결정해야 함
     return axis
 
 
@@ -1893,28 +2124,101 @@ def select_best_shepherd_lidar_reference(
     comm_range,
     visibility_margin,
 ):
+    """
+    Anchor의 LiDAR 데이터를 이용해 통로 축 추정에 가장 적합한
+    기준 Shepherd를 선택합니다.
+
+    입력:
+        scan:
+            Anchor의 LiDAR 스캔 데이터
+
+        shepherd_positions_local:
+            Shepherd ID와 Anchor 기준 상대 위치를 저장한 딕셔너리
+            예: {221: Vector2(10, 5), 222: Vector2(15, 3)}
+
+        average_return_direction_local:
+            평균 복귀 방향 벡터
+            하위 함수로 전달되지만 현재 통로 축 추정에는 사용되지 않음
+
+        corridor_width:
+            예상 통로 너비
+
+        comm_range:
+            Anchor의 최대 직접 통신 거리
+
+        visibility_margin:
+            LiDAR 거리 비교 시 허용하는 오차 여유
+
+    반환:
+        best_id:
+            최적 기준 Shepherd의 ID
+
+        best_axis:
+            해당 Shepherd 주변에서 추정한 통로 축 방향벡터
+
+        best_debug:
+            벽 측정점, 평행도, 너비 오차 등 디버그 정보
+
+        유효한 Shepherd가 없으면 (None, None, {}) 반환
+    """
+
+    # ============================================================
+    # 1. 최적 Shepherd 선택을 위한 변수 초기화
+    # ============================================================
+
+    # 현재까지 선택된 최적 Shepherd ID
     best_id = None
+
+    # 최적 Shepherd 주변에서 추정한 통로 축
     best_axis = None
+
+    # 최적 후보의 LiDAR 벽 추정 정보
     best_debug = None
+
+    # 최적 후보의 평가 점수
     best_score = None
 
+    # ============================================================
+    # 2. 모든 Shepherd를 순회하며 후보 평가
+    # ============================================================
+
+    # rid: Shepherd ID
+    # position: Anchor 기준 Shepherd의 상대 위치 (x, y)
     for rid, position in shepherd_positions_local.items():
 
-        # 1. Anchor와 직접 통신 가능한 1-Hop인지 확인
+        # ========================================================
+        # 3. Anchor와 직접 통신 가능한 1-Hop Shepherd인지 확인
+        # ========================================================
+
+        # Anchor가 로컬 좌표계의 원점이라고 가정
+        # position.length()는 Anchor에서 Shepherd까지의 직선거리
         distance = position.length()
 
+        # 거리가 거의 0이거나 최대 통신 거리를 초과하면 제외
         if distance < 1e-6 or distance > comm_range:
             continue
 
-        # 2. LiDAR 최대 측정 거리 확인
+        # ========================================================
+        # 4. LiDAR의 최대 측정 범위에 있는지 확인
+        # ========================================================
+
+        # 통신 가능하더라도 LiDAR 측정 범위 밖이면 제외
         if distance > scan.max_range:
             continue
 
-        # 3. Anchor에서 해당 Shepherd 방향의 LiDAR ray 탐색
+        # ========================================================
+        # 5. Shepherd 방향에 해당하는 LiDAR 측정값 탐색
+        # ========================================================
+
+        # Anchor에서 Shepherd를 바라보는 방향 계산
+        # atan2(y, x): 상대 위치로부터 방향각 계산
+        # degrees(): 라디안을 도(degree)로 변환
         bearing = math.degrees(
             math.atan2(position.y, position.x)
         )
 
+        # LiDAR가 측정한 각도 중 Shepherd 방향과
+        # 가장 가까운 측정 각도의 인덱스를 찾음
         nearest_index = min(
             range(len(scan.angles_deg)),
             key=lambda i: abs(
@@ -1923,15 +2227,41 @@ def select_best_shepherd_lidar_reference(
             )
         )
 
+        # 해당 방향에서 LiDAR가 측정한 거리
         measured_range = scan.ranges[nearest_index]
 
-        # Shepherd보다 가까운 곳에 벽이 있다면 제외
+        # ========================================================
+        # 6. Anchor와 Shepherd 사이의 가시성 검사
+        # ========================================================
+
+        # LiDAR가 측정한 장애물 거리가 Shepherd 거리보다
+        # 충분히 짧으면 중간에 벽이 있다고 판단하고 제외
+        #
+        # visibility_margin은 측정 오차를 허용하기 위한 여유값
+        #
+        # 예:
+        # Shepherd까지 거리 = 15
+        # LiDAR 측정 거리 = 10
+        # visibility_margin = 1
+        #
+        # 10 < 15 - 1 이므로 후보 제외
         if measured_range < distance - visibility_margin:
             continue
 
-        
+        # ========================================================
+        # 7. 해당 Shepherd 주변의 통로 축 추정
+        # ========================================================
+
+        # 현재 후보의 통로 벽 추정 결과를 저장할 딕셔너리
         candidate_debug = {}
 
+        # 기존 함수 호출
+        #
+        # 해당 Shepherd를 기준으로:
+        # 1) LiDAR에서 양쪽 벽 후보 추출
+        # 2) 양쪽 벽의 평행성 검사
+        # 3) 예상 통로 너비와 비교
+        # 4) 통로 축 방향 계산
         axis = estimate_shepherd_corridor_axis(
             scan,
             position,
@@ -1940,15 +2270,29 @@ def select_best_shepherd_lidar_reference(
             debug_out=candidate_debug,
         )
 
+        # 유효한 양쪽 벽을 찾지 못했다면 해당 Shepherd 제외
         if axis is None:
             continue
 
-        # 5. 통로 벽 추정 품질 확인
+        # ========================================================
+        # 8. 통로 벽 추정 품질 지표 가져오기
+        # ========================================================
+
+        # 양쪽 벽의 평행도
+        # 1에 가까울수록 두 벽이 평행함
         parallelism = candidate_debug.get("parallelism")
+
+        # 실제 측정 통로 너비와 예상 너비의 상대 오차
+        # 0에 가까울수록 정확함
         width_error = candidate_debug.get("width_error_ratio")
+
+        # 왼쪽 벽이 통로 축 방향으로 관측된 길이
         left_span = candidate_debug.get("left_span")
+
+        # 오른쪽 벽이 통로 축 방향으로 관측된 길이
         right_span = candidate_debug.get("right_span")
 
+        # 필수 평가 지표 중 하나라도 없으면 후보 제외
         if None in (
             parallelism,
             width_error,
@@ -1957,13 +2301,29 @@ def select_best_shepherd_lidar_reference(
         ):
             continue
 
-        # 폭 오차가 가장 작은 후보 우선
-        # 동률이면 평행도와 관측 길이 비교
+        # ========================================================
+        # 9. Shepherd 후보의 품질 점수 계산
+        # ========================================================
+
+        # Python 튜플은 첫 번째 값부터 순서대로 비교
+        #
+        # 평가 우선순위:
+        # 1) width_error: 통로 너비 오차가 작을수록 좋음
+        # 2) parallelism: 양쪽 벽의 평행도가 높을수록 좋음
+        # 3) min(span): 양쪽 벽 중 짧은 관측 길이가 길수록 좋음
+        #
+        # 평행도와 관측 길이에 음수를 붙인 이유:
+        # score가 작은 후보를 선택하기 때문에
+        # 원래 값이 클수록 유리하도록 음수로 변환
         score = (
             width_error,
             -parallelism,
             -min(left_span, right_span),
         )
+
+        # ========================================================
+        # 10. 현재 후보의 평가 결과 로그 출력
+        # ========================================================
 
         print(
             "[ShepherdReferenceCandidate] "
@@ -1974,18 +2334,44 @@ def select_best_shepherd_lidar_reference(
             f"score={score}"
         )
 
+        # ========================================================
+        # 11. 기존 최적 후보와 비교하여 갱신
+        # ========================================================
+
+        # 아직 최적 후보가 없거나
+        # 현재 Shepherd의 점수가 더 좋으면 갱신
         if best_score is None or score < best_score:
+
+            # 현재 후보의 점수 저장
             best_score = score
+
+            # 현재 Shepherd를 최적 기준 로봇으로 선택
             best_id = rid
+
+            # 해당 Shepherd 주변에서 계산한 통로 축 저장
             best_axis = axis
+
+            # 해당 Shepherd의 디버그 정보 저장
             best_debug = candidate_debug
 
+    # ============================================================
+    # 12. 유효한 기준 Shepherd가 없을 때
+    # ============================================================
+
+    # 모든 Shepherd가 통신 거리, 가시성, 벽 추정 조건 중
+    # 하나 이상을 통과하지 못한 경우
     if best_id is None:
         print(
             "[ShepherdReferenceSelection] "
             "status=NOT_AVAILABLE"
         )
+
+        # 기준 Shepherd와 통로 축을 결정하지 못함
         return None, None, {}
+
+    # ============================================================
+    # 13. 최종 선택된 Shepherd 결과 출력
+    # ============================================================
 
     print(
         "[ShepherdReferenceSelection] "
@@ -1993,5 +2379,9 @@ def select_best_shepherd_lidar_reference(
         f"id={best_id} "
         f"score={best_score}"
     )
+
+    # ============================================================
+    # 14. 최적 Shepherd ID, 통로 축, 디버그 정보 반환
+    # ============================================================
 
     return best_id, best_axis, best_debug
