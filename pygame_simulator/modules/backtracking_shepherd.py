@@ -4,7 +4,10 @@ import math
 
 import pygame
 
+
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+
+from pygame_simulator.modules.config import BACKTRACK_FIXED_HOPS
 
 from pygame_simulator.modules.config import (
     BACKTRACK_SHEPHERD_SPACING_RATIO,
@@ -357,59 +360,57 @@ def relay_backtracking_shepherd_command(
     target_ids: set[int] | None = None,
 ) -> set[int]:
 
-    # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
+    # 관측된 통신 참여 로봇의 Anchor 기준 상대 위치
     local_position_by_id = {
         robot_id: local_position
-        for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
+        for robot_id, local_position in zip(
+            observation.robot_ids,
+            observation.relative_positions,
+        )
+        if (
+            robot_id != observation.lidar_robot_id
+            and robot_id in robots_by_id
+        )
     }
 
-    if seed_id is None:
-        # Anchor에서 직접 통신 가능한 Formation 로봇들에게 최초 전달
-        received = {
-            robot_id
-            for robot_id in formation_ids
-            if robot_id in local_position_by_id
-            and local_position_by_id[robot_id].length()
-            <= environment.COMM_RANGE
-        }
+    # Anchor와 직접 통신할 수 있는 1-Hop 로봇
+    reachable_ids = {
+        rid
+        for rid, pos in local_position_by_id.items()
+        if pos.length() <= environment.COMM_RANGE
+    }
 
-        frontier = set(received)
+    frontier = set(reachable_ids)
 
-    else:
-        # 기존 NORMAL Seed 기반 전파 방식 유지
-        if seed_id not in formation_ids or seed_id not in local_position_by_id:
-            return set()
-        
-        received = {seed_id}
-        frontier = {seed_id}
-
-    # formation 내부에서 robot-to-robot COMM_RANGE를 따라 명령을 multi-hop 전파
+    # NORMAL / SHEPHERD 구분 없이 전체 통신망으로 BFS
     while frontier:
-        next_frontier: set[int] = set()
+        next_frontier = set()
 
         for source_id in frontier:
-            source_position = local_position_by_id.get(source_id)
-            if source_position is None:
-                continue
+            source_pos = local_position_by_id[source_id]
 
-            for candidate_id in formation_ids:
-                # 이미 명령을 받은 Shepherd는 중복 relay 대상에서 제외
-                if candidate_id in received:
+            for candidate_id, candidate_pos in local_position_by_id.items():
+
+                # 이미 명령을 수신한 로봇 제외
+                if candidate_id in reachable_ids:
                     continue
 
-                # 통신 거리 검사
-                candidate_position = local_position_by_id.get(candidate_id)
-                if candidate_position is None:
-                    continue
+                # 두 로봇이 직접 통신 가능한 경우
+                if (
+                    candidate_pos - source_pos
+                ).length() <= environment.COMM_RANGE:
 
-                # 현재 송신 Shepherd와 직접 통신 가능하면 다음 relay 수신자로 추가
-                if (candidate_position - source_position).length() <= environment.COMM_RANGE:
-                    received.add(candidate_id)
+                    reachable_ids.add(candidate_id)
                     next_frontier.add(candidate_id)
 
-        # 이번 Hop에서 새로 수신한 Shepherd들이 다음 Hop의 송신자가 됨
         frontier = next_frontier
 
+    # 기존 함수의 반환 계약 유지:
+    # 전체 중계망이 아니라 formation 대상 중 수신한 ID 반환
+    received = reachable_ids & formation_ids
+
+
+    
     # 이동 모드 전환은 그룹 전체에 명령이 전달될 수 있을 때만 원자적으로 적용한다.
     # 일부만 변경하면 RIGID/FLEXIBLE 로봇이 혼재하므로 아무에게도 적용하지 않는다.
     if command in ("SET_RIGID", "SET_FLEXIBLE", "SET_TURN_DIRECTIONS") and (
@@ -1503,10 +1504,10 @@ def compute_runtime_anchor_hops(
     robots_by_id: dict[int, environment.Robot],
     active_branch_id: str,
 ) -> dict[int, int]:
-    """현재 Anchor-rooted 통신 그래프의 최소 Hop 수를 계산한다.
+    """Anchor 기준 전체 통신 그래프에서 최소 Hop 수를 계산한다.
 
-    NORMAL 중 Anchor 후방 후보 및 현재 Branch의 SHEPHERD만
-    그래프에 포함한다. 역할과 로봇 위치는 변경하지 않는다.
+    관측된 모든 통신 참여 로봇을 역할과 관계없이 포함한다.
+    로봇의 역할과 위치는 변경하지 않는다.
     """
 
     # 1. 현재 Anchor 기준 상대 위치를 ID별로 저장
@@ -1524,22 +1525,11 @@ def compute_runtime_anchor_hops(
         if rid == observation.lidar_robot_id or rid not in robots_by_id:
             continue
 
-        robot = robots_by_id[rid]
+        # robot = robots_by_id[rid]
 
-        # 현재 Backtracking Branch의 기존 Shepherd
-        current_shepherd = (
-            robot.role == "SHEPHERD"
-            and robot.role_branch == active_branch_id
-        )
-
-        # 신규 모집 가능한 후방 NORMAL
-        recruitable_normal = (
-            robot.role == "NORMAL"
-            and pos.x < -environment.ROBOT_RADIUS
-        )
-
-        if current_shepherd or recruitable_normal:
-            eligible[rid] = pos
+        # Anchor를 제외한 관측 가능한 로봇은 역할과 관계없이
+        # 통신 중계 그래프에 참여할 수 있다.
+        eligible[rid] = pos
 
     # 3. Anchor와 직접 통신 가능한 로봇을 Hop 1로 설정
     hops = {}
@@ -1589,7 +1579,7 @@ def compute_dynamic_shepherd_role_changes(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
     active_branch_id: str,
-    max_hops: int = 2,
+    max_hops: int = BACKTRACK_FIXED_HOPS,
 ) -> tuple[set[int], set[int], set[int]]:
     """현재 Hop 수를 기준으로 Shepherd 역할 전환 대상을 계산한다.
 
@@ -1618,6 +1608,12 @@ def compute_dynamic_shepherd_role_changes(
     to_release: set[int] = set()
     to_keep: set[int] = set()
 
+    # 로봇별 Anchor 기준 상대 위치
+    positions = dict(zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ))
+
     # 3. 현재 관측된 로봇만 확인
     for rid in observation.robot_ids:
 
@@ -1641,7 +1637,8 @@ def compute_dynamic_shepherd_role_changes(
             else:
                 to_release.add(rid)
 
-        # 5. 새로 모집 가능한 NORMAL
+        # 5. Anchor 후방의 NORMAL만 신규 Shepherd 후보로 선정
+        # NORMAL: Anchor 기준 최대 Hop 이내면 Shepherd 모집
         elif robot.role == "NORMAL":
             if hop is not None and hop <= max_hops:
                 to_recruit.add(rid)
@@ -1649,6 +1646,92 @@ def compute_dynamic_shepherd_role_changes(
         # MARKER 및 다른 Branch의 SHEPHERD는 변경하지 않음
 
     return to_recruit, to_release, to_keep
+
+
+
+
+def apply_dynamic_shepherd_role_switching(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    active_branch_id: str,
+    max_hops: int = BACKTRACK_FIXED_HOPS,
+) -> dict:
+
+    # 1. 현재 Hop 기준 모집, 해제, 유지 대상 계산
+    to_recruit, to_release, to_keep = (
+        compute_dynamic_shepherd_role_changes(
+            observation=observation,
+            robots_by_id=robots_by_id,
+            active_branch_id=active_branch_id,
+            max_hops=max_hops,
+        )
+    )
+
+    # 2. 현재 Branch의 기존 Shepherd 전체 확인
+    current_shepherds = {
+        rid
+        for rid in observation.robot_ids
+        if rid in robots_by_id
+        and robots_by_id[rid].role == "SHEPHERD"
+        and robots_by_id[rid].role_branch == active_branch_id
+    }
+
+    # 3. FORM/RELEASE 명령 수신 확인 대상
+    # 실제 명령 중계는 전체 연결 통신망을 통해 수행
+    # 역할 변경은 target_ids에 지정된 로봇에만 적용
+    command_ids = current_shepherds | to_recruit | to_release
+
+    # 4. 새 NORMAL에게 FORM 명령 전달
+    received_form = set()
+
+    if to_recruit:
+        received = relay_backtracking_shepherd_command(
+            observation=observation,
+            robots_by_id=robots_by_id,
+            seed_id=None,
+            formation_ids=command_ids,
+            branch_id=active_branch_id,
+            command="FORM",
+            target_ids=to_recruit,
+        )
+
+        received_form = received & to_recruit
+
+    # 5. 해제 대상 Shepherd에게 RELEASE 전달
+    received_release = set()
+
+    if to_release:
+        received = relay_backtracking_shepherd_command(
+            observation=observation,
+            robots_by_id=robots_by_id,
+            seed_id=None,
+            formation_ids=command_ids,
+            branch_id=active_branch_id,
+            command="RELEASE",
+            target_ids=to_release,
+        )
+
+        received_release = received & to_release
+
+    # 6. 통신 불가로 RELEASE하지 못한 대상
+    pending_release = to_release - received_release
+
+    # 7. 현재 관측된 활성 Shepherd 구성원 갱신
+    active_shepherds = {
+        rid
+        for rid in observation.robot_ids
+        if rid in robots_by_id
+        and robots_by_id[rid].role == "SHEPHERD"
+        and robots_by_id[rid].role_branch == active_branch_id
+    }
+
+    return {
+        "recruited": received_form,
+        "released": received_release,
+        "kept": to_keep,
+        "pending_release": pending_release,
+        "active_shepherds": active_shepherds,
+    }
 
 
 

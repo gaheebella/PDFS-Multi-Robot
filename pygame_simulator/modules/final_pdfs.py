@@ -1295,8 +1295,9 @@ def main() -> None:
                                 if not push_ready:
                                     release_shepherd_group(set(cohort_ids), robots_by_id)
                                 else:
-                                        # 6-3-5. Shepherd membership LOCK
-                                        # Parent Junction 복귀 전까지 Anchor-rooted cohort를 재선정하지 않는다.
+                                        # 6-3-5. 초기 Backtracking Shepherd 등록
+                                        # PRESSURE_PUSH 중 Anchor 기준 Hop에 따라
+                                        # Shepherd 구성원이 동적으로 변경된다.
                                         backtrack_formation_ids = set(captured_ids)
                                         backtrack_chain_order = list(captured_ids)
                                         branch_states[active_branch_id]["backtrack_shepherd_ids"] = set(captured_ids)
@@ -2827,7 +2828,7 @@ def main() -> None:
 
 
             # ==========================================
-            # Dynamic Recruitment - Candidate Detection
+            # Dynamic Shepherd Role Switching
             # ==========================================
             if (
                 ENABLE_DYNAMIC_RECRUITMENT
@@ -2836,7 +2837,7 @@ def main() -> None:
                 and backtrack_formation_ids
                 and substep_index == 0
             ):
-                # 물리 이동 이후 최신 관측 생성
+                # 1. 최신 Anchor-local 관측
                 dynamic_observation = LocalObservationBuilder.build(
                     anchor,
                     robots,
@@ -2844,20 +2845,79 @@ def main() -> None:
                     anchor_yaw_deg,
                 )
 
-                # 추가 모집 가능한 NORMAL 후보 검색
-                dynamic_candidates = find_dynamic_recruitment_candidates(
-                    dynamic_observation,
-                    robots_by_id,
-                    backtrack_formation_ids,
+                # 2. Hop 기준 FORM / RELEASE 명령 실행
+                switch_result = apply_dynamic_shepherd_role_switching(
+                    observation=dynamic_observation,
+                    robots_by_id=robots_by_id,
+                    active_branch_id=active_branch_id,
+                    max_hops=BACKTRACK_FIXED_HOPS,
                 )
 
+                # 3. 새로 모집된 FORM Shepherd 확인
+                form_ids = {
+                    rid
+                    for rid, robot in robots_by_id.items()
+                    if (
+                        robot.role == "SHEPHERD"
+                        and robot.role_branch == active_branch_id
+                        and getattr(robot, "shepherd_mode", None) == "FORM"
+                    )
+                }
+
+                # 4. FORM Shepherd에게 PUSH 명령
+                received_push = set()
+
+                if form_ids:
+                    received_push = relay_backtracking_shepherd_command(
+                        observation=dynamic_observation,
+                        robots_by_id=robots_by_id,
+                        seed_id=None,
+                        formation_ids=set(form_ids),
+                        branch_id=active_branch_id,
+                        command="PUSH",
+                        target_ids=set(form_ids),
+                    )
+
+                # 5. 실제 PUSH 상태인 Shepherd 확인
+                active_push_ids = {
+                    rid
+                    for rid, robot in robots_by_id.items()
+                    if (
+                        robot.role == "SHEPHERD"
+                        and robot.role_branch == active_branch_id
+                        and getattr(robot, "shepherd_mode", None) == "PUSH"
+                    )
+                }
+
+                # 6. 기존 순서를 유지하면서 그룹 갱신
+                backtrack_chain_order = [
+                    rid
+                    for rid in backtrack_chain_order
+                    if rid in active_push_ids
+                ]
+
+                existing_ids = set(backtrack_chain_order)
+
+                backtrack_chain_order.extend(
+                    sorted(active_push_ids - existing_ids)
+                )
+
+                backtrack_formation_ids = set(active_push_ids)
+
+                branch_states[active_branch_id][
+                    "backtrack_shepherd_ids"
+                ] = set(active_push_ids)
+
+                # 7. 실행 결과 로그
                 print(
-                    "[DynamicRecruitmentCandidates] "
+                    "[DynamicRoleSwitchingApplied] "
                     f"branch={active_branch_id} "
-                    f"count={len(dynamic_candidates)} "
-                    f"ids={dynamic_candidates}"
+                    f"recruited={sorted(switch_result['recruited'])} "
+                    f"released={sorted(switch_result['released'])} "
+                    f"pending_release={sorted(switch_result['pending_release'])} "
+                    f"push_ready={sorted(received_push)} "
+                    f"active_push_count={len(active_push_ids)}"
                 )
-
 
 
 
