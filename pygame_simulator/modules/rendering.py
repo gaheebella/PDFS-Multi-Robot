@@ -203,14 +203,25 @@ def draw_robots(
             )
             continue
 
-        # SHEPHERD: Shepherd 전용 색상으로 표시
+        # SHEPHERD: NORMAL과 동일한 바깥 크기로 표시
         if robot.role == "SHEPHERD":
+
+            # NORMAL과 동일한 3픽셀 외곽
+            pygame.draw.circle(
+                surface,
+                (25, 45, 90),
+                center,
+                3,
+            )
+
+            # Shepherd 색상으로 내부 표시
             pygame.draw.circle(
                 surface,
                 COLORS["shepherd"],
                 center,
-                display_radius,
+                ROBOT_DRAW_RADIUS,
             )
+
             continue
 
         # 그 외 역할의 로봇은 기본 색상으로 표시

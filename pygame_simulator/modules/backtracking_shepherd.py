@@ -1078,10 +1078,27 @@ def update_individual_shepherd_push(
                 continue
             selected = heading
             selected_normals = normal_contacts
+
+            if rid in (138, 157, 192):
+                print(
+                    "[ShepherdHeadingSelected] "
+                    f"id={rid} "
+                    f"commanded_yaw={commanded_yaw:.2f} "
+                    f"turn_offset={turn_deg:.2f} "
+                    f"selected_yaw={heading.as_polar()[1]:.2f}"
+                )
+
             break
         robot.previous_position.update(old)
         if selected is None:
             blocked += 1
+            if rid in (138, 157, 192):
+                print(
+                    "[ShepherdMovementBlocked] "
+                    f"id={rid} "
+                    f"commanded_yaw={commanded_yaw:.2f} "
+                    f"reasons={sorted(rejected_reasons)}"
+                )
             for reason in rejected_reasons:
                 block_causes[reason] += 1
             if len(blocked_samples) < 5:
@@ -1096,6 +1113,19 @@ def update_individual_shepherd_push(
             robot.observed_velocity.update(selected * speed)
             robot.commanded_velocity.update(selected * speed)
             moved += 1
+
+        if selected is not None and rid in (138, 192):
+            progress = delta.dot(forward)
+            print(
+                "[ShepherdActualMotion] "
+                f"id={rid} "
+                f"command_yaw={commanded_yaw:.2f} "
+                f"selected_angle={selected.as_polar()[1]:.2f} "
+                f"distance={delta.length():.5f} "
+                f"forward_progress={progress:.5f} "
+                f"position=({robot.position.x:.2f}, "
+                f"{robot.position.y:.2f})"
+            )
         robot.acceleration.update(0, 0)
     role_debug('flexible-corner-push',
                f'[FlexibleCornerPush] moved={moved} blocked={blocked} total={len(active_ids)} '
@@ -1653,8 +1683,16 @@ def compute_dynamic_shepherd_role_changes(
         observation.relative_positions,
     ))
 
-    # 3. 현재 관측된 로봇만 확인
-    for rid in observation.robot_ids:
+    # 3. 현재 관측 로봇 + 기존 Backtracking Shepherd 전체 검사
+    # 관측 누락된 기존 Shepherd는 hops.get(rid) == None 으로 해제 대상이 된다.
+    current_branch_shepherds = {
+        rid for rid, robot in robots_by_id.items()
+        if robot.role == "SHEPHERD"
+        and robot.role_branch == active_branch_id
+    }
+    candidate_ids = set(observation.robot_ids) | current_branch_shepherds
+
+    for rid in candidate_ids:
 
         # Anchor 자신 또는 존재하지 않는 로봇 제외
         if rid == observation.lidar_robot_id:
@@ -1706,13 +1744,62 @@ def apply_dynamic_shepherd_role_switching(
         )
     )
 
+    # Anchor 메시지 도달 가능 여부를 물리 로봇의 로컬 lease로 모델링
+    # 직접 명령 없는 끊김 상황에서 마지막 수신 이후 자동 NORMAL 복귀.
+    # 이는 즉시 전역명령이 아니라 분산 로봇에서 구현 가능한 타임아웃 규칙.
+    reachable_hops = compute_runtime_anchor_hops(
+        observation, robots_by_id, active_branch_id
+    )
+
+
+    # 현재 통신 그래프의 Hop 분포 확인
+    hop_counts = {}
+
+    for hop in reachable_hops.values():
+        hop_counts[hop] = hop_counts.get(hop, 0) + 1
+
+    current_ids = {
+        rid
+        for rid, robot in robots_by_id.items()
+        if (
+            robot.role == "SHEPHERD"
+            and robot.role_branch == active_branch_id
+        )
+    }
+
+    # 현재 Shepherd 중 Anchor에서 도달 가능한 로봇
+    connected_ids = current_ids & set(reachable_hops)
+
+    # 현재 Shepherd 중 통신 연결이 없는 로봇
+    disconnected_ids = current_ids - set(reachable_hops)
+
+    print(
+        "[DynamicHopDebug] "
+        f"time={observation.timestamp:.3f} "
+        f"max_hops={max_hops} "
+        f"hop_counts={dict(sorted(hop_counts.items()))} "
+        f"shepherds={len(current_ids)} "
+        f"connected={len(connected_ids)} "
+        f"disconnected={sorted(disconnected_ids)} "
+        f"hop_138={reachable_hops.get(138)} "
+        f"hop_192={reachable_hops.get(192)}"
+    )
+
+
+    now = environment.simulation_time
+    timeout_s = 0.5  # 실험용 통신 lease. 실제 환경에서는 조정/검증 필요
+    for rid, robot in robots_by_id.items():
+        if robot.role == "SHEPHERD" and robot.role_branch == active_branch_id:
+            if rid in reachable_hops:
+                robot.last_anchor_role_message_time = now
+            elif not hasattr(robot, "last_anchor_role_message_time"):
+                robot.last_anchor_role_message_time = now
+
     # 2. 현재 Branch의 기존 Shepherd 전체 확인
     current_shepherds = {
-        rid
-        for rid in observation.robot_ids
-        if rid in robots_by_id
-        and robots_by_id[rid].role == "SHEPHERD"
-        and robots_by_id[rid].role_branch == active_branch_id
+        rid for rid, robot in robots_by_id.items()
+        if robot.role == "SHEPHERD"
+        and robot.role_branch == active_branch_id
     }
 
     # 3. FORM/RELEASE 명령 수신 확인 대상
@@ -1752,21 +1839,29 @@ def apply_dynamic_shepherd_role_switching(
 
         received_release = received & to_release
 
-    # 6. 통신 불가로 RELEASE하지 못한 대상
+    # 6. 통신 단절 시 로봇 로컬 timeout에 따른 역할 해제
+    # 연결된 5-Hop 이상은 위 RELEASE 명령으로 즉시 해제된다.
     pending_release = to_release - received_release
+    expired_release = set()
+    for rid in pending_release:
+        robot = robots_by_id[rid]
+        last = getattr(robot, "last_anchor_role_message_time", now)
+        if now - last >= timeout_s:
+            release_robot_to_normal(robot)
+            expired_release.add(rid)
+    pending_release.difference_update(expired_release)
 
     # 7. 현재 관측된 활성 Shepherd 구성원 갱신
     active_shepherds = {
-        rid
-        for rid in observation.robot_ids
-        if rid in robots_by_id
-        and robots_by_id[rid].role == "SHEPHERD"
-        and robots_by_id[rid].role_branch == active_branch_id
+        rid for rid, robot in robots_by_id.items()
+        if robot.role == "SHEPHERD"
+        and robot.role_branch == active_branch_id
     }
 
     return {
         "recruited": received_form,
-        "released": received_release,
+        "released": received_release | expired_release,
+        "timeout_released": expired_release,
         "kept": to_keep,
         "pending_release": pending_release,
         "active_shepherds": active_shepherds,

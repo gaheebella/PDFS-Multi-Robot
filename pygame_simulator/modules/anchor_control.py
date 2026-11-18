@@ -750,6 +750,20 @@ class BacktrackCornerPlan:
     turned_ids: set[int] = field(default_factory=set)
     turn_start_new_progress: dict[int, float] = field(default_factory=dict)
     cleared_ids: set[int] = field(default_factory=set)
+    # Shepherd별 코너 회전 시작 후 누적 전진 거리
+    turn_travel_by_id: dict[int, float] = field(
+        default_factory=dict
+    )
+
+    # Shepherd별 직전 관측 위치 (코너 진입 좌표계)
+    last_position_by_id: dict[int, pygame.Vector2] = field(
+        default_factory=dict
+    )
+
+    # Shepherd별 마지막으로 계산한 이동 방향
+    last_heading_by_id: dict[int, float] = field(
+        default_factory=dict
+    )
 
 
 def create_backtrack_corner_plan(
@@ -771,6 +785,18 @@ def create_backtrack_corner_plan(
     # Estimated intersection between corridor centerlines. This is a
     # heuristic, NOT yet a measured corner-center estimate.
     gate_distance = max(0.0, front_distance - 0.5 * width - robot_radius)
+    print(
+    "[CornerPlanGeometry] "
+    f"anchor_yaw={anchor_yaw_deg:.2f} "
+    f"old_yaw={old_return_yaw_deg:.2f} "
+    f"turn_angle={turn_angle_deg:.2f} "
+    f"new_yaw={new_yaw_deg:.2f} "
+    f"front_distance={front_distance:.2f} "
+    f"gate_distance={gate_distance:.2f} "
+    f"gate=({(old_axis.normalize() * gate_distance).x:.2f}, "
+    f"{(old_axis.normalize() * gate_distance).y:.2f})"
+    )
+    
     return BacktrackCornerPlan(
         entry_yaw_deg=anchor_yaw_deg,
         old_yaw_deg=old_return_yaw_deg,
@@ -781,6 +807,143 @@ def create_backtrack_corner_plan(
         width=width,
     )
 
+
+
+def follow_corner_shepherds_locally(
+    anchor: environment.Robot,
+    robots: list[environment.Robot],
+    lidar: AnchorLidar,
+    shepherd_ids: set[int],
+    yaw_degrees: float,
+    dt: float,
+) -> tuple[pygame.Vector2, str]:
+    """Follow moving Shepherds using Anchor-local positions and velocities.
+
+    Preserve already reachable Shepherd links; when disconnected, allow a
+    collision-free recovery step only if it improves nearest link distance.
+    No global map, fixed robot targets, or group-rigid movements are used.
+    """
+    if dt <= 0 or not shepherd_ids:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "NO_ACTIVE_SHEPHERDS"
+
+    lidar.scan(anchor.position, yaw_degrees)
+    before = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+    local_pos = dict(zip(before.robot_ids, before.relative_positions))
+    local_vel = dict(zip(before.robot_ids, before.velocities))
+    robot_by_id = {robot.robot_id: robot for robot in robots}
+
+    # Both NORMAL and SHEPHERD robots can relay communication.
+    def reachable(observation: LocalObservation) -> set[int]:
+        positions = {
+            rid: pos for rid, pos in zip(
+                observation.robot_ids, observation.relative_positions
+            ) if rid != observation.lidar_robot_id and rid in robot_by_id
+        }
+        seen = {
+            rid for rid, pos in positions.items()
+            if pos.length() <= environment.COMM_RANGE
+        }
+        queue = deque(seen)
+        while queue:
+            source = queue.popleft()
+            for rid, pos in positions.items():
+                if rid not in seen and (pos - positions[source]).length() <= environment.COMM_RANGE:
+                    seen.add(rid)
+                    queue.append(rid)
+        return seen
+
+    before_reached = reachable(before) & shepherd_ids
+    minimum_clearance = 2.0 * environment.ROBOT_RADIUS + 1e-3
+
+    # Candidate direction comes from an actually moving Shepherd, not from a
+    # speculative global way-point or an unrelated LiDAR free gap.
+    candidates = []
+    for rid in shepherd_ids:
+        if rid not in local_pos or rid not in local_vel:
+            continue
+        if rid not in robot_by_id or robot_by_id[rid].role != "SHEPHERD":
+            continue
+        velocity = pygame.Vector2(local_vel[rid])
+        if velocity.length_squared() <= 1e-8:
+            continue
+        unit = velocity.normalize()
+        depth = local_pos[rid].dot(unit)
+        if depth <= minimum_clearance:
+            continue
+        candidates.append((local_pos[rid].length(), rid, unit, depth, velocity.length()))
+
+    if not candidates:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "NO_MOVING_SHEPHERD_AHEAD"
+
+    candidates.sort(key=lambda item: item[0])
+    _, follow_id, direction, depth, leader_speed = candidates[0]
+    speed = min(
+        ANCHOR_FORWARD_SPEED,
+        leader_speed,
+        max(0.0, (depth - minimum_clearance) / dt),
+    )
+    if speed <= 1e-6:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "NO_FORWARD_CLEARANCE"
+
+    prev_position = anchor.position.copy()
+    prev_previous = anchor.previous_position.copy()
+    prev_velocity = anchor.velocity.copy()
+    prev_command = anchor.commanded_velocity.copy()
+    prev_observed = anchor.observed_velocity.copy()
+    prev_accel = anchor.acceleration.copy()
+
+    nearest_before = min(
+        (local_pos[rid].length() for rid in shepherd_ids if rid in local_pos),
+        default=float("inf"),
+    )
+    # Check all local robots, not only Shepherds, to avoid passing through NORMAL.
+    for fraction in (1.0, 0.75, 0.5, 0.25, 0.125):
+        anchor.position.update(prev_position)
+        anchor.previous_position.update(prev_previous)
+        delta = integrate_anchor_local_command(
+            anchor, direction * speed * fraction, yaw_degrees, dt
+        )
+        if delta.length_squared() <= 1e-12:
+            continue
+        if any(
+            (pos - delta).length() < anchor.radius + robot_by_id[rid].radius - 1e-5
+            and (pos - delta).length() < pos.length() - 1e-7
+            for rid, pos in local_pos.items()
+            if rid != before.lidar_robot_id and rid in robot_by_id
+        ):
+            continue
+
+        lidar.scan(anchor.position, yaw_degrees)
+        after = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+        after_reached = reachable(after) & shepherd_ids
+        after_positions = dict(zip(after.robot_ids, after.relative_positions))
+        nearest_after = min(
+            (after_positions[rid].length() for rid in shepherd_ids if rid in after_positions),
+            default=float("inf"),
+        )
+        # Connected links must not be lost. If links are already broken,
+        # the Anchor may approach the disconnected cohort to recover them.
+        no_link_loss = before_reached <= after_reached
+        recovery = (
+            before_reached != shepherd_ids
+            and nearest_after < nearest_before - 1e-7
+        )
+        if no_link_loss and (bool(after_reached) or recovery):
+            return delta, f"FOLLOW_{follow_id}_FRACTION_{fraction:.3f}"
+
+    # Every attempted candidate rejected; restore all physical state.
+    anchor.position.update(prev_position)
+    anchor.previous_position.update(prev_previous)
+    anchor.velocity.update(prev_velocity)
+    anchor.commanded_velocity.update(prev_command)
+    anchor.observed_velocity.update(prev_observed)
+    anchor.acceleration.update(prev_accel)
+    lidar.scan(anchor.position, yaw_degrees)
+    stop_anchor(anchor)
+    return pygame.Vector2(), "NO_SAFE_CONNECTED_STEP"
 
 def advance_backtrack_corner_plan(
     plan: BacktrackCornerPlan,
@@ -794,6 +957,9 @@ def advance_backtrack_corner_plan(
 
 
 
+
+
+
 def backtrack_corner_shepherd_directions(
     plan: BacktrackCornerPlan,
     observation: LocalObservation,
@@ -802,13 +968,13 @@ def backtrack_corner_shepherd_directions(
     robot_radius: float,
 ) -> tuple[dict[int, float], set[int]]:
     """
-    Anchor가 기록한 코너 정보를 이용하여
-    Shepherd별 이동 방향을 계산한다.
+    Shepherd별 실제 이동 거리에 기반한 점진적 코너 회전.
 
-    코너 전: old_yaw
-    코너 도달 후: new_yaw
+    - 코너 접근: 기존 복귀 방향 유지
+    - 코너 진입: 이동 거리에 따라 방향 점진 변경
+    - 코너 통과: 새 통로 방향 유지
 
-    다른 Shepherd의 회전 완료를 기다리지 않는다.
+    전역 좌표 및 로봇별 목표 지점은 사용하지 않는다.
     """
 
     local_positions = dict(zip(
@@ -816,27 +982,50 @@ def backtrack_corner_shepherd_directions(
         observation.relative_positions,
     ))
 
-    directions: dict[int, float] = {}
+    directions = {}
 
-    # 더 이상 Shepherd가 아닌 ID는 이전 코너 기록에서 제외
-    plan.turned_ids.intersection_update(shepherd_ids)
-    plan.cleared_ids.intersection_update(shepherd_ids)
+    # 현재 Shepherd 집합이 일시적으로 바뀌어도 코너 회전 이력은 유지한다.
+    # 코너 계획이 종료될 때 전체 이력을 폐기한다.
+
+    # 기존 방향에서 새로운 방향까지의 최단 각도 차이
+    yaw_delta = normalize_angle(
+        plan.new_yaw_deg - plan.old_yaw_deg
+    )
+
+    # 실험용 회전 길이: 코너 폭과 회전각을 기준으로 설정
+    # 회전 반경을 통로 반폭으로 가정한 초기값
+    turn_radius = max(
+        2.0 * robot_radius,
+        0.5 * plan.width,
+    )
+
+    turn_length = max(
+        3.0 * robot_radius,
+        turn_radius * math.radians(abs(yaw_delta)),
+    )
+
+    # 회전을 시작할 코너 진입 여유 거리
+    entry_margin = max(
+        robot_radius,
+        0.15 * plan.width,
+    )
 
     for rid in shepherd_ids:
 
         position_local = local_positions.get(rid)
 
-        # 현재 상대 위치를 관측하지 못한 로봇은 이전 회전 상태를 유지한다.
-        # 실제 명령 수신 가능 여부는 relay 함수에서 판단.
+        # 관측 누락 시 마지막 방향 유지
         if position_local is None:
-            directions[rid] = (
+            directions[rid] = plan.last_heading_by_id.get(
+                rid,
                 plan.new_yaw_deg
                 if rid in plan.turned_ids
-                else plan.old_yaw_deg
+                else plan.old_yaw_deg,
             )
             continue
 
-        # 현재 Anchor 기준 상대 위치를 코너 감지 당시의 좌표계로 변환
+        # 현재 Anchor 기준 상대 위치를
+        # 코너 최초 관측 시점의 좌표계로 변환
         robot_in_entry = (
             plan.anchor_displacement_local
             + position_local.rotate(
@@ -845,59 +1034,146 @@ def backtrack_corner_shepherd_directions(
             )
         )
 
-        # 추정한 코너 기준 위치에서의 상대 변위
-        from_gate = (
-            robot_in_entry - plan.gate_local
-        )
+        from_gate = robot_in_entry - plan.gate_local
 
-        # 기존 통로와 새 통로 방향으로 투영
-        old_progress = from_gate.dot(
-            plan.old_axis
-        )
+        old_progress = from_gate.dot(plan.old_axis)
+        new_progress = from_gate.dot(plan.new_axis)
 
-        new_progress = from_gate.dot(
-            plan.new_axis
-        )
+        # 직전 관측 위치
+        previous_position = plan.last_position_by_id.get(rid)
 
-        # 아직 회전하지 않은 로봇이
-        # 코너 기준선에 도달하면 회전 시작
-        if (
-            rid not in plan.turned_ids
-            and old_progress >= 0.0
-        ):
-            plan.turned_ids.add(rid)
+        # 아직 코너에 진입하지 않은 경우
+        if rid not in plan.turned_ids:
 
-            plan.turn_start_new_progress[rid] = (
-                new_progress
-            )
+            directions[rid] = plan.old_yaw_deg
 
-        # 이미 회전을 시작한 로봇은
-        # 다시 기존 방향으로 돌아가지 않는다.
-        if rid in plan.turned_ids:
+            # 코너 진입 영역에 도달하면 회전 시작
+            if old_progress >= -entry_margin:
 
-            directions[rid] = plan.new_yaw_deg
+                plan.turned_ids.add(rid)
 
-            start_progress = (
-                plan.turn_start_new_progress.get(rid)
-            )
+                plan.turn_travel_by_id[rid] = 0.0
 
-            if start_progress is not None:
-
-                required_progress = max(
-                    3.0 * robot_radius,
-                    0.4 * plan.width,
+                plan.turn_start_new_progress[rid] = (
+                    new_progress
                 )
 
-                if (
-                    new_progress - start_progress
-                    >= required_progress
-                ):
-                    plan.cleared_ids.add(rid)
+                print(
+                    "[ShepherdTurnStarted] "
+                    f"id={rid} "
+                    f"old_progress={old_progress:.3f}"
+                )
 
-        else:
-            # 아직 코너에 도달하지 않은 로봇은
-            # 기존 복귀 방향으로 계속 전진
-            directions[rid] = plan.old_yaw_deg
+        # 회전을 시작한 경우
+        if rid in plan.turned_ids:
+
+            traveled = plan.turn_travel_by_id.get(
+                rid, 0.0
+            )
+
+            # 실제 로봇 이동량을 계산
+            if previous_position is not None:
+
+                displacement = (
+                    robot_in_entry - previous_position
+                )
+
+                previous_yaw = (
+                    plan.last_heading_by_id.get(
+                        rid, plan.old_yaw_deg
+                    )
+                )
+
+                previous_axis = pygame.Vector2(
+                    1.0, 0.0
+                ).rotate(
+                    previous_yaw - plan.entry_yaw_deg
+                )
+
+                # 직전 명령 방향으로 실제 전진한 거리만 누적
+                forward_step = max(
+                    0.0,
+                    displacement.dot(previous_axis),
+                )
+
+                traveled += forward_step
+
+                plan.turn_travel_by_id[rid] = traveled
+
+            # 0부터 1까지의 회전 진행 비율
+            progress = min(
+                1.0,
+                traveled / max(turn_length, 1e-6),
+            )
+
+            # Smoothstep: 회전 시작과 끝에서
+            # 각도 변화율이 부드럽게 바뀌도록 함
+            smooth_progress = (
+                progress * progress
+                * (3.0 - 2.0 * progress)
+            )
+
+            # Shepherd별 실제 진행량에 따른 방향
+            commanded_yaw = normalize_angle(
+                plan.old_yaw_deg
+                + yaw_delta * smooth_progress
+            )
+
+            directions[rid] = commanded_yaw
+
+            # 새 통로 안에 실제 진입했는지 검사
+            lateral_offset = abs(
+                from_gate.cross(plan.new_axis)
+            )
+
+            safe_half_width = max(
+                0.0,
+                0.5 * plan.width - robot_radius
+            )
+
+            start_progress = (
+                plan.turn_start_new_progress.get(
+                    rid, new_progress
+                )
+            )
+
+            required_progress = max(
+                3.0 * robot_radius,
+                0.4 * plan.width,
+            )
+
+            if (
+                progress >= 1.0
+                and new_progress - start_progress
+                    >= required_progress
+                and lateral_offset <= safe_half_width
+            ):
+                plan.cleared_ids.add(rid)
+
+        # 회전 완료 상태면 새 방향 고정
+        if rid in plan.cleared_ids:
+            directions[rid] = plan.new_yaw_deg
+
+        # 다음 주기에 사용할 위치와 방향 저장
+        plan.last_position_by_id[rid] = (
+            robot_in_entry.copy()
+        )
+
+        plan.last_heading_by_id[rid] = (
+            directions[rid]
+        )
+
+        if rid in (138, 157, 192):
+            print(
+                "[ShepherdTurnProgress] "
+                f"id={rid} "
+                f"traveled={plan.turn_travel_by_id.get(rid, 0.0):.3f} "
+                f"turn_length={turn_length:.3f} "
+                f"yaw={directions[rid]:.2f} "
+                f"old_progress={old_progress:.3f} "
+                f"new_progress={new_progress:.3f} "
+                f"cleared={rid in plan.cleared_ids}"
+            )
 
     return directions, set(plan.cleared_ids)
 
