@@ -410,15 +410,15 @@ def relay_backtracking_shepherd_command(
     received = reachable_ids & formation_ids
 
 
-    
-    # 이동 모드 전환은 그룹 전체에 명령이 전달될 수 있을 때만 원자적으로 적용한다.
-    # 일부만 변경하면 RIGID/FLEXIBLE 로봇이 혼재하므로 아무에게도 적용하지 않는다.
-    if command in ("SET_RIGID", "SET_FLEXIBLE", "SET_TURN_DIRECTIONS") and (
+    # 그룹 전체 모드 전환에는 기존 전원 수신 검사 유지
+    if command in ("SET_RIGID", "SET_FLEXIBLE") and (
         received != formation_ids
         or any(
             robots_by_id[rid].role != "SHEPHERD"
             or robots_by_id[rid].role_branch != branch_id
-            or getattr(robots_by_id[rid], "shepherd_mode", None) != "PUSH"
+            or getattr(
+                robots_by_id[rid], "shepherd_mode", None
+            ) != "PUSH"
             for rid in formation_ids
         )
     ):
@@ -429,13 +429,36 @@ def relay_backtracking_shepherd_command(
         )
         return received
 
+    # 개별 방향 명령은 수신한 유효한 Shepherd에게만 적용
+    if command == "SET_TURN_DIRECTIONS":
+        received = {
+            rid for rid in received
+            if (
+                robots_by_id[rid].role == "SHEPHERD"
+                and robots_by_id[rid].role_branch == branch_id
+                and getattr(
+                    robots_by_id[rid], "shepherd_mode", None
+                ) == "PUSH"
+            )
+        }
+
+
+    
+    # Anchor가 전달한 Shepherd별 방향 명령 검증
+    # RIGID/FLEXIBLE 이동 모드는 검사하지 않음
     if command == "SET_TURN_DIRECTIONS" and (
-        turn_yaw_by_id is None or set(turn_yaw_by_id) != formation_ids
-        or any(not math.isfinite(yaw) for yaw in turn_yaw_by_id.values())
-        or any(getattr(robots_by_id[rid], "shepherd_motion_mode", None) != "FLEXIBLE"
-               for rid in formation_ids)
+        turn_yaw_by_id is None
+        or set(turn_yaw_by_id) != formation_ids
+        or any(
+            not math.isfinite(yaw)
+            for yaw in turn_yaw_by_id.values()
+        )
     ):
-        print(f"[ShepherdTurnCommandPending] branch={branch_id} reason=INVALID_PAYLOAD_OR_MODE")
+        print(
+            "[ShepherdTurnCommandPending] "
+            f"branch={branch_id} "
+            "reason=INVALID_DIRECTION_PAYLOAD"
+        )
         return set()
 
     
@@ -476,7 +499,7 @@ def relay_backtracking_shepherd_command(
         elif command == "PUSH":
             # formation 완료 후 Junction 방향 Pressure Push 단계로 전환
             robot.shepherd_mode = "PUSH"
-            robot.shepherd_motion_mode = "RIGID"
+            robot.shepherd_motion_mode = None
             robot.shepherd_turn_yaw_deg = None
             robot.role_frozen = False
             robot.role_frozen_position = None
@@ -949,7 +972,7 @@ def update_pressure_push(
 # 전체 탐색 종료 후 final Shepherd들을 Base 방향으로 이동시켜
 # 남아 있는 swarm을 최종적으로 Base 쪽으로 밀어낸다.
 
-def update_flexible_corner_push(
+def update_individual_shepherd_push(
     shepherd_ids: list[int],
     robots_by_id: dict[int, environment.Robot],
     return_yaw_deg: float,
@@ -961,10 +984,17 @@ def update_flexible_corner_push(
     NORMAL robots remain SPH-only; Shepherds locally steer away from walls/robots.
     """
     contacts: dict[int, pygame.Vector2] = {}
-    active_ids = [rid for rid in shepherd_ids if rid in robots_by_id
-                  and robots_by_id[rid].role == 'SHEPHERD'
-                  and getattr(robots_by_id[rid], 'shepherd_mode', None) == 'PUSH'
-                  and getattr(robots_by_id[rid], 'shepherd_motion_mode', None) == 'FLEXIBLE']
+    
+    # 강체/Flexible 모드 구분 없이
+    # PUSH 상태인 Shepherd는 모두 개별 이동 대상
+    active_ids = [
+        rid
+        for rid in shepherd_ids
+        if rid in robots_by_id
+        and robots_by_id[rid].role == "SHEPHERD"
+        and getattr(robots_by_id[rid], "shepherd_mode", None) == "PUSH"
+    ]
+
     active_set = set(active_ids)
     speed = BACKTRACK_PUSH_SPEED_RATIO * environment.INITIAL_SAFE_MAX_SPEED
     if speed <= environment.EPSILON or dt <= 0.0:
@@ -981,7 +1011,16 @@ def update_flexible_corner_push(
         robot = robots_by_id[rid]
         old = robot.position.copy()
         # Direction must have been sent by Anchor using the multi-hop relay.
-        commanded_yaw = getattr(robot, "shepherd_turn_yaw_deg", None)
+        
+        # Anchor가 로봇별 방향을 지정했다면 우선 적용
+        # 별도 방향이 없으면 Anchor의 공통 복귀 방향 사용
+        commanded_yaw = getattr(
+            robot, "shepherd_turn_yaw_deg", None
+        )
+
+        if commanded_yaw is None:
+            commanded_yaw = return_yaw_deg
+
         if commanded_yaw is None:
             blocked += 1
             block_causes['NO_HEADING'] += 1

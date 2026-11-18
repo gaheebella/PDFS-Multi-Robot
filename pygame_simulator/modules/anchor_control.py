@@ -793,6 +793,7 @@ def advance_backtrack_corner_plan(
     )
 
 
+
 def backtrack_corner_shepherd_directions(
     plan: BacktrackCornerPlan,
     observation: LocalObservation,
@@ -800,33 +801,107 @@ def backtrack_corner_shepherd_directions(
     shepherd_ids: set[int],
     robot_radius: float,
 ) -> tuple[dict[int, float], set[int]]:
-    """Anchor issues old/new heading per ID; no individual destination point."""
-    local_positions = dict(zip(observation.robot_ids, observation.relative_positions))
+    """
+    Anchor가 기록한 코너 정보를 이용하여
+    Shepherd별 이동 방향을 계산한다.
+
+    코너 전: old_yaw
+    코너 도달 후: new_yaw
+
+    다른 Shepherd의 회전 완료를 기다리지 않는다.
+    """
+
+    local_positions = dict(zip(
+        observation.robot_ids,
+        observation.relative_positions,
+    ))
+
     directions: dict[int, float] = {}
-    visible_ids = set(local_positions) & shepherd_ids
-    for rid in visible_ids:
-        # Current Anchor-relative observation -> frozen corner-entry frame.
+
+    # 더 이상 Shepherd가 아닌 ID는 이전 코너 기록에서 제외
+    plan.turned_ids.intersection_update(shepherd_ids)
+    plan.cleared_ids.intersection_update(shepherd_ids)
+
+    for rid in shepherd_ids:
+
+        position_local = local_positions.get(rid)
+
+        # 현재 상대 위치를 관측하지 못한 로봇은 이전 회전 상태를 유지한다.
+        # 실제 명령 수신 가능 여부는 relay 함수에서 판단.
+        if position_local is None:
+            directions[rid] = (
+                plan.new_yaw_deg
+                if rid in plan.turned_ids
+                else plan.old_yaw_deg
+            )
+            continue
+
+        # 현재 Anchor 기준 상대 위치를 코너 감지 당시의 좌표계로 변환
         robot_in_entry = (
             plan.anchor_displacement_local
-            + local_positions[rid].rotate(current_anchor_yaw_deg - plan.entry_yaw_deg)
+            + position_local.rotate(
+                current_anchor_yaw_deg
+                - plan.entry_yaw_deg
+            )
         )
-        from_gate = robot_in_entry - plan.gate_local
-        old_progress = from_gate.dot(plan.old_axis)
-        new_progress = from_gate.dot(plan.new_axis)
-        if old_progress >= 0.0 and rid not in plan.turned_ids:
+
+        # 추정한 코너 기준 위치에서의 상대 변위
+        from_gate = (
+            robot_in_entry - plan.gate_local
+        )
+
+        # 기존 통로와 새 통로 방향으로 투영
+        old_progress = from_gate.dot(
+            plan.old_axis
+        )
+
+        new_progress = from_gate.dot(
+            plan.new_axis
+        )
+
+        # 아직 회전하지 않은 로봇이
+        # 코너 기준선에 도달하면 회전 시작
+        if (
+            rid not in plan.turned_ids
+            and old_progress >= 0.0
+        ):
             plan.turned_ids.add(rid)
-            plan.turn_start_new_progress[rid] = new_progress
+
+            plan.turn_start_new_progress[rid] = (
+                new_progress
+            )
+
+        # 이미 회전을 시작한 로봇은
+        # 다시 기존 방향으로 돌아가지 않는다.
         if rid in plan.turned_ids:
+
             directions[rid] = plan.new_yaw_deg
-            # A robot is clear only once it has moved sufficiently into
-            # the next corridor, not just started turning.
-            # Require actual forward progress since this robot switched.
-            if (new_progress - plan.turn_start_new_progress[rid]
-                    >= max(3.0 * robot_radius, 0.4 * plan.width)):
-                plan.cleared_ids.add(rid)
+
+            start_progress = (
+                plan.turn_start_new_progress.get(rid)
+            )
+
+            if start_progress is not None:
+
+                required_progress = max(
+                    3.0 * robot_radius,
+                    0.4 * plan.width,
+                )
+
+                if (
+                    new_progress - start_progress
+                    >= required_progress
+                ):
+                    plan.cleared_ids.add(rid)
+
         else:
+            # 아직 코너에 도달하지 않은 로봇은
+            # 기존 복귀 방향으로 계속 전진
             directions[rid] = plan.old_yaw_deg
+
     return directions, set(plan.cleared_ids)
+
+
 
 
 # “코너인가 + 어느 방향으로 꺾어야 하는가”를 판단해서 각도를 반환하는 함수 (직접 앵커를 움직이는 함수는 아님)
