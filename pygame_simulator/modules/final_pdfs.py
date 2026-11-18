@@ -781,10 +781,7 @@ def main() -> None:
             # 이번 substep에서 Backtracking Shepherd가 NORMAL과 접촉하여 전달한 물리적 가속도를 저장
             backtrack_contact_accelerations: dict[int, pygame.Vector2] = {}
 
-            # 모든 로봇의 현재 위치를 저장. 이후 모터/SPH 위치는 일단 제안으로 처리.
-            physical_start_positions = {
-                robot.robot_id: robot.position.copy() for robot in robots
-            }
+        
 
             # simulation 시간 갱신
             environment.simulation_time += substep_dt
@@ -2937,24 +2934,7 @@ def main() -> None:
                 # 7-5. 나머지 NORMAL 로봇은 SPH 가속도를 실제 속도와 위치에 적분
                 integrate_sph_only_robot(robot, substep_dt)
 
-            # 역할과 관계없이 한 번의 공통 물리 충돌 검사를 통과한 위치만 승인.
-            physical_stalled, physical_overlaps, physical_max_depth = (
-                commit_nonpenetrating_robot_motion(
-                    robots, anchor, physical_start_positions, substep_dt,
-                )
-            )
-            if physical_overlaps and substep_index == 0:
-                print(
-                    "[PhysicalNonpenetrationViolation] "
-                    f"pairs={physical_overlaps} "
-                    f"max_depth={physical_max_depth:.6f} "
-                    f"stalled={physical_stalled}"
-                )
-
-
-
-
-
+        
             # 7-6. Pressure Push to Flow Backtracking Transition
             # Pressure Push 이후 NORMAL들의 실제 observed velocity를 확인하여 충분한 로봇이 Junction 방향으로 역류하면 FLOW_BACKTRACK으로 전환한다.
             # Pressure 값 자체를 전환 조건으로 사용하지 않는다.
