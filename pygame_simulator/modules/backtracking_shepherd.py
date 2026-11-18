@@ -1983,3 +1983,185 @@ def find_dynamic_recruitment_candidates(
 
     return sorted(candidates)
 
+
+
+# ============================================================
+# 모든 로봇의 공통 물리적 비관통 이동 승인
+# 모터/SPH가 제안한 이동량을 계산한 뒤, 실제 적용 전에 충돌 검사
+# 역할에 따른 물리 크기 차별 없음: robot.radius만 사용
+# ============================================================
+def commit_nonpenetrating_robot_motion(
+    robots: list,
+    anchor,
+    start_positions: dict[int, pygame.Vector2],
+    dt: float,
+) -> tuple[int, int, float]:
+    """Apply controller-proposed motion subject to shared disk nonpenetration.
+
+    Controllers in this simulator set position directly. Those positions are
+    treated as *proposals*: this function restores the start of the physics
+    step, then commits small collision-checked physical movements.
+
+    A touching robot may be pushed along the same displacement if it and its
+    neighbours have room. Neither agent type can pass through another disk.
+    Fixed markers / frozen agents cannot be pushed; Anchor is controlled only
+    by its own motion proposal and cannot be pushed by Shepherds.
+
+    This preserves initial non-overlap; it does not fix existing overlaps.
+    """
+    if dt <= 0:
+        return 0, 0, 0.0
+
+    agents = list(robots)
+    if not any(robot is anchor for robot in agents):
+        agents.append(anchor)
+
+    by_identity = {id(robot): robot for robot in agents}
+    original = {
+        id(robot): start_positions.get(robot.robot_id, robot.position).copy()
+        for robot in agents
+    }
+    proposed = {id(robot): robot.position.copy() for robot in agents}
+    fixed = {
+        id(robot) for robot in agents
+        if robot is not anchor
+        and (robot.role == "MARKER" or getattr(robot, "role_frozen", False))
+    }
+
+    initial_overlaps = sum(
+        (a.position - b.position).length() < a.radius + b.radius - 1e-5
+        for i, a in enumerate(agents)
+        for b in agents[i+1:]
+    )
+    # Check the *original* positions, not the proposed ones.
+    initial_overlaps = sum(
+        (original[id(a)] - original[id(b)]).length() < a.radius + b.radius - 1e-5
+        for i, a in enumerate(agents)
+        for b in agents[i+1:]
+    )
+
+    desired = {}
+    for robot in agents:
+        key = id(robot)
+        desired[key] = (
+            pygame.Vector2() if key in fixed
+            else proposed[key] - original[key]
+        )
+        robot.position.update(original[key])
+
+    smallest_radius = min(float(robot.radius) for robot in agents)
+    longest = max((delta.length() for delta in desired.values()), default=0.0)
+    step_size = max(0.25 * smallest_radius, 1e-4)
+    microsteps_required = max(1, math.ceil(longest / step_size))
+    microsteps = min(microsteps_required, 128)
+    if microsteps_required > 128:
+        # Never skip collision checks by taking overlarge steps.
+        factor = 128 / microsteps_required
+        for key in desired:
+            desired[key] *= factor
+        print(f"[PhysicalStepLimited] required={microsteps_required} applied=128")
+
+    # A successful push chain is transactional: on failure roll back everyone.
+    def attempt(robot, step, visiting, changed):
+        key = id(robot)
+        if key in visiting or key in fixed:
+            return False
+        visiting.add(key)
+        candidate = robot.position + step
+        if not physical_is_walkable(candidate, robot.radius):
+            visiting.remove(key)
+            return False
+
+        # Checking every actual robot, regardless of its assigned role.
+        for other in agents:
+            if other is robot:
+                continue
+            min_dist = robot.radius + other.radius
+            if (candidate - other.position).length_squared() >= (min_dist - 1e-6)**2:
+                continue
+            # Never allow Shepherd/NORMAL to drag or relocate the Anchor.
+            if other is anchor or id(other) in fixed or id(other) in visiting:
+                visiting.remove(key)
+                return False
+            if not attempt(other, step, visiting, changed):
+                visiting.remove(key)
+                return False
+
+        # A previously moved blocker may not have been able to clear enough.
+        if any(
+            other is not robot and
+            (candidate - other.position).length_squared() <
+            (robot.radius + other.radius - 1e-6)**2
+            for other in agents
+        ):
+            visiting.remove(key)
+            return False
+        changed.setdefault(key, robot.position.copy())
+        robot.position.update(candidate)
+        visiting.remove(key)
+        return True
+
+    def rollback(changed):
+        for key, prior in changed.items():
+            by_identity[key].position.update(prior)
+
+    # Anchor moves only under its own proposal, then Shepherd may push other
+    # movable disks; NORMAL uses its SPH-proposed displacement.
+    ordered = sorted(
+        (robot for robot in agents if id(robot) not in fixed),
+        key=lambda r: (0 if r is anchor else 1 if r.role == "SHEPHERD" else 2,
+                       r.robot_id),
+    )
+    stalled = 0
+    for _ in range(microsteps):
+        for robot in ordered:
+            step = desired[id(robot)] / microsteps
+            if step.length_squared() < 1e-16:
+                continue
+            changed = {}
+            if attempt(robot, step, set(), changed):
+                continue
+            rollback(changed)
+
+            # Move as far as possible without reaching a collision.
+            low, high = 0.0, 1.0
+            for _trial in range(12):
+                mid = (low + high) * 0.5
+                changed = {}
+                ok = attempt(robot, step * mid, set(), changed)
+                rollback(changed)
+                if ok:
+                    low = mid
+                else:
+                    high = mid
+            if low > 1e-4:
+                changed = {}
+                if not attempt(robot, step * low, set(), changed):
+                    rollback(changed)
+                    stalled += 1
+            else:
+                stalled += 1
+
+    remaining = 0
+    max_depth = 0.0
+    for i, robot in enumerate(agents):
+        for other in agents[i+1:]:
+            depth = robot.radius + other.radius - (
+                robot.position - other.position
+            ).length()
+            if depth > 1e-5:
+                remaining += 1
+                max_depth = max(max_depth, depth)
+
+    for robot in agents:
+        key = id(robot)
+        if key in fixed:
+            continue
+        velocity = (robot.position - original[key]) / dt
+        robot.previous_position.update(original[key])
+        robot.velocity.update(velocity)
+        robot.observed_velocity.update(velocity)
+
+    if initial_overlaps:
+        print(f"[PhysicalInitialOverlap] pairs={initial_overlaps}")
+    return stalled, remaining, max_depth
