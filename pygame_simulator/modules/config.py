@@ -160,6 +160,29 @@ BACKTRACK_WALL_DETACH_SPEED_RATIO = 0.35
 # NORMAL에게 Junction 방향 goal force를 주는 것이 아니라
 # robot-to-robot collision response이다.
 BACKTRACK_CONTACT_ACCEL_RATIO = 2.5
+
+
+
+# =========================================================
+# Shepherd-only SPH Pressure Trigger
+# =========================================================
+
+# 기준 밀도 대비 Pressure 활성화 임계값
+SHEPHERD_PRESSURE_RHO_ON_RATIO = 1.20
+
+# Pressure 비활성화 임계값 (Hysteresis)
+SHEPHERD_PRESSURE_RHO_OFF_RATIO = 1.05
+
+# 실제 이동 속도가 이 값보다 낮으면 정체 후보
+SHEPHERD_STALL_SPEED = (
+    0.10 * environment.INITIAL_SAFE_MAX_SPEED
+)
+
+# 세 가지 Trigger 조건이 지속되어야 하는 시간 (초)
+SHEPHERD_JAM_TIME = 0.20
+
+
+
 # =========================================================
 # Dead-end wall Shepherd
 # =========================================================

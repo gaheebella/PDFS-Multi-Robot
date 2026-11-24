@@ -967,216 +967,119 @@ def backtrack_corner_shepherd_directions(
     shepherd_ids: set[int],
     robot_radius: float,
 ) -> tuple[dict[int, float], set[int]]:
+    """Anchor-only corner steering using a local L-shaped corridor centerline.
+
+    The Shepherd never chooses an alternate heading. The Anchor observes each
+    robot, picks an individual look-ahead point on the NEW corridor axis, and
+    relays the resulting heading. The point is an intermediate local steering
+    reference, not a global-map target assigned to the Shepherd.
+
+    NOTE: plan.gate_local is a LiDAR-range heuristic. If the gate is inaccurate,
+    the resulting headings still need validation against local free space.
     """
-    Shepherd별 실제 이동 거리에 기반한 점진적 코너 회전.
-
-    - 코너 접근: 기존 복귀 방향 유지
-    - 코너 진입: 이동 거리에 따라 방향 점진 변경
-    - 코너 통과: 새 통로 방향 유지
-
-    전역 좌표 및 로봇별 목표 지점은 사용하지 않는다.
-    """
-
     local_positions = dict(zip(
-        observation.robot_ids,
-        observation.relative_positions,
+        observation.robot_ids, observation.relative_positions,
     ))
+    directions: dict[int, float] = {}
 
-    directions = {}
-
-    # 현재 Shepherd 집합이 일시적으로 바뀌어도 코너 회전 이력은 유지한다.
-    # 코너 계획이 종료될 때 전체 이력을 폐기한다.
-
-    # 기존 방향에서 새로운 방향까지의 최단 각도 차이
-    yaw_delta = normalize_angle(
-        plan.new_yaw_deg - plan.old_yaw_deg
-    )
-
-    # 실험용 회전 길이: 코너 폭과 회전각을 기준으로 설정
-    # 회전 반경을 통로 반폭으로 가정한 초기값
-    turn_radius = max(
+    # Use the robot's physical radius and the observed corridor width. Keep
+    # the look-ahead short enough not to aim straight through the outer wall.
+    lookahead = max(
         2.0 * robot_radius,
-        0.5 * plan.width,
+        min(0.25 * plan.width, 6.0 * robot_radius),
     )
-
-    turn_length = max(
-        3.0 * robot_radius,
-        turn_radius * math.radians(abs(yaw_delta)),
+    approach_distance = max(
+        2.0 * robot_radius,
+        min(0.20 * plan.width, 4.0 * robot_radius),
     )
-
-    # 회전을 시작할 코너 진입 여유 거리
-    entry_margin = max(
-        robot_radius,
-        0.15 * plan.width,
-    )
+    safe_half_width = max(0.0, 0.5 * plan.width - robot_radius)
 
     for rid in shepherd_ids:
-
         position_local = local_positions.get(rid)
-
-        # 관측 누락 시 마지막 방향 유지
         if position_local is None:
+            # No fresh observation: only a previously Anchor-issued heading
+            # can be retained. Never invent a Shepherd-local avoidance angle.
             directions[rid] = plan.last_heading_by_id.get(
                 rid,
-                plan.new_yaw_deg
-                if rid in plan.turned_ids
+                plan.new_yaw_deg if rid in plan.cleared_ids
                 else plan.old_yaw_deg,
             )
             continue
 
-        # 현재 Anchor 기준 상대 위치를
-        # 코너 최초 관측 시점의 좌표계로 변환
+        # Transform Anchor-relative observed position into the frozen
+        # Anchor-local frame in which the corner gate was first detected.
         robot_in_entry = (
             plan.anchor_displacement_local
             + position_local.rotate(
-                current_anchor_yaw_deg
-                - plan.entry_yaw_deg
+                current_anchor_yaw_deg - plan.entry_yaw_deg
             )
         )
-
         from_gate = robot_in_entry - plan.gate_local
-
         old_progress = from_gate.dot(plan.old_axis)
         new_progress = from_gate.dot(plan.new_axis)
+        lateral_offset = abs(from_gate.cross(plan.new_axis))
 
-        # 직전 관측 위치
-        previous_position = plan.last_position_by_id.get(rid)
-
-        # 아직 코너에 진입하지 않은 경우
-        if rid not in plan.turned_ids:
-
-            directions[rid] = plan.old_yaw_deg
-
-            # 코너 진입 영역에 도달하면 회전 시작
-            if old_progress >= -entry_margin:
-
+        if rid in plan.cleared_ids:
+            yaw = plan.new_yaw_deg
+            stage = "NEW_CORRIDOR"
+        elif old_progress < -approach_distance and rid not in plan.turned_ids:
+            # Still approaching the gate along the old corridor.
+            yaw = plan.old_yaw_deg
+            stage = "APPROACH"
+        else:
+            # Turn BEFORE reaching the wall. Each Shepherd gets a distinct
+            # direction from its own position to a point ON the new corridor
+            # centerline, ahead of the corner gate.
+            if rid not in plan.turned_ids:
                 plan.turned_ids.add(rid)
-
-                plan.turn_travel_by_id[rid] = 0.0
-
-                plan.turn_start_new_progress[rid] = (
-                    new_progress
-                )
-
+                plan.turn_start_new_progress[rid] = new_progress
                 print(
                     "[ShepherdTurnStarted] "
-                    f"id={rid} "
-                    f"old_progress={old_progress:.3f}"
+                    f"id={rid} old_progress={old_progress:.3f} "
+                    f"new_progress={new_progress:.3f}"
                 )
 
-        # 회전을 시작한 경우
-        if rid in plan.turned_ids:
-
-            traveled = plan.turn_travel_by_id.get(
-                rid, 0.0
+            target_new_progress = max(lookahead, new_progress + lookahead)
+            lookahead_point = (
+                plan.gate_local + plan.new_axis * target_new_progress
             )
+            steering = lookahead_point - robot_in_entry
 
-            # 실제 로봇 이동량을 계산
-            if previous_position is not None:
-
-                displacement = (
-                    robot_in_entry - previous_position
+            if steering.length_squared() <= 1e-12:
+                yaw = plan.new_yaw_deg
+            else:
+                # pygame.Vector2 angle is measured in degrees in the frozen
+                # local frame. Convert back to world yaw for the relay.
+                yaw = normalize_angle(
+                    plan.entry_yaw_deg + steering.as_polar()[1]
                 )
+            stage = "TURN"
 
-                previous_yaw = (
-                    plan.last_heading_by_id.get(
-                        rid, plan.old_yaw_deg
-                    )
-                )
-
-                previous_axis = pygame.Vector2(
-                    1.0, 0.0
-                ).rotate(
-                    previous_yaw - plan.entry_yaw_deg
-                )
-
-                # 직전 명령 방향으로 실제 전진한 거리만 누적
-                forward_step = max(
-                    0.0,
-                    displacement.dot(previous_axis),
-                )
-
-                traveled += forward_step
-
-                plan.turn_travel_by_id[rid] = traveled
-
-            # 0부터 1까지의 회전 진행 비율
-            progress = min(
-                1.0,
-                traveled / max(turn_length, 1e-6),
-            )
-
-            # Smoothstep: 회전 시작과 끝에서
-            # 각도 변화율이 부드럽게 바뀌도록 함
-            smooth_progress = (
-                progress * progress
-                * (3.0 - 2.0 * progress)
-            )
-
-            # Shepherd별 실제 진행량에 따른 방향
-            commanded_yaw = normalize_angle(
-                plan.old_yaw_deg
-                + yaw_delta * smooth_progress
-            )
-
-            directions[rid] = commanded_yaw
-
-            # 새 통로 안에 실제 진입했는지 검사
-            lateral_offset = abs(
-                from_gate.cross(plan.new_axis)
-            )
-
-            safe_half_width = max(
-                0.0,
-                0.5 * plan.width - robot_radius
-            )
-
-            start_progress = (
-                plan.turn_start_new_progress.get(
-                    rid, new_progress
-                )
-            )
-
-            required_progress = max(
-                3.0 * robot_radius,
-                0.4 * plan.width,
-            )
-
+            # Mark the corner cleared only after entering the new corridor,
+            # rather than after accumulating a commanded travel distance.
             if (
-                progress >= 1.0
-                and new_progress - start_progress
-                    >= required_progress
+                new_progress >= max(3.0 * robot_radius, 0.20 * plan.width)
                 and lateral_offset <= safe_half_width
             ):
                 plan.cleared_ids.add(rid)
+                yaw = plan.new_yaw_deg
+                stage = "NEW_CORRIDOR"
 
-        # 회전 완료 상태면 새 방향 고정
-        if rid in plan.cleared_ids:
-            directions[rid] = plan.new_yaw_deg
-
-        # 다음 주기에 사용할 위치와 방향 저장
-        plan.last_position_by_id[rid] = (
-            robot_in_entry.copy()
-        )
-
-        plan.last_heading_by_id[rid] = (
-            directions[rid]
-        )
+        directions[rid] = yaw
+        plan.last_position_by_id[rid] = robot_in_entry.copy()
+        plan.last_heading_by_id[rid] = yaw
 
         if rid in (138, 157, 192):
             print(
-                "[ShepherdTurnProgress] "
-                f"id={rid} "
-                f"traveled={plan.turn_travel_by_id.get(rid, 0.0):.3f} "
-                f"turn_length={turn_length:.3f} "
-                f"yaw={directions[rid]:.2f} "
+                "[ShepherdCornerGuidance] "
+                f"id={rid} stage={stage} yaw={yaw:.2f} "
                 f"old_progress={old_progress:.3f} "
                 f"new_progress={new_progress:.3f} "
+                f"lateral_offset={lateral_offset:.3f} "
                 f"cleared={rid in plan.cleared_ids}"
             )
 
     return directions, set(plan.cleared_ids)
-
 
 
 

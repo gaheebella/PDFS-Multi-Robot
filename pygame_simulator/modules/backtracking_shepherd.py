@@ -12,6 +12,10 @@ from pygame_simulator.modules.config import BACKTRACK_FIXED_HOPS
 from pygame_simulator.modules.config import (
     BACKTRACK_SHEPHERD_SPACING_RATIO,
     BACKTRACK_PUSH_SPEED_RATIO,
+    SHEPHERD_PRESSURE_RHO_ON_RATIO,
+    SHEPHERD_PRESSURE_RHO_OFF_RATIO,
+    SHEPHERD_STALL_SPEED,
+    SHEPHERD_JAM_TIME,
     BACKTRACK_WALL_DETACH_SPEED_RATIO,
     BACKTRACK_CONTACT_ACCEL_RATIO,
     BACKTRACK_FLOW_EVAL_HOPS,
@@ -480,6 +484,23 @@ def relay_backtracking_shepherd_command(
             robot.shepherd_mode = "FORM"
             robot.shepherd_motion_mode = None
             robot.shepherd_turn_yaw_deg = None
+
+            # Shepherd 전용 SPH Pressure 상태
+            robot.shepherd_pressure_active = False
+
+            # 과밀 + 정체 상태가 지속된 시간
+            robot.shepherd_jam_duration = 0.0
+
+            # 현재 Shepherd-only 밀도
+            robot.shepherd_local_density = 0.0
+
+            # 직전 이동에서 전방 벽에 막혔는지
+            robot.shepherd_wall_blocked = False
+
+            # 디버깅용 Pressure 가속도
+            robot.shepherd_pressure_acceleration = pygame.Vector2()
+
+
             robot.role_frozen = False
             robot.role_frozen_position = None
 
@@ -972,202 +993,496 @@ def update_pressure_push(
 # 전체 탐색 종료 후 final Shepherd들을 Base 방향으로 이동시켜
 # 남아 있는 swarm을 최종적으로 Base 쪽으로 밀어낸다.
 
+
+def compute_shepherd_local_densities(
+    shepherd_ids,
+    robots_by_id,
+):
+    h = environment.SMOOTHING_LENGTH
+    densities = {}
+
+    for rid in shepherd_ids:
+        robot_i = robots_by_id[rid]
+
+        # 현재 Shepherd 자신의 밀도 기여
+        rho = environment.spiky_kernel(0.0, h)
+
+        for other_id in shepherd_ids:
+            if other_id == rid:
+                continue
+
+            robot_j = robots_by_id[other_id]
+
+            # Shepherd 간 상대 거리
+            distance = (
+                robot_i.position - robot_j.position
+            ).length()
+
+            if distance <= h:
+                rho += environment.spiky_kernel(
+                    distance, h
+                )
+
+        densities[rid] = rho
+
+    return densities
+
+
+
+# =========================================================
+# Shepherd SPH Pressure Trigger
+# 고밀도 + 이동 정체 + 벽 막힘 조건에서 Pressure 활성화
+# =========================================================
+def update_shepherd_pressure_trigger(
+    robot,
+    density,
+    reference_density,
+    dt,
+    rho_on_ratio,
+    rho_off_ratio,
+    stall_speed,
+    jam_time,
+):
+    ratio = density / max(
+        reference_density,
+        environment.EPSILON,
+    )
+
+    # 실제 이동 속도가 낮은지 확인
+    stalled = (
+        robot.observed_velocity.length()
+        < stall_speed
+    )
+
+    # 직전 이동에서 벽에 막혔는지 확인
+    wall_blocked = getattr(
+        robot,
+        "shepherd_wall_blocked",
+        False,
+    )
+
+    # 세 조건을 모두 만족하면 정체 상태
+    jammed = (
+        ratio > rho_on_ratio
+        and stalled
+        and wall_blocked
+    )
+
+    # 정체 지속 시간 계산
+    if jammed:
+        robot.shepherd_jam_duration += dt
+    else:
+        robot.shepherd_jam_duration = 0.0
+
+    active = getattr(
+        robot,
+        "shepherd_pressure_active",
+        False,
+    )
+
+    # Pressure 활성화
+    if not active:
+        if robot.shepherd_jam_duration >= jam_time:
+            active = True
+
+    # Pressure 비활성화
+    else:
+        if ratio < rho_off_ratio:
+            active = False
+            robot.shepherd_jam_duration = 0.0
+
+    robot.shepherd_pressure_active = active
+    robot.shepherd_local_density = density
+
+    return active
+
+
+
+
+# =========================================================
+# Shepherd 전용 SPH Pressure 계산
+# 밀집 시에만 Pressure 가속도 적용
+# =========================================================
+def compute_shepherd_pressure_accelerations(
+    shepherd_ids,
+    robots_by_id,
+    densities,
+    reference_density,
+):
+    h = environment.SMOOTHING_LENGTH
+    pressures = {}
+
+    # 1. Shepherd별 Pressure 계산
+    for rid in shepherd_ids:
+        rho = densities[rid]
+
+        ratio = rho / max(
+            reference_density,
+            environment.EPSILON,
+        )
+
+        pressure = (
+            environment.PRESSURE_GAIN
+            * rho
+            * (
+                ratio ** environment.STIFFNESS_EXPONENT
+                - 1.0
+            )
+        )
+
+        # 음의 압력 제거: 밀집 시 분산만 수행
+        pressures[rid] = max(0.0, pressure)
+
+    accelerations = {}
+
+    # 2. Shepherd별 Pressure 가속도 계산
+    for rid in shepherd_ids:
+        robot_i = robots_by_id[rid]
+        pressure_acc = pygame.Vector2()
+
+        # Trigger OFF이면 Pressure 적용하지 않음
+        if not getattr(
+            robot_i,
+            "shepherd_pressure_active",
+            False,
+        ):
+            accelerations[rid] = pressure_acc
+            continue
+
+        # 주변 Shepherd와의 Pressure 계산
+        for other_id in shepherd_ids:
+            if other_id == rid:
+                continue
+
+            robot_j = robots_by_id[other_id]
+
+            r_ij = (
+                robot_i.position - robot_j.position
+            )
+
+            distance_sq = r_ij.length_squared()
+
+            if (
+                distance_sq <= environment.EPSILON
+                or distance_sq > h * h
+            ):
+                continue
+
+            gradient = environment.spiky_gradient(
+                r_ij, h
+            )
+
+            rho_i = max(
+                densities[rid],
+                environment.EPSILON,
+            )
+
+            rho_j = max(
+                densities[other_id],
+                environment.EPSILON,
+            )
+
+            coefficient = (
+                pressures[rid] / (rho_i ** 2)
+                + pressures[other_id] / (rho_j ** 2)
+            )
+
+            pressure_acc += (
+                -coefficient * gradient
+            )
+
+        # Pressure 가속도 크기 제한
+        accelerations[rid] = environment.limit_vector(
+            pressure_acc,
+            environment.SPH_PRESSURE_FORCE_LIMIT,
+        )
+
+    return accelerations
+
+
+
+
+
 def update_individual_shepherd_push(
     shepherd_ids: list[int],
     robots_by_id: dict[int, environment.Robot],
     return_yaw_deg: float,
     dt: float,
 ) -> tuple[dict[int, pygame.Vector2], int, int]:
-    """Corner-only independent Shepherd motion, without global targets or rigid offsets.
+    """Move each PUSH Shepherd using Anchor heading and conditional SPH pressure.
 
-    Returns contact accelerations, count of actually moving Shepherds, and count blocked.
-    NORMAL robots remain SPH-only; Shepherds locally steer away from walls/robots.
+    The Anchor supplies the base Push direction.
+    When the local jam trigger is active, Shepherd-only SPH pressure
+    adds a velocity correction for local dispersion.
+
+    Wall and robot collision checks limit the actual movement.
+    Physical contact transfers acceleration to NORMAL robots.
     """
     contacts: dict[int, pygame.Vector2] = {}
-    
-    # 강체/Flexible 모드 구분 없이
-    # PUSH 상태인 Shepherd는 모두 개별 이동 대상
     active_ids = [
-        rid
-        for rid in shepherd_ids
+        rid for rid in shepherd_ids
         if rid in robots_by_id
         and robots_by_id[rid].role == "SHEPHERD"
         and getattr(robots_by_id[rid], "shepherd_mode", None) == "PUSH"
     ]
 
-    active_set = set(active_ids)
     speed = BACKTRACK_PUSH_SPEED_RATIO * environment.INITIAL_SAFE_MAX_SPEED
     if speed <= environment.EPSILON or dt <= 0.0:
         return contacts, 0, len(active_ids)
 
+    # =====================================================
+    # Shepherd 전용 SPH Pressure 계산
+    # 모든 Shepherd가 이동하기 전에 한 번 계산
+    # =====================================================
+
+    # 1. Shepherd 간 현재 밀도 계산
+    densities = compute_shepherd_local_densities(
+        active_ids,
+        robots_by_id,
+    )
+
+    # 2. Shepherd 목표 간격에 따른 기준 밀도
+    target_spacing = max(
+        2.0 * environment.ROBOT_RADIUS,
+        environment.GRID_SPACING
+        * BACKTRACK_SHEPHERD_SPACING_RATIO,
+    )
+
+    reference_density = (
+        environment.compute_reference_density_from_spacing(
+            target_spacing,
+            environment.SMOOTHING_LENGTH,
+        )
+    )
+
+    # 3. 각 Shepherd의 Pressure Trigger 판단
+    for rid in active_ids:
+        robot = robots_by_id[rid]
+
+        update_shepherd_pressure_trigger(
+            robot=robot,
+            density=densities[rid],
+            reference_density=reference_density,
+            dt=dt,
+            rho_on_ratio=SHEPHERD_PRESSURE_RHO_ON_RATIO,
+            rho_off_ratio=SHEPHERD_PRESSURE_RHO_OFF_RATIO,
+            stall_speed=SHEPHERD_STALL_SPEED,
+            jam_time=SHEPHERD_JAM_TIME,
+        )
+
+    # 4. 활성화된 Shepherd의 Pressure 가속도 계산
+    pressure_accelerations = (
+        compute_shepherd_pressure_accelerations(
+            active_ids,
+            robots_by_id,
+            densities,
+            reference_density,
+        )
+    )
+
+
     moved = 0
     blocked = 0
-    block_causes = {'NO_HEADING': 0, 'WALL': 0,
-                    'SHEPHERD': 0, 'NORMAL': 0}
+    block_causes = {"NO_HEADING": 0, "WALL": 0,
+                    "SHEPHERD": 0, "NORMAL": 0, "OTHER": 0}
     blocked_samples = []
-    # Right/left alternatives let each Shepherd negotiate the turn individually.
-    # No world target, teleportation, formation copy or direct NORMAL commands.
+
     for rid in active_ids:
         robot = robots_by_id[rid]
         old = robot.position.copy()
-        # Direction must have been sent by Anchor using the multi-hop relay.
-        
-        # Anchor가 로봇별 방향을 지정했다면 우선 적용
-        # 별도 방향이 없으면 Anchor의 공통 복귀 방향 사용
-        commanded_yaw = getattr(
-            robot, "shepherd_turn_yaw_deg", None
-        )
+        robot.previous_position.update(old)
 
+        # Anchor가 개별 방향을 설정한 경우 우선 사용.
+        # 그 외에는 Anchor의 공통 복귀 방향(기존 함수 인수)을 사용.
+        commanded_yaw = getattr(robot, "shepherd_turn_yaw_deg", None)
         if commanded_yaw is None:
             commanded_yaw = return_yaw_deg
 
-        if commanded_yaw is None:
+        if commanded_yaw is None or not math.isfinite(commanded_yaw):
             blocked += 1
-            block_causes['NO_HEADING'] += 1
+            block_causes["NO_HEADING"] += 1
             if len(blocked_samples) < 5:
-                blocked_samples.append((rid, 'NO_HEADING'))
-            robot.velocity.update(0, 0)
-            robot.observed_velocity.update(0, 0)
-            robot.commanded_velocity.update(0, 0)
+                blocked_samples.append((rid, "NO_HEADING"))
+            robot.velocity.update(0.0, 0.0)
+            robot.observed_velocity.update(0.0, 0.0)
+            robot.commanded_velocity.update(0.0, 0.0)
+
+            robot.shepherd_wall_blocked = False
+            robot.shepherd_jam_duration = 0.0
+            robot.shepherd_pressure_active = False
+            robot.shepherd_pressure_acceleration = pygame.Vector2()
+            robot.acceleration.update(0.0, 0.0)
             continue
-        forward = anchor_local_to_world(pygame.Vector2(1, 0), commanded_yaw).normalize()
-        selected = None
-        rejected_reasons = set()
-        selected_normals: list[tuple[int, pygame.Vector2]] = []
-        # A corner can require a wider local detour than +/-30 degrees.
-        # These remain local headings, not global goal/target positions.
-        for turn_deg in (0, -15, 15, -30, 30, -45, 45, -60, 60, -75, 75, -90, 90):
-            heading = forward.rotate(turn_deg)
-            candidate = old + heading * speed * dt
-            if not physical_is_walkable(candidate, robot.radius):
-                rejected_reasons.add('WALL')
-                continue
-            normal_contacts = []
-            blocked_by_robot = False
-            for other_id, other in robots_by_id.items():
-                if other_id == rid:
-                    continue
-                separation = candidate - other.position
-                min_sep = robot.radius + other.radius
-                if separation.length_squared() >= min_sep * min_sep:
-                    continue
-                # Pre-existing overlap may be reduced but not worsened.
-                current_sep_sq = (old - other.position).length_squared()
-                if separation.length_squared() + 1e-7 >= current_sep_sq:
-                    continue
-                if other_id in active_set:
-                    rejected_reasons.add('SHEPHERD')
-                    blocked_by_robot = True
-                    break
-                if other.role == 'NORMAL':
-                    rejected_reasons.add('NORMAL')
-                    push = other.position - old
-                    if push.length_squared() > environment.EPSILON:
-                        push = push.normalize()
-                    else:
-                        push = heading
-                    if push.dot(heading) > 0:
-                        normal_contacts.append((other_id, push))
-                blocked_by_robot = True
-                break
-            if blocked_by_robot:
-                # At contact, apply physical force to NORMAL but do not teleport through it.
-                for other_id, direction in normal_contacts:
-                    force = direction * (BACKTRACK_CONTACT_ACCEL_RATIO * environment.MAX_ACCELERATION)
-                    contacts[other_id] = contacts.get(other_id, pygame.Vector2()) + force
-                continue
-            selected = heading
-            selected_normals = normal_contacts
 
-            if rid in (138, 157, 192):
-                print(
-                    "[ShepherdHeadingSelected] "
-                    f"id={rid} "
-                    f"commanded_yaw={commanded_yaw:.2f} "
-                    f"turn_offset={turn_deg:.2f} "
-                    f"selected_yaw={heading.as_polar()[1]:.2f}"
-                )
+        direction = anchor_local_to_world(
+            pygame.Vector2(1.0, 0.0),
+            commanded_yaw,
+        ).normalize()
 
-            break
-        robot.previous_position.update(old)
-        if selected is None:
+        # Anchor가 지시한 원래 Push 속도
+        push_velocity = direction * speed
+
+        # Pressure 적용 전, 원래 Push 방향의 벽 막힘 검사
+        robot.shepherd_wall_blocked = (
+            not physical_is_walkable(
+                old + push_velocity * dt,
+                robot.radius,
+            )
+        )
+
+        # 조건부 SPH Pressure 가속도
+        pressure_acc = pressure_accelerations.get(
+            rid,
+            pygame.Vector2(),
+        )
+
+        # Pressure를 속도 보정으로 적용
+        desired_velocity = (
+            push_velocity
+            + pressure_acc * dt
+        )
+
+        # 기존 최대 속도 제한
+        desired_velocity = environment.limit_vector(
+            desired_velocity,
+            environment.INITIAL_SAFE_MAX_SPEED,
+        )
+
+        desired_delta = desired_velocity * dt
+
+        
+        distance_sq = desired_delta.length_squared()
+        allowed_fraction = 1.0
+        reasons = set()
+
+        # 벽과의 충돌 검사: 직선 방향을 바꾸지 않고 이동 거리만 제한.
+        if not physical_is_walkable(old + desired_delta, robot.radius):
+            reasons.add("WALL")
+            low, high = 0.0, 1.0
+            for _ in range(12):
+                mid = (low + high) * 0.5
+                if physical_is_walkable(old + desired_delta * mid, robot.radius):
+                    low = mid
+                else:
+                    high = mid
+            allowed_fraction = min(allowed_fraction, low)
+
+        # 다른 로봇은 한 substep 동안 현재 위치의 원판으로 취급.
+        # 충돌을 최초로 만나는 지점까지만 이동하도록 직선-원 충돌시점 계산.
+        for other_id, other in robots_by_id.items():
+            if other_id == rid:
+                continue
+            start_offset = old - other.position
+            min_distance = robot.radius + other.radius
+            c = start_offset.length_squared() - min_distance * min_distance
+            approach = start_offset.dot(desired_delta)
+
+            if c <= 0.0:
+                # 이미 접촉/겹침 상태에서 더 파고드는 이동만 막음.
+                hit_fraction = 0.0 if approach < 0.0 else None
+            elif distance_sq > environment.EPSILON:
+                b = 2.0 * approach
+                discriminant = b * b - 4.0 * distance_sq * c
+                if b >= 0.0 or discriminant < 0.0:
+                    hit_fraction = None
+                else:
+                    hit_fraction = (-b - math.sqrt(discriminant)) / (2.0 * distance_sq)
+                    if not 0.0 <= hit_fraction <= 1.0:
+                        hit_fraction = None
+            else:
+                hit_fraction = None
+
+            if hit_fraction is None or hit_fraction > allowed_fraction:
+                continue
+
+            if other.role == "NORMAL":
+                reasons.add("NORMAL")
+                push_direction = other.position - old
+                if push_direction.length_squared() > environment.EPSILON:
+                    push_direction = push_direction.normalize()
+                else:
+                    push_direction = direction.copy()
+                if push_direction.dot(direction) > 0.0:
+                    contact_force = (
+                        push_direction
+                        * (BACKTRACK_CONTACT_ACCEL_RATIO * environment.MAX_ACCELERATION)
+                    )
+                    contacts[other_id] = (
+                        contacts.get(other_id, pygame.Vector2()) + contact_force
+                    )
+            elif other.role == "SHEPHERD":
+                reasons.add("SHEPHERD")
+            else:
+                reasons.add("OTHER")
+            allowed_fraction = min(allowed_fraction, max(0.0, hit_fraction - 1e-4))
+
+        actual_delta = desired_delta * allowed_fraction
+        robot.position.update(old + actual_delta)
+
+        actual_velocity = actual_delta / dt
+
+        robot.velocity.update(actual_velocity)
+        robot.observed_velocity.update(actual_velocity)
+
+        # 실제 명령 속도 저장
+        robot.commanded_velocity.update(desired_velocity)
+
+        # 이번 프레임에 계산된 Pressure 가속도 저장
+        robot.shepherd_pressure_acceleration = pressure_acc.copy()
+        # Pressure Trigger 디버깅
+        if (
+            robot.shepherd_pressure_active
+            or robot.shepherd_wall_blocked
+        ):
+            print(
+                "[ShepherdPressureDebug] "
+                f"id={rid} "
+                f"rho={robot.shepherd_local_density:.6f} "
+                f"ratio={robot.shepherd_local_density / max(reference_density, environment.EPSILON):.3f} "
+                f"speed={actual_velocity.length():.3f} "
+                f"wall={robot.shepherd_wall_blocked} "
+                f"jam={robot.shepherd_jam_duration:.3f} "
+                f"active={robot.shepherd_pressure_active} "
+                f"force={pressure_acc.length():.3f}"
+            )
+
+        # Shepherd는 별도 이동 제어를 사용하므로
+        # 일반 SPH 가속도는 초기화
+        robot.acceleration.update(0.0, 0.0)
+
+        if actual_delta.length_squared() > 1e-12:
+            moved += 1
+        else:
             blocked += 1
-            if rid in (138, 157, 192):
-                print(
-                    "[ShepherdMovementBlocked] "
-                    f"id={rid} "
-                    f"commanded_yaw={commanded_yaw:.2f} "
-                    f"reasons={sorted(rejected_reasons)}"
-                )
-            for reason in rejected_reasons:
+            for reason in reasons or {"OTHER"}:
                 block_causes[reason] += 1
             if len(blocked_samples) < 5:
-                blocked_samples.append((rid, ','.join(sorted(rejected_reasons)) or 'UNKNOWN'))
-            robot.velocity.update(0, 0)
-            robot.observed_velocity.update(0, 0)
-            robot.commanded_velocity.update(forward * speed)
-        else:
-            delta = selected * speed * dt
-            robot.position.update(old + delta)
-            robot.velocity.update(selected * speed)
-            robot.observed_velocity.update(selected * speed)
-            robot.commanded_velocity.update(selected * speed)
-            moved += 1
+                blocked_samples.append((rid, ",".join(sorted(reasons)) or "UNKNOWN"))
 
-        if selected is not None and rid in (138, 192):
-            progress = delta.dot(forward)
+        # Pressure가 활성화되면 Anchor 명령 방향에서 측면 편차가 발생할 수 있음.
+        # 실제 이동은 벽 및 로봇 충돌 검사로 제한됨.
+        if rid in (138, 157, 192):
             print(
-                "[ShepherdActualMotion] "
-                f"id={rid} "
-                f"command_yaw={commanded_yaw:.2f} "
-                f"selected_angle={selected.as_polar()[1]:.2f} "
-                f"distance={delta.length():.5f} "
-                f"forward_progress={progress:.5f} "
-                f"position=({robot.position.x:.2f}, "
-                f"{robot.position.y:.2f})"
+                "[ShepherdCommandMotion] "
+                f"id={rid} yaw={commanded_yaw:.2f} "
+                f"requested={desired_delta.length():.5f} "
+                f"actual={actual_delta.length():.5f} "
+                f"fraction={allowed_fraction:.3f} "
+                f"reasons={sorted(reasons)}"
             )
 
-        # 추가: 실제 이동 속도 및 방향 진단
-        actual_delta = robot.position - old
-        actual_speed = actual_delta.length() / max(dt, 1e-9)
-        forward_speed = actual_delta.dot(forward) / max(dt, 1e-9)
-
-        if selected is None:
-            status = "BLOCKED"
-        elif forward_speed < speed * 0.25:
-            status = "WRONG_OR_SIDE_DIRECTION"
-        else:
-            status = "MOVING"
-
-        # 첫 번째 활성 Shepherd만 출력하여 로그 과다 방지
-        if rid == active_ids[0]:
-            selected_angle = (
-                selected.as_polar()[1]
-                if selected is not None
-                else None
-            )
-
-            print(
-                "[ShepherdMotionCheck] "
-                f"id={rid} "
-                f"status={status} "
-                f"target_speed={speed:.3f} "
-                f"actual_speed={actual_speed:.3f} "
-                f"forward_speed={forward_speed:.3f} "
-                f"commanded_yaw={commanded_yaw:.2f} "
-                f"selected_angle={selected_angle} "
-                f"blocked_reasons={sorted(rejected_reasons)}"
-            )
-
-        robot.acceleration.update(0, 0)
-    role_debug('flexible-corner-push',
-               f'[FlexibleCornerPush] moved={moved} blocked={blocked} total={len(active_ids)} '
-               f'return_yaw={return_yaw_deg:.2f}')
+    role_debug(
+        "flexible-corner-push",
+        f"[FlexibleCornerPush] moved={moved} blocked={blocked} "
+        f"total={len(active_ids)} return_yaw={return_yaw_deg:.2f}",
+    )
     if blocked == len(active_ids) and active_ids:
-        role_debug('flexible-corner-block-causes',
-                   f'[FlexibleCornerBlockCauses] causes={block_causes} '
-                   f'samples={blocked_samples}')
+        role_debug(
+            "flexible-corner-block-causes",
+            f"[FlexibleCornerBlockCauses] causes={block_causes} samples={blocked_samples}",
+        )
     return contacts, moved, blocked
+
 
 def update_final_base_push(
     final_push_ids: set[int],
@@ -1379,6 +1694,13 @@ def release_robot_to_normal(
     robot.shepherd_motion_mode = None
     robot.shepherd_turn_yaw_deg = None
 
+    # Shepherd Pressure 상태 초기화
+    robot.shepherd_pressure_active = False
+    robot.shepherd_jam_duration = 0.0
+    robot.shepherd_local_density = 0.0
+    robot.shepherd_wall_blocked = False
+    robot.shepherd_pressure_acceleration = pygame.Vector2()
+
     # 이전 Shepherd 동작이 NORMAL 움직임에 남지 않도록 motion state 초기화
     robot.velocity.update(0.0, 0.0)
     robot.acceleration.update(0.0, 0.0)
@@ -1409,6 +1731,12 @@ def release_shepherd_group(
         robot.shepherd_mode = None
         robot.shepherd_motion_mode = None
         robot.shepherd_turn_yaw_deg = None
+        # Shepherd Pressure 상태 초기화
+        robot.shepherd_pressure_active = False
+        robot.shepherd_jam_duration = 0.0
+        robot.shepherd_local_density = 0.0
+        robot.shepherd_wall_blocked = False
+        robot.shepherd_pressure_acceleration = pygame.Vector2()
         robot.role_frozen = False
         robot.role_frozen_position = None
 
@@ -2021,180 +2349,180 @@ def find_dynamic_recruitment_candidates(
 # ============================================================
 # 모든 로봇의 공통 물리적 비관통 이동 승인
 # 모터/SPH가 제안한 이동량을 계산한 뒤, 실제 적용 전에 충돌 검사
-# # 역할에 따른 물리 크기 차별 없음: robot.radius만 사용
-# # ============================================================
-# def commit_nonpenetrating_robot_motion(
-#     robots: list,
-#     anchor,
-#     start_positions: dict[int, pygame.Vector2],
-#     dt: float,
-# ) -> tuple[int, int, float]:
-#     """Apply controller-proposed motion subject to shared disk nonpenetration.
+# 역할에 따른 물리 크기 차별 없음: robot.radius만 사용
+# ============================================================
+def commit_nonpenetrating_robot_motion(
+    robots: list,
+    anchor,
+    start_positions: dict[int, pygame.Vector2],
+    dt: float,
+) -> tuple[int, int, float]:
+    """Apply controller-proposed motion subject to shared disk nonpenetration.
 
-#     Controllers in this simulator set position directly. Those positions are
-#     treated as *proposals*: this function restores the start of the physics
-#     step, then commits small collision-checked physical movements.
+    Controllers in this simulator set position directly. Those positions are
+    treated as *proposals*: this function restores the start of the physics
+    step, then commits small collision-checked physical movements.
 
-#     A touching robot may be pushed along the same displacement if it and its
-#     neighbours have room. Neither agent type can pass through another disk.
-#     Fixed markers / frozen agents cannot be pushed; Anchor is controlled only
-#     by its own motion proposal and cannot be pushed by Shepherds.
+    A touching robot may be pushed along the same displacement if it and its
+    neighbours have room. Neither agent type can pass through another disk.
+    Fixed markers / frozen agents cannot be pushed; Anchor is controlled only
+    by its own motion proposal and cannot be pushed by Shepherds.
 
-#     This preserves initial non-overlap; it does not fix existing overlaps.
-#     """
-#     if dt <= 0:
-#         return 0, 0, 0.0
+    This preserves initial non-overlap; it does not fix existing overlaps.
+    """
+    if dt <= 0:
+        return 0, 0, 0.0
 
-#     agents = list(robots)
-#     if not any(robot is anchor for robot in agents):
-#         agents.append(anchor)
+    agents = list(robots)
+    if not any(robot is anchor for robot in agents):
+        agents.append(anchor)
 
-#     by_identity = {id(robot): robot for robot in agents}
-#     original = {
-#         id(robot): start_positions.get(robot.robot_id, robot.position).copy()
-#         for robot in agents
-#     }
-#     proposed = {id(robot): robot.position.copy() for robot in agents}
-#     fixed = {
-#         id(robot) for robot in agents
-#         if robot is not anchor
-#         and (robot.role == "MARKER" or getattr(robot, "role_frozen", False))
-#     }
+    by_identity = {id(robot): robot for robot in agents}
+    original = {
+        id(robot): start_positions.get(robot.robot_id, robot.position).copy()
+        for robot in agents
+    }
+    proposed = {id(robot): robot.position.copy() for robot in agents}
+    fixed = {
+        id(robot) for robot in agents
+        if robot is not anchor
+        and (robot.role == "MARKER" or getattr(robot, "role_frozen", False))
+    }
 
-#     initial_overlaps = sum(
-#         (a.position - b.position).length() < a.radius + b.radius - 1e-5
-#         for i, a in enumerate(agents)
-#         for b in agents[i+1:]
-#     )
-#     # Check the *original* positions, not the proposed ones.
-#     initial_overlaps = sum(
-#         (original[id(a)] - original[id(b)]).length() < a.radius + b.radius - 1e-5
-#         for i, a in enumerate(agents)
-#         for b in agents[i+1:]
-#     )
+    initial_overlaps = sum(
+        (a.position - b.position).length() < a.radius + b.radius - 1e-5
+        for i, a in enumerate(agents)
+        for b in agents[i+1:]
+    )
+    # Check the *original* positions, not the proposed ones.
+    initial_overlaps = sum(
+        (original[id(a)] - original[id(b)]).length() < a.radius + b.radius - 1e-5
+        for i, a in enumerate(agents)
+        for b in agents[i+1:]
+    )
 
-#     desired = {}
-#     for robot in agents:
-#         key = id(robot)
-#         desired[key] = (
-#             pygame.Vector2() if key in fixed
-#             else proposed[key] - original[key]
-#         )
-#         robot.position.update(original[key])
+    desired = {}
+    for robot in agents:
+        key = id(robot)
+        desired[key] = (
+            pygame.Vector2() if key in fixed
+            else proposed[key] - original[key]
+        )
+        robot.position.update(original[key])
 
-#     smallest_radius = min(float(robot.radius) for robot in agents)
-#     longest = max((delta.length() for delta in desired.values()), default=0.0)
-#     step_size = max(0.25 * smallest_radius, 1e-4)
-#     microsteps_required = max(1, math.ceil(longest / step_size))
-#     microsteps = min(microsteps_required, 128)
-#     if microsteps_required > 128:
-#         # Never skip collision checks by taking overlarge steps.
-#         factor = 128 / microsteps_required
-#         for key in desired:
-#             desired[key] *= factor
-#         print(f"[PhysicalStepLimited] required={microsteps_required} applied=128")
+    smallest_radius = min(float(robot.radius) for robot in agents)
+    longest = max((delta.length() for delta in desired.values()), default=0.0)
+    step_size = max(0.25 * smallest_radius, 1e-4)
+    microsteps_required = max(1, math.ceil(longest / step_size))
+    microsteps = min(microsteps_required, 128)
+    if microsteps_required > 128:
+        # Never skip collision checks by taking overlarge steps.
+        factor = 128 / microsteps_required
+        for key in desired:
+            desired[key] *= factor
+        print(f"[PhysicalStepLimited] required={microsteps_required} applied=128")
 
-#     # A successful push chain is transactional: on failure roll back everyone.
-#     def attempt(robot, step, visiting, changed):
-#         key = id(robot)
-#         if key in visiting or key in fixed:
-#             return False
-#         visiting.add(key)
-#         candidate = robot.position + step
-#         if not physical_is_walkable(candidate, robot.radius):
-#             visiting.remove(key)
-#             return False
+    # A successful push chain is transactional: on failure roll back everyone.
+    def attempt(robot, step, visiting, changed):
+        key = id(robot)
+        if key in visiting or key in fixed:
+            return False
+        visiting.add(key)
+        candidate = robot.position + step
+        if not physical_is_walkable(candidate, robot.radius):
+            visiting.remove(key)
+            return False
 
-#         # Checking every actual robot, regardless of its assigned role.
-#         for other in agents:
-#             if other is robot:
-#                 continue
-#             min_dist = robot.radius + other.radius
-#             if (candidate - other.position).length_squared() >= (min_dist - 1e-6)**2:
-#                 continue
-#             # Never allow Shepherd/NORMAL to drag or relocate the Anchor.
-#             if other is anchor or id(other) in fixed or id(other) in visiting:
-#                 visiting.remove(key)
-#                 return False
-#             if not attempt(other, step, visiting, changed):
-#                 visiting.remove(key)
-#                 return False
+        # Checking every actual robot, regardless of its assigned role.
+        for other in agents:
+            if other is robot:
+                continue
+            min_dist = robot.radius + other.radius
+            if (candidate - other.position).length_squared() >= (min_dist - 1e-6)**2:
+                continue
+            # Never allow Shepherd/NORMAL to drag or relocate the Anchor.
+            if other is anchor or id(other) in fixed or id(other) in visiting:
+                visiting.remove(key)
+                return False
+            if not attempt(other, step, visiting, changed):
+                visiting.remove(key)
+                return False
 
-#         # A previously moved blocker may not have been able to clear enough.
-#         if any(
-#             other is not robot and
-#             (candidate - other.position).length_squared() <
-#             (robot.radius + other.radius - 1e-6)**2
-#             for other in agents
-#         ):
-#             visiting.remove(key)
-#             return False
-#         changed.setdefault(key, robot.position.copy())
-#         robot.position.update(candidate)
-#         visiting.remove(key)
-#         return True
+        # A previously moved blocker may not have been able to clear enough.
+        if any(
+            other is not robot and
+            (candidate - other.position).length_squared() <
+            (robot.radius + other.radius - 1e-6)**2
+            for other in agents
+        ):
+            visiting.remove(key)
+            return False
+        changed.setdefault(key, robot.position.copy())
+        robot.position.update(candidate)
+        visiting.remove(key)
+        return True
 
-#     def rollback(changed):
-#         for key, prior in changed.items():
-#             by_identity[key].position.update(prior)
+    def rollback(changed):
+        for key, prior in changed.items():
+            by_identity[key].position.update(prior)
 
-#     # Anchor moves only under its own proposal, then Shepherd may push other
-#     # movable disks; NORMAL uses its SPH-proposed displacement.
-#     ordered = sorted(
-#         (robot for robot in agents if id(robot) not in fixed),
-#         key=lambda r: (0 if r is anchor else 1 if r.role == "SHEPHERD" else 2,
-#                        r.robot_id),
-#     )
-#     stalled = 0
-#     for _ in range(microsteps):
-#         for robot in ordered:
-#             step = desired[id(robot)] / microsteps
-#             if step.length_squared() < 1e-16:
-#                 continue
-#             changed = {}
-#             if attempt(robot, step, set(), changed):
-#                 continue
-#             rollback(changed)
+    # Anchor moves only under its own proposal, then Shepherd may push other
+    # movable disks; NORMAL uses its SPH-proposed displacement.
+    ordered = sorted(
+        (robot for robot in agents if id(robot) not in fixed),
+        key=lambda r: (0 if r is anchor else 1 if r.role == "SHEPHERD" else 2,
+                       r.robot_id),
+    )
+    stalled = 0
+    for _ in range(microsteps):
+        for robot in ordered:
+            step = desired[id(robot)] / microsteps
+            if step.length_squared() < 1e-16:
+                continue
+            changed = {}
+            if attempt(robot, step, set(), changed):
+                continue
+            rollback(changed)
 
-#             # Move as far as possible without reaching a collision.
-#             low, high = 0.0, 1.0
-#             for _trial in range(12):
-#                 mid = (low + high) * 0.5
-#                 changed = {}
-#                 ok = attempt(robot, step * mid, set(), changed)
-#                 rollback(changed)
-#                 if ok:
-#                     low = mid
-#                 else:
-#                     high = mid
-#             if low > 1e-4:
-#                 changed = {}
-#                 if not attempt(robot, step * low, set(), changed):
-#                     rollback(changed)
-#                     stalled += 1
-#             else:
-#                 stalled += 1
+            # Move as far as possible without reaching a collision.
+            low, high = 0.0, 1.0
+            for _trial in range(12):
+                mid = (low + high) * 0.5
+                changed = {}
+                ok = attempt(robot, step * mid, set(), changed)
+                rollback(changed)
+                if ok:
+                    low = mid
+                else:
+                    high = mid
+            if low > 1e-4:
+                changed = {}
+                if not attempt(robot, step * low, set(), changed):
+                    rollback(changed)
+                    stalled += 1
+            else:
+                stalled += 1
 
-#     remaining = 0
-#     max_depth = 0.0
-#     for i, robot in enumerate(agents):
-#         for other in agents[i+1:]:
-#             depth = robot.radius + other.radius - (
-#                 robot.position - other.position
-#             ).length()
-#             if depth > 1e-5:
-#                 remaining += 1
-#                 max_depth = max(max_depth, depth)
+    remaining = 0
+    max_depth = 0.0
+    for i, robot in enumerate(agents):
+        for other in agents[i+1:]:
+            depth = robot.radius + other.radius - (
+                robot.position - other.position
+            ).length()
+            if depth > 1e-5:
+                remaining += 1
+                max_depth = max(max_depth, depth)
 
-#     for robot in agents:
-#         key = id(robot)
-#         if key in fixed:
-#             continue
-#         velocity = (robot.position - original[key]) / dt
-#         robot.previous_position.update(original[key])
-#         robot.velocity.update(velocity)
-#         robot.observed_velocity.update(velocity)
+    for robot in agents:
+        key = id(robot)
+        if key in fixed:
+            continue
+        velocity = (robot.position - original[key]) / dt
+        robot.previous_position.update(original[key])
+        robot.velocity.update(velocity)
+        robot.observed_velocity.update(velocity)
 
-#     if initial_overlaps:
-#         print(f"[PhysicalInitialOverlap] pairs={initial_overlaps}")
-#     return stalled, remaining, max_depth
+    if initial_overlaps:
+        print(f"[PhysicalInitialOverlap] pairs={initial_overlaps}")
+    return stalled, remaining, max_depth
