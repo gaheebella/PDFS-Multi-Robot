@@ -186,10 +186,12 @@ def compute_sph_only_forces(
     robots: list[environment.Robot],
     physics_grid,
     reference_density: float,
+    smoothing_length: float | None = None,
 ) -> None:
-    """HydroSwarm Eqs. (12)-(14): f_SPH = f_press + f_vis."""
+    """Shared NORMAL / Shepherd SPH pressure and viscosity forces."""
+    h = environment.SMOOTHING_LENGTH if smoothing_length is None else smoothing_length
     # SPH 이웃 범위를 제곱거리 형태로 저장
-    h_sq = environment.SMOOTHING_LENGTH**2
+    h_sq = h**2
 
     # 각 로봇 i에 대해 SPH force 계산
     for robot_i in robots:
@@ -212,7 +214,7 @@ def compute_sph_only_forces(
                 continue
 
             # 두 로봇 사이의 SPH kernel gradient 계산
-            gradient = environment.spiky_gradient(r_ij, environment.SMOOTHING_LENGTH)
+            gradient = environment.spiky_gradient(r_ij, h)
 
             # 두 로봇의 압력과 밀도를 이용한 대칭형 pressure coefficient 계산
             pressure_coefficient = (
@@ -232,8 +234,8 @@ def compute_sph_only_forces(
 
                 # 상대 위치와 상대속도로 접근률 mu_ij 계산
                 mu_ij = (
-                    environment.SMOOTHING_LENGTH * approach
-                    / (distance_sq + 0.01 * environment.SMOOTHING_LENGTH**2)
+                    h * approach
+                    / (distance_sq + 0.01 * h**2)
                 )
 
                 # 각 로봇의 압력/밀도로 local sound-speed 항 계산
@@ -281,6 +283,42 @@ def compute_sph_only_forces(
         robot_i.last_goal_force = 0.0
 
 
+def move_sph_by_axes(
+    robot: environment.Robot,
+    requested_delta: pygame.Vector2,
+    collision_step=None,
+) -> tuple[pygame.Vector2, dict[str, bool], set[str]]:
+    """NORMAL/SPH 공통 X→Y 이동. Shepherd는 추가 로봇 충돌 검사를 전달한다.
+
+    collision_step(robot, axis_delta) -> (actual_delta, fraction, causes)
+    collision_step=None이면 기존 NORMAL처럼 벽만 검사하며, 막힌 축은 이동하지 않는다.
+    """
+    original = robot.position.copy()
+    blocked = {"x": False, "y": False}
+    reasons: set[str] = set()
+
+    for axis in ("x", "y"):
+        component = requested_delta.x if axis == "x" else requested_delta.y
+        if abs(component) <= 1e-12:
+            continue
+        axis_delta = (pygame.Vector2(component, 0.0) if axis == "x"
+                      else pygame.Vector2(0.0, component))
+        if collision_step is None:
+            target = robot.position + axis_delta
+            if physical_is_walkable(target, robot.radius):
+                robot.position.update(target)
+            else:
+                blocked[axis] = True
+                reasons.add("WALL")
+        else:
+            actual, fraction, causes = collision_step(robot, axis_delta)
+            reasons.update(causes)
+            if fraction < 1.0 - 1e-6:
+                blocked[axis] = True
+
+    return robot.position - original, blocked, reasons
+
+
 # =========================================================
 # SPH Robot Motion Integration
 #
@@ -303,35 +341,12 @@ def integrate_sph_only_robot(
     if robot.velocity.length() > speed_limit:
         robot.velocity.scale_to_length(speed_limit)
 
-    # X 방향으로 먼저 이동을 시도하고 벽 충돌 여부 확인
-    x_position = pygame.Vector2(
-        robot.position.x + robot.velocity.x * dt,
-        robot.position.y,
-    )
-
-    if physical_is_walkable(x_position, robot.radius):
-        # 이동 가능하면 X 위치 갱신
-        robot.position.x = x_position.x
-    else:
-        # 벽에 충돌하면 X 속도를 반대 방향으로 반사
-        robot.velocity.x = (
-            -robot.velocity.x * environment.INITIAL_WALL_RESTITUTION
-        )
-
-    # Y 방향으로 이동을 시도하고 벽 충돌 여부 확인
-    y_position = pygame.Vector2(
-        robot.position.x,
-        robot.position.y + robot.velocity.y * dt,
-    )
-
-    if physical_is_walkable(y_position, robot.radius):
-        # 이동 가능하면 Y 위치 갱신
-        robot.position.y = y_position.y
-    else:
-        # 벽에 충돌하면 Y 속도를 반대 방향으로 반사
-        robot.velocity.y = (
-            -robot.velocity.y * environment.INITIAL_WALL_RESTITUTION
-        )
+    # NORMAL의 기존 X/Y 독립 벽 충돌 처리 (Shepherd와 같은 공통 helper 사용)
+    _, blocked_axes, _ = move_sph_by_axes(robot, robot.velocity * dt)
+    if blocked_axes["x"]:
+        robot.velocity.x = -robot.velocity.x * environment.INITIAL_WALL_RESTITUTION
+    if blocked_axes["y"]:
+        robot.velocity.y = -robot.velocity.y * environment.INITIAL_WALL_RESTITUTION
 
     # 제어상 계산된 현재 velocity 저장
     robot.commanded_velocity.update(robot.velocity)

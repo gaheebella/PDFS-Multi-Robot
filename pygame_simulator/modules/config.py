@@ -120,6 +120,18 @@ MARKER_ACTIVATION_DISTANCE = (
 BACKTRACK_SHEPHERD_SPACING_RATIO = 1.0
 
 
+# =========================================================
+# Backtracking Shepherd - Individual Control States
+# =========================================================
+
+SHEPHERD_CONTROL_FORM = "FORM"
+SHEPHERD_CONTROL_ALIGNING = "ALIGNING"
+SHEPHERD_CONTROL_PUSH = "PUSH"
+SHEPHERD_CONTROL_CORNER_HOLD = "CORNER_HOLD"
+SHEPHERD_CONTROL_LOCAL_SPH = "LOCAL_SPH_RECOVERY"
+SHEPHERD_CONTROL_FAULT = "FAULT"
+
+
 # ==========================================
 # Dynamic Backtracking Shepherd Recruitment
 # ==========================================
@@ -132,10 +144,15 @@ BACKTRACK_INITIAL_HOPS = 2
 
 
 
-# =========================================================
-# Segmented Backtracking:
-# straight PUSH -> corner RELEASE -> turn -> re-recruit
-# =========================================================
+# Anchor-Centric Backtracking:
+# FORM -> HEADING_ALIGN -> PUSH
+# -> CORNER_GATHER -> CORNER_HEADING_ALIGN
+# -> NEW_CORRIDOR_PUSH -> repeat
+#
+# LOCAL_SPH_RECOVERY:
+# Individual recovery during PUSH or CORNER_GATHER
+
+
 
 # 현재 return 방향 정면이 막히고,
 # free gap이 이 각도 이상 옆으로 꺾이면 corner로 본다.
@@ -149,7 +166,7 @@ BACKTRACK_CORNER_EXIT_ANGLE_DEG = 12.0
 BACKTRACK_CORNER_EXIT_STABLE_SCANS = 3
 
 # 기존보다 강하게 밀기
-BACKTRACK_PUSH_SPEED_RATIO = 1.00
+BACKTRACK_PUSH_SPEED_RATIO = 0.65  # SPH 보정용 속도 여유 확보 (초기 실험값)
 # Shepherd cohort가 wall 때문에 return 방향으로 진행할 수 없을 때
 # 전체 topology를 유지한 채 lateral 방향으로 이동하는 속도.
 BACKTRACK_WALL_DETACH_SPEED_RATIO = 0.35
@@ -164,23 +181,18 @@ BACKTRACK_CONTACT_ACCEL_RATIO = 2.5
 
 
 # =========================================================
-# Shepherd-only SPH Pressure Trigger
+# Shepherd density-equilibrium SPH (PUSH 전용, 초기 실험값)
 # =========================================================
-
-# 기준 밀도 대비 Pressure 활성화 임계값
-SHEPHERD_PRESSURE_RHO_ON_RATIO = 1.20
-
-# Pressure 비활성화 임계값 (Hysteresis)
-SHEPHERD_PRESSURE_RHO_OFF_RATIO = 1.05
-
-# 실제 이동 속도가 이 값보다 낮으면 정체 후보
-SHEPHERD_STALL_SPEED = (
-    0.10 * environment.INITIAL_SAFE_MAX_SPEED
-)
-
-# 세 가지 Trigger 조건이 지속되어야 하는 시간 (초)
-SHEPHERD_JAM_TIME = 0.20
-
+# 목표 근접 이웃 2대(선형 분포 근사): 배치 자체를 강제하지 않음
+SHEPHERD_SPH_EQUILIBRIUM_NEIGHBORS = 2
+# SPH 영향 반경 = 목표 로봇 간격의 3배 (NORMAL의 SPH와 독립)
+SHEPHERD_SPH_SUPPORT_RADIUS_RATIO = 3.0
+# Signed pressure 적분 강도
+SHEPHERD_SPH_GAIN = 1.0
+# 속도 보정 감쇠 계수 [1/s]
+SHEPHERD_SPH_DAMPING = 4.0
+# SPH 속도 보정 상한 = 기준 최대 속도의 35%
+SHEPHERD_SPH_MAX_CORRECTION_RATIO = 0.35
 
 
 # =========================================================
@@ -298,3 +310,9 @@ BACKTRACK_HOP_POLICY = "FIXED"
 
 BACKTRACK_FIXED_HOPS = 4
 BACKTRACK_MAX_HOPS = 4
+
+
+
+# Simulated Shepherd yaw servo; tune by experiment.
+SHEPHERD_MAX_TURN_RATE_DEG = ANCHOR_MAX_TURN_RATE_DEG
+HEADING_ALIGN_TOLERANCE_DEG = 2.0

@@ -12,10 +12,11 @@ from pygame_simulator.modules.config import BACKTRACK_FIXED_HOPS
 from pygame_simulator.modules.config import (
     BACKTRACK_SHEPHERD_SPACING_RATIO,
     BACKTRACK_PUSH_SPEED_RATIO,
-    SHEPHERD_PRESSURE_RHO_ON_RATIO,
-    SHEPHERD_PRESSURE_RHO_OFF_RATIO,
-    SHEPHERD_STALL_SPEED,
-    SHEPHERD_JAM_TIME,
+    SHEPHERD_SPH_SUPPORT_RADIUS_RATIO,
+    SHEPHERD_SPH_EQUILIBRIUM_NEIGHBORS,
+    SHEPHERD_SPH_GAIN,
+    SHEPHERD_SPH_DAMPING,
+    SHEPHERD_SPH_MAX_CORRECTION_RATIO,
     BACKTRACK_WALL_DETACH_SPEED_RATIO,
     BACKTRACK_CONTACT_ACCEL_RATIO,
     BACKTRACK_FLOW_EVAL_HOPS,
@@ -40,6 +41,11 @@ from pygame_simulator.modules.geometry import (
 from pygame_simulator.modules.perception import (
     LocalObservation,
     extract_lateral_wall_ranges,
+)
+
+from pygame_simulator.modules.swarm_control import (
+    compute_sph_only_forces,
+    move_sph_by_axes,
 )
 
 from pygame_simulator.modules.utils import role_debug
@@ -345,6 +351,92 @@ def select_backtracking_formation_cohort(
     return selected
 
 
+
+
+def wrap_heading_deg(angle_deg: float) -> float:
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
+
+def calculate_shepherd_turn_deg(
+    target_heading_deg: float,
+    current_heading_deg: float,
+) -> float:
+    return wrap_heading_deg(
+        target_heading_deg - current_heading_deg
+    )
+
+
+
+
+
+def relay_shepherd_heading_reports(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    target_ids: set[int],
+    timestamp: float,
+    completed_only: bool = False,
+) -> dict[int, dict]:
+    """Simulated multi-hop reporting over the current Anchor-rooted comm graph.
+
+    Reports are read from the individual robot's idealized local heading
+    sensor; only currently connected robots may deliver one. No packet delay.
+    """
+    positions = {
+        rid: pos for rid, pos in zip(observation.robot_ids, observation.relative_positions)
+        if rid != observation.lidar_robot_id and rid in robots_by_id
+    }
+    reachable = {rid for rid, pos in positions.items()
+                 if pos.length() <= environment.COMM_RANGE}
+    frontier = set(reachable)
+    while frontier:
+        next_frontier = set()
+        for sid in frontier:
+            for rid, pos in positions.items():
+                if rid not in reachable and (pos - positions[sid]).length() <= environment.COMM_RANGE:
+                    reachable.add(rid)
+                    next_frontier.add(rid)
+        frontier = next_frontier
+    reports = {}
+    for rid in target_ids & reachable:
+        robot = robots_by_id[rid]
+        if robot.role != "SHEPHERD":
+            continue
+        report = environment.create_shepherd_heading_report(robot, timestamp, completed_only)
+        if report is not None:
+            reports[rid] = report
+    return reports
+
+
+def relay_shepherd_motion_reports(
+    observation: LocalObservation,
+    robots_by_id: dict[int, environment.Robot],
+    target_ids: set[int],
+    timestamp: float,
+) -> dict[int, dict]:
+    """Simulated robot telemetry with the same Anchor-rooted multi-hop reachability.
+
+    No packet loss, latency, measurement noise or authentication is modeled.
+    """
+    reachable_reports = relay_shepherd_heading_reports(
+        observation, robots_by_id, target_ids, timestamp,
+        completed_only=False,
+    )
+    result = {}
+    for rid in reachable_reports:
+        robot = robots_by_id[rid]
+        result[rid] = {
+            "robot_id": rid,
+            "timestamp": timestamp,
+            "control_state": robot.shepherd_control_state,
+            "commanded_speed": robot.commanded_velocity.length(),
+            "observed_speed": robot.observed_velocity.length(),
+            "wall_blocked": bool(robot.shepherd_wall_blocked),
+            "local_density": float(robot.shepherd_local_density),
+            "recovery_duration": float(robot.shepherd_recovery_duration),
+        }
+    return result
+
+
 # =========================================================
 # Backtracking Shepherd - Formation Command Relay
 #
@@ -362,6 +454,7 @@ def relay_backtracking_shepherd_command(
     right_wall_range: float | None = None,
     turn_yaw_by_id: dict[int, float] | None = None,
     target_ids: set[int] | None = None,
+    command_seq: int | None = None,
 ) -> set[int]:
 
     # 관측된 통신 참여 로봇의 Anchor 기준 상대 위치
@@ -445,18 +538,14 @@ def relay_backtracking_shepherd_command(
                 ) == "PUSH"
             )
         }
-
-
     
     # Anchor가 전달한 Shepherd별 방향 명령 검증
     # RIGID/FLEXIBLE 이동 모드는 검사하지 않음
     if command == "SET_TURN_DIRECTIONS" and (
         turn_yaw_by_id is None
-        or set(turn_yaw_by_id) != formation_ids
-        or any(
-            not math.isfinite(yaw)
-            for yaw in turn_yaw_by_id.values()
-        )
+        or set(turn_yaw_by_id) != (set(formation_ids) if target_ids is None else set(target_ids))
+        or not (set(formation_ids) if target_ids is None else set(target_ids)) <= formation_ids
+        or any(not math.isfinite(yaw) for yaw in turn_yaw_by_id.values())
     ):
         print(
             "[ShepherdTurnCommandPending] "
@@ -465,6 +554,29 @@ def relay_backtracking_shepherd_command(
         )
         return set()
 
+    if command == "ALIGN_HEADING":
+        requested_ids = (
+            set(formation_ids)
+            if target_ids is None
+            else set(target_ids)
+        )
+
+        if (
+            not requested_ids
+            or not requested_ids <= formation_ids
+            or turn_yaw_by_id is None
+            or set(turn_yaw_by_id) != requested_ids
+            or not requested_ids <= received
+            or any(
+                not math.isfinite(angle)
+                for angle in turn_yaw_by_id.values()
+            )
+        ):
+            print(
+                "[HeadingAlignRejected] "
+                "invalid payload or unreachable target"
+            )
+            return set()
     
     # 실제로 명령을 실행할 로봇 선택
     # target_ids=None이면 기존 방식대로 수신 로봇 전체에 적용
@@ -472,6 +584,8 @@ def relay_backtracking_shepherd_command(
         apply_ids = set(received)
     else:
         apply_ids = received & target_ids
+
+
 
     # 명령을 수신한 로봇 중 실제 대상에게만 적용
     for robot_id in apply_ids:
@@ -484,6 +598,25 @@ def relay_backtracking_shepherd_command(
             robot.shepherd_mode = "FORM"
             robot.shepherd_motion_mode = None
             robot.shepherd_turn_yaw_deg = None
+
+            # 개별 제어 상태 초기화
+            robot.shepherd_control_state = "FORM"
+
+            # Heading synchronization 초기화
+            robot.shepherd_heading_ready = False
+            robot.shepherd_target_heading_deg = None
+            robot.shepherd_turn_command_deg = None
+            robot.shepherd_heading_report_time = None
+            robot.heading_turn_target_deg = None
+            robot.shepherd_turn_finished = False
+            robot.shepherd_heading_report_seq = -1
+
+            # Corner 상태 초기화
+            robot.shepherd_corner_arrived = False
+
+            # Local SPH Recovery 초기화
+            robot.shepherd_recovery_active = False
+            robot.shepherd_recovery_duration = 0.0
 
             # Shepherd 전용 SPH Pressure 상태
             robot.shepherd_pressure_active = False
@@ -499,6 +632,7 @@ def relay_backtracking_shepherd_command(
 
             # 디버깅용 Pressure 가속도
             robot.shepherd_pressure_acceleration = pygame.Vector2()
+            robot.shepherd_spacing_velocity = pygame.Vector2()
 
 
             robot.role_frozen = False
@@ -518,12 +652,97 @@ def relay_backtracking_shepherd_command(
             robot.observed_velocity.update(0.0, 0.0)
 
         elif command == "PUSH":
-            # formation 완료 후 Junction 방향 Pressure Push 단계로 전환
+            if (
+                robot.role != "SHEPHERD"
+                or robot.role_branch != branch_id
+                or not robot.shepherd_heading_ready
+            ):
+                continue
+
             robot.shepherd_mode = "PUSH"
+            robot.shepherd_control_state = "PUSH"
             robot.shepherd_motion_mode = None
-            robot.shepherd_turn_yaw_deg = None
+
             robot.role_frozen = False
             robot.role_frozen_position = None
+
+
+        elif command == "ALIGN_HEADING":
+            if (
+                robot.role != "SHEPHERD"
+                or robot.role_branch != branch_id
+            ):
+                continue
+
+            if command_seq is None:
+                continue
+
+            # 이미 처리한 명령은 다시 실행하지 않음
+            if command_seq <= robot.heading_command_seq:
+                continue
+
+            turn_deg = float(turn_yaw_by_id[robot_id])
+
+            robot.heading_command_seq = command_seq
+            robot.shepherd_turn_command_deg = turn_deg
+
+            robot.heading_turn_target_deg = wrap_heading_deg(
+                robot.heading_deg + turn_deg
+            )
+
+            robot.shepherd_heading_ready = False
+            robot.shepherd_control_state = "ALIGNING"
+            robot.shepherd_turn_finished = False
+            robot.shepherd_heading_report_seq = -1
+            robot.shepherd_heading_report_time = None
+
+            robot.velocity.update(0.0, 0.0)
+            robot.acceleration.update(0.0, 0.0)
+            robot.commanded_velocity.update(0.0, 0.0)
+        
+        elif command == "CORNER_HOLD":
+            if (
+                robot.role == "SHEPHERD"
+                and robot.role_branch == branch_id
+                and robot.shepherd_mode == "PUSH"
+                and robot.shepherd_control_state in ("PUSH", "CORNER_HOLD")
+            ):
+                robot.shepherd_control_state = "CORNER_HOLD"
+
+                robot.velocity.update(0.0, 0.0)
+                robot.acceleration.update(0.0, 0.0)
+                robot.commanded_velocity.update(0.0, 0.0)
+                robot.observed_velocity.update(0.0, 0.0)
+
+                robot.shepherd_spacing_velocity.update(0.0, 0.0)
+                robot.shepherd_pressure_active = False
+        
+        elif command == "RESUME_PUSH":
+            if (
+                robot.role == "SHEPHERD"
+                and robot.role_branch == branch_id
+                and robot.shepherd_heading_ready
+            ):
+                robot.shepherd_control_state = "PUSH"
+                robot.shepherd_mode = "PUSH"
+
+                robot.shepherd_corner_arrived = False
+                robot.shepherd_recovery_active = False
+                robot.shepherd_pressure_active = False
+                robot.shepherd_spacing_velocity.update(0.0, 0.0)
+
+        elif command == "LOCAL_SPH_RECOVERY":
+            if (
+                robot.role == "SHEPHERD"
+                and robot.role_branch == branch_id
+                and robot.shepherd_mode == "PUSH"
+                and robot.shepherd_control_state == "PUSH"
+            ):
+                robot.shepherd_control_state = "LOCAL_SPH_RECOVERY"
+                robot.shepherd_recovery_active = True
+                robot.shepherd_recovery_duration = 0.0
+
+                robot.shepherd_spacing_velocity.update(0.0, 0.0)
 
         elif command == "SET_FLEXIBLE":
             if (robot.role == "SHEPHERD"
@@ -998,7 +1217,7 @@ def compute_shepherd_local_densities(
     shepherd_ids,
     robots_by_id,
 ):
-    h = environment.SMOOTHING_LENGTH
+    h = shepherd_sph_h()
     densities = {}
 
     for rid in shepherd_ids:
@@ -1030,78 +1249,22 @@ def compute_shepherd_local_densities(
 
 
 # =========================================================
-# Shepherd SPH Pressure Trigger
-# 고밀도 + 이동 정체 + 벽 막힘 조건에서 Pressure 활성화
+# Shepherd SPH: 동일한 상호작용 반경을 밀도/압력 계산에 사용
+# NORMAL의 smoothing length는 변경하지 않음
 # =========================================================
-def update_shepherd_pressure_trigger(
-    robot,
-    density,
-    reference_density,
-    dt,
-    rho_on_ratio,
-    rho_off_ratio,
-    stall_speed,
-    jam_time,
-):
-    ratio = density / max(
-        reference_density,
-        environment.EPSILON,
+def shepherd_sph_h() -> float:
+    spacing = max(
+        2.0 * environment.ROBOT_RADIUS,
+        environment.GRID_SPACING * BACKTRACK_SHEPHERD_SPACING_RATIO,
     )
-
-    # 실제 이동 속도가 낮은지 확인
-    stalled = (
-        robot.observed_velocity.length()
-        < stall_speed
+    return min(
+        environment.SMOOTHING_LENGTH,
+        SHEPHERD_SPH_SUPPORT_RADIUS_RATIO * spacing,
     )
-
-    # 직전 이동에서 벽에 막혔는지 확인
-    wall_blocked = getattr(
-        robot,
-        "shepherd_wall_blocked",
-        False,
-    )
-
-    # 세 조건을 모두 만족하면 정체 상태
-    jammed = (
-        ratio > rho_on_ratio
-        and stalled
-        and wall_blocked
-    )
-
-    # 정체 지속 시간 계산
-    if jammed:
-        robot.shepherd_jam_duration += dt
-    else:
-        robot.shepherd_jam_duration = 0.0
-
-    active = getattr(
-        robot,
-        "shepherd_pressure_active",
-        False,
-    )
-
-    # Pressure 활성화
-    if not active:
-        if robot.shepherd_jam_duration >= jam_time:
-            active = True
-
-    # Pressure 비활성화
-    else:
-        if ratio < rho_off_ratio:
-            active = False
-            robot.shepherd_jam_duration = 0.0
-
-    robot.shepherd_pressure_active = active
-    robot.shepherd_local_density = density
-
-    return active
-
-
 
 
 # =========================================================
-# Shepherd 전용 SPH Pressure 계산
-# 밀집 시에만 Pressure 가속도 적용
+# 기존 Shepherd 전용 압력 계산 (공통 SPH 재사용 이후 호출되지 않음)
 # =========================================================
 def compute_shepherd_pressure_accelerations(
     shepherd_ids,
@@ -1109,7 +1272,7 @@ def compute_shepherd_pressure_accelerations(
     densities,
     reference_density,
 ):
-    h = environment.SMOOTHING_LENGTH
+    h = shepherd_sph_h()
     pressures = {}
 
     # 1. Shepherd별 Pressure 계산
@@ -1130,8 +1293,8 @@ def compute_shepherd_pressure_accelerations(
             )
         )
 
-        # 음의 압력 제거: 밀집 시 분산만 수행
-        pressures[rid] = max(0.0, pressure)
+        # 양압(분산)과 음압(결집)을 모두 허용
+        pressures[rid] = pressure
 
     accelerations = {}
 
@@ -1139,15 +1302,6 @@ def compute_shepherd_pressure_accelerations(
     for rid in shepherd_ids:
         robot_i = robots_by_id[rid]
         pressure_acc = pygame.Vector2()
-
-        # Trigger OFF이면 Pressure 적용하지 않음
-        if not getattr(
-            robot_i,
-            "shepherd_pressure_active",
-            False,
-        ):
-            accelerations[rid] = pressure_acc
-            continue
 
         # 주변 Shepherd와의 Pressure 계산
         for other_id in shepherd_ids:
@@ -1209,14 +1363,10 @@ def update_individual_shepherd_push(
     return_yaw_deg: float,
     dt: float,
 ) -> tuple[dict[int, pygame.Vector2], int, int]:
-    """Move each PUSH Shepherd using Anchor heading and conditional SPH pressure.
+    """Push along Anchor heading while continuously regulating Shepherd density.
 
-    The Anchor supplies the base Push direction.
-    When the local jam trigger is active, Shepherd-only SPH pressure
-    adds a velocity correction for local dispersion.
-
-    Wall and robot collision checks limit the actual movement.
-    Physical contact transfers acceleration to NORMAL robots.
+    Signed SPH pressure disperses dense Shepherds and attracts sparse neighbors.
+    Wall and robot collision checks limit actual movement.
     """
     contacts: dict[int, pygame.Vector2] = {}
     active_ids = [
@@ -1224,6 +1374,33 @@ def update_individual_shepherd_push(
         if rid in robots_by_id
         and robots_by_id[rid].role == "SHEPHERD"
         and getattr(robots_by_id[rid], "shepherd_mode", None) == "PUSH"
+    ]
+
+    push_ids = [
+        rid for rid in active_ids
+        if getattr(
+            robots_by_id[rid],
+            "shepherd_control_state",
+            "PUSH",
+        ) == "PUSH"
+    ]
+
+    hold_ids = [
+        rid for rid in active_ids
+        if getattr(
+            robots_by_id[rid],
+            "shepherd_control_state",
+            "PUSH",
+        ) == "CORNER_HOLD"
+    ]
+
+    recovery_ids = [
+        rid for rid in active_ids
+        if getattr(
+            robots_by_id[rid],
+            "shepherd_control_state",
+            "PUSH",
+        ) == "LOCAL_SPH_RECOVERY"
     ]
 
     speed = BACKTRACK_PUSH_SPEED_RATIO * environment.INITIAL_SAFE_MAX_SPEED
@@ -1248,38 +1425,51 @@ def update_individual_shepherd_push(
         * BACKTRACK_SHEPHERD_SPACING_RATIO,
     )
 
-    reference_density = (
-        environment.compute_reference_density_from_spacing(
-            target_spacing,
-            environment.SMOOTHING_LENGTH,
-        )
+    # 소규모 Shepherd cohort에 맞는 목표 밀도.
+    # 기존 무한 2D 격자 기준값은 소수 로봇의 실제 밀도보다 과도하게 큼.
+    h = shepherd_sph_h()
+    expected_neighbors = min(
+        SHEPHERD_SPH_EQUILIBRIUM_NEIGHBORS,
+        max(0, len(active_ids) - 1),
     )
+    reference_density = (
+        environment.spiky_kernel(0.0, h)
+        + expected_neighbors * environment.spiky_kernel(target_spacing, h)
+    )
+    reference_density = max(reference_density, environment.EPSILON)
 
-    # 3. 각 Shepherd의 Pressure Trigger 판단
+    # 모든 Shepherd의 밀도는 계산하되,
+    # SPH 이동은 Anchor가 Recovery를 승인한 로봇에만 적용한다.
     for rid in active_ids:
         robot = robots_by_id[rid]
 
-        update_shepherd_pressure_trigger(
-            robot=robot,
-            density=densities[rid],
-            reference_density=reference_density,
-            dt=dt,
-            rho_on_ratio=SHEPHERD_PRESSURE_RHO_ON_RATIO,
-            rho_off_ratio=SHEPHERD_PRESSURE_RHO_OFF_RATIO,
-            stall_speed=SHEPHERD_STALL_SPEED,
-            jam_time=SHEPHERD_JAM_TIME,
+        robot.shepherd_local_density = densities[rid]
+
+        robot.shepherd_pressure_active = (
+            robot.shepherd_control_state
+            == "LOCAL_SPH_RECOVERY"
         )
 
-    # 4. 활성화된 Shepherd의 Pressure 가속도 계산
-    pressure_accelerations = (
-        compute_shepherd_pressure_accelerations(
-            active_ids,
-            robots_by_id,
-            densities,
-            reference_density,
-        )
+        # jam_duration은 여기서 초기화하지 않는다.
+        # 실제 정체 판정 로직에서 누적/초기화한다.
+
+    # NORMAL과 동일한 SPH 압력식 + pressure/viscosity force 함수를 재사용.
+    # 단, Shepherd끼리만 계산하고 기존 Shepherd 목표 밀도와 h는 유지한다.
+    active_shepherds = [robots_by_id[rid] for rid in active_ids]
+    for rid in active_ids:
+        robots_by_id[rid].density = densities[rid]
+    environment.compute_pressures(active_shepherds, reference_density)
+    shepherd_grid = environment.build_physics_grid(active_shepherds)
+    compute_sph_only_forces(
+        active_shepherds,
+        shepherd_grid,
+        reference_density,
+        smoothing_length=h,
     )
-
+    pressure_accelerations = {
+        rid: robots_by_id[rid].acceleration.copy()
+        for rid in active_ids
+    }
 
     moved = 0
     blocked = 0
@@ -1287,10 +1477,122 @@ def update_individual_shepherd_push(
                     "SHEPHERD": 0, "NORMAL": 0, "OTHER": 0}
     blocked_samples = []
 
+    def safe_step(robot, requested_delta, stage, push_direction=None):
+        """Collision-limited single stage, returning (actual_delta, fraction, causes).
+
+        Only the PUSH stage transfers contact acceleration to NORMAL robots.
+        An already touching robot blocks further penetration, not separation.
+        """
+        origin = robot.position.copy()
+        delta_sq = requested_delta.length_squared()
+        if delta_sq <= 1e-18:
+            return pygame.Vector2(), 1.0, set()
+
+        fraction = 1.0
+        causes = set()
+
+        # Wall: move only as far as the endpoint remains walkable.
+        if not physical_is_walkable(origin + requested_delta, robot.radius):
+            causes.add("WALL")
+            low, high = 0.0, 1.0
+            for _ in range(14):
+                mid = (low + high) * 0.5
+                if physical_is_walkable(origin + requested_delta * mid, robot.radius):
+                    low = mid
+                else:
+                    high = mid
+            fraction = min(fraction, low)
+
+        for other_id, other in robots_by_id.items():
+            if other_id == robot.robot_id:
+                continue
+            offset = origin - other.position
+            min_distance = robot.radius + other.radius
+            c = offset.length_squared() - min_distance ** 2
+            approach = offset.dot(requested_delta)
+
+            if c <= 0.0:
+                # When already touching/overlapping, permit only a separating move.
+                hit_fraction = 0.0 if approach < -1e-12 else None
+            elif approach < 0.0:
+                discriminant = 4.0 * (approach * approach - delta_sq * c)
+                if discriminant < 0.0:
+                    hit_fraction = None
+                else:
+                    hit_fraction = (
+                        -approach - 0.5 * math.sqrt(discriminant)
+                    ) / delta_sq
+                    if not (0.0 <= hit_fraction <= 1.0):
+                        hit_fraction = None
+            else:
+                hit_fraction = None
+
+            if hit_fraction is None or hit_fraction > fraction:
+                continue
+
+            causes.add(other.role if other.role in ("NORMAL", "SHEPHERD") else "OTHER")
+            if stage == "PUSH" and other.role == "NORMAL" and push_direction is not None:
+                contact_direction = other.position - origin
+                if contact_direction.length_squared() > environment.EPSILON:
+                    contact_direction = contact_direction.normalize()
+                else:
+                    contact_direction = push_direction.copy()
+                if contact_direction.dot(push_direction) > 0.0:
+                    contact_force = (
+                        contact_direction
+                        * (BACKTRACK_CONTACT_ACCEL_RATIO * environment.MAX_ACCELERATION)
+                    )
+                    contacts[other_id] = (
+                        contacts.get(other_id, pygame.Vector2()) + contact_force
+                    )
+            fraction = min(fraction, max(0.0, hit_fraction - 1e-4))
+
+        actual_delta = requested_delta * fraction
+        robot.position.update(origin + actual_delta)
+        return actual_delta, fraction, causes
+
     for rid in active_ids:
         robot = robots_by_id[rid]
         old = robot.position.copy()
         robot.previous_position.update(old)
+
+
+        # ---------------------------------------------
+        # Shepherd 개별 이동 상태
+        # ---------------------------------------------
+        control_state = getattr(
+            robot,
+            "shepherd_control_state",
+            None,
+        )
+
+        if control_state in (
+            "CORNER_HOLD",
+            "ALIGNING",
+            "FAULT",
+        ):
+            # 이 상태에서는 병진 이동하지 않는다.
+            robot.velocity.update(0.0, 0.0)
+            robot.observed_velocity.update(0.0, 0.0)
+            robot.commanded_velocity.update(0.0, 0.0)
+            robot.acceleration.update(0.0, 0.0)
+
+            robot.shepherd_spacing_velocity.update(0.0, 0.0)
+            robot.shepherd_pressure_active = False
+
+            # 이 로봇의 SPH 및 PUSH 이동을 모두 건너뛴다.
+            continue
+
+        if control_state not in (
+            "PUSH",
+            "LOCAL_SPH_RECOVERY",
+        ):
+            # 미정렬 또는 미승인 상태라면 이동하지 않는다.
+            robot.velocity.update(0.0, 0.0)
+            robot.observed_velocity.update(0.0, 0.0)
+            robot.commanded_velocity.update(0.0, 0.0)
+            robot.acceleration.update(0.0, 0.0)
+            continue
 
         # Anchor가 개별 방향을 설정한 경우 우선 사용.
         # 그 외에는 Anchor의 공통 복귀 방향(기존 함수 인수)을 사용.
@@ -1311,6 +1613,7 @@ def update_individual_shepherd_push(
             robot.shepherd_jam_duration = 0.0
             robot.shepherd_pressure_active = False
             robot.shepherd_pressure_acceleration = pygame.Vector2()
+            robot.shepherd_spacing_velocity = pygame.Vector2()
             robot.acceleration.update(0.0, 0.0)
             continue
 
@@ -1330,120 +1633,114 @@ def update_individual_shepherd_push(
             )
         )
 
-        # 조건부 SPH Pressure 가속도
         pressure_acc = pressure_accelerations.get(
-            rid,
-            pygame.Vector2(),
+            rid, pygame.Vector2()
         )
 
-        # Pressure를 속도 보정으로 적용
-        desired_velocity = (
-            push_velocity
-            + pressure_acc * dt
-        )
+        spacing_velocity = pygame.Vector2()
+        spacing_delta = pygame.Vector2()
+        spacing_causes = set()
+        spacing_fraction = 1.0
 
-        # 기존 최대 속도 제한
-        desired_velocity = environment.limit_vector(
-            desired_velocity,
-            environment.INITIAL_SAFE_MAX_SPEED,
-        )
+        blocked_axes = {
+            "x": False,
+            "y": False,
+        }
 
-        desired_delta = desired_velocity * dt
+        if control_state == "LOCAL_SPH_RECOVERY":
+            robot.shepherd_recovery_duration += dt
+            spacing_velocity = getattr(
+                robot,
+                "shepherd_spacing_velocity",
+                pygame.Vector2(),
+            ).copy()
+
+            spacing_velocity *= max(
+                0.0,
+                1.0 - SHEPHERD_SPH_DAMPING * dt,
+            )
+
+            spacing_velocity += (
+                SHEPHERD_SPH_GAIN * pressure_acc * dt
+            )
+
+            spacing_velocity = environment.limit_vector(
+                spacing_velocity,
+                SHEPHERD_SPH_MAX_CORRECTION_RATIO
+                * environment.INITIAL_SAFE_MAX_SPEED,
+            )
+
+            spacing_request = spacing_velocity * dt
+
+            spacing_delta, blocked_axes, spacing_causes = (
+                move_sph_by_axes(
+                    robot,
+                    spacing_request,
+                    collision_step=lambda target, delta:
+                        safe_step(target, delta, "SPH"),
+                )
+            )
+
+            if spacing_request.length_squared() > 1e-18:
+                spacing_fraction = min(
+                    1.0,
+                    spacing_delta.length()
+                    / spacing_request.length(),
+                )
+
+        robot.shepherd_spacing_velocity = spacing_velocity
+
 
         
-        distance_sq = desired_delta.length_squared()
-        allowed_fraction = 1.0
-        reasons = set()
 
-        # 벽과의 충돌 검사: 직선 방향을 바꾸지 않고 이동 거리만 제한.
-        if not physical_is_walkable(old + desired_delta, robot.radius):
-            reasons.add("WALL")
-            low, high = 0.0, 1.0
-            for _ in range(12):
-                mid = (low + high) * 0.5
-                if physical_is_walkable(old + desired_delta * mid, robot.radius):
-                    low = mid
-                else:
-                    high = mid
-            allowed_fraction = min(allowed_fraction, low)
+        # Stage 2: retain Anchor's commanded Backtracking direction.
+        # Limit this stage by the remaining speed budget for this substep.
+        speed_budget = max(
+            0.0,
+            environment.INITIAL_SAFE_MAX_SPEED * dt - spacing_delta.length(),
+        )
+        # Recovery 중에는 Push를 중단하고 SPH 완화만 수행
+        if control_state == "PUSH":
+            push_request = push_velocity * dt
 
-        # 다른 로봇은 한 substep 동안 현재 위치의 원판으로 취급.
-        # 충돌을 최초로 만나는 지점까지만 이동하도록 직선-원 충돌시점 계산.
-        for other_id, other in robots_by_id.items():
-            if other_id == rid:
-                continue
-            start_offset = old - other.position
-            min_distance = robot.radius + other.radius
-            c = start_offset.length_squared() - min_distance * min_distance
-            approach = start_offset.dot(desired_delta)
+            if push_request.length() > speed_budget > 0.0:
+                push_request.scale_to_length(speed_budget)
 
-            if c <= 0.0:
-                # 이미 접촉/겹침 상태에서 더 파고드는 이동만 막음.
-                hit_fraction = 0.0 if approach < 0.0 else None
-            elif distance_sq > environment.EPSILON:
-                b = 2.0 * approach
-                discriminant = b * b - 4.0 * distance_sq * c
-                if b >= 0.0 or discriminant < 0.0:
-                    hit_fraction = None
-                else:
-                    hit_fraction = (-b - math.sqrt(discriminant)) / (2.0 * distance_sq)
-                    if not 0.0 <= hit_fraction <= 1.0:
-                        hit_fraction = None
-            else:
-                hit_fraction = None
+            elif speed_budget <= 0.0:
+                push_request = pygame.Vector2()
 
-            if hit_fraction is None or hit_fraction > allowed_fraction:
-                continue
+        else:
+            push_request = pygame.Vector2()
+        
 
-            if other.role == "NORMAL":
-                reasons.add("NORMAL")
-                push_direction = other.position - old
-                if push_direction.length_squared() > environment.EPSILON:
-                    push_direction = push_direction.normalize()
-                else:
-                    push_direction = direction.copy()
-                if push_direction.dot(direction) > 0.0:
-                    contact_force = (
-                        push_direction
-                        * (BACKTRACK_CONTACT_ACCEL_RATIO * environment.MAX_ACCELERATION)
-                    )
-                    contacts[other_id] = (
-                        contacts.get(other_id, pygame.Vector2()) + contact_force
-                    )
-            elif other.role == "SHEPHERD":
-                reasons.add("SHEPHERD")
-            else:
-                reasons.add("OTHER")
-            allowed_fraction = min(allowed_fraction, max(0.0, hit_fraction - 1e-4))
-
-        actual_delta = desired_delta * allowed_fraction
-        robot.position.update(old + actual_delta)
-
+        push_delta, push_fraction, push_causes = safe_step(
+            robot, push_request, "PUSH", direction
+        )
+        actual_delta = spacing_delta + push_delta
         actual_velocity = actual_delta / dt
+        reasons = spacing_causes | push_causes
 
         robot.velocity.update(actual_velocity)
         robot.observed_velocity.update(actual_velocity)
-
-        # 실제 명령 속도 저장
-        robot.commanded_velocity.update(desired_velocity)
-
-        # 이번 프레임에 계산된 Pressure 가속도 저장
+        robot.commanded_velocity.update(
+            push_velocity
+            if control_state == "PUSH"
+            else spacing_velocity
+        )
         robot.shepherd_pressure_acceleration = pressure_acc.copy()
-        # Pressure Trigger 디버깅
-        if (
-            robot.shepherd_pressure_active
-            or robot.shepherd_wall_blocked
+
+        if densities[rid] > reference_density and (
+            spacing_fraction < 0.999 or push_fraction < 0.999
         ):
             print(
-                "[ShepherdPressureDebug] "
-                f"id={rid} "
-                f"rho={robot.shepherd_local_density:.6f} "
-                f"ratio={robot.shepherd_local_density / max(reference_density, environment.EPSILON):.3f} "
-                f"speed={actual_velocity.length():.3f} "
-                f"wall={robot.shepherd_wall_blocked} "
-                f"jam={robot.shepherd_jam_duration:.3f} "
-                f"active={robot.shepherd_pressure_active} "
-                f"force={pressure_acc.length():.3f}"
+                "[SPHSplitDebug] "
+                f"id={rid} ratio={densities[rid] / reference_density:.2f} "
+                f"sph={spacing_velocity.length():.3f} "
+                f"spacing_fraction={spacing_fraction:.3f} "
+                f"wall_x={blocked_axes['x']} wall_y={blocked_axes['y']} "
+                f"push_fraction={push_fraction:.3f} "
+                f"actual={actual_velocity.length():.3f} "
+                f"reasons={sorted(reasons)}"
             )
 
         # Shepherd는 별도 이동 제어를 사용하므로
@@ -1459,17 +1756,6 @@ def update_individual_shepherd_push(
             if len(blocked_samples) < 5:
                 blocked_samples.append((rid, ",".join(sorted(reasons)) or "UNKNOWN"))
 
-        # Pressure가 활성화되면 Anchor 명령 방향에서 측면 편차가 발생할 수 있음.
-        # 실제 이동은 벽 및 로봇 충돌 검사로 제한됨.
-        if rid in (138, 157, 192):
-            print(
-                "[ShepherdCommandMotion] "
-                f"id={rid} yaw={commanded_yaw:.2f} "
-                f"requested={desired_delta.length():.5f} "
-                f"actual={actual_delta.length():.5f} "
-                f"fraction={allowed_fraction:.3f} "
-                f"reasons={sorted(reasons)}"
-            )
 
     role_debug(
         "flexible-corner-push",
@@ -1650,8 +1936,15 @@ def prepare_backtracking_shepherd_push(
         command="PUSH",
     )
 
-    # formation의 모든 Shepherd가 PUSH 명령을 받았는지 확인
-    all_received = (received_ids == formation_ids)
+    all_received = (
+        received_ids == formation_ids
+        and all(
+            robots_by_id[rid].role == "SHEPHERD"
+            and robots_by_id[rid].shepherd_mode == "PUSH"
+            and robots_by_id[rid].shepherd_control_state == "PUSH"
+            for rid in formation_ids
+        )
+    )
 
     # 한 대라도 PUSH 명령을 받지 못했다면 Pressure Push 시작 보류
     if not all_received:
@@ -1694,12 +1987,27 @@ def release_robot_to_normal(
     robot.shepherd_motion_mode = None
     robot.shepherd_turn_yaw_deg = None
 
+    robot.shepherd_control_state = None
+    robot.shepherd_heading_ready = False
+    robot.shepherd_target_heading_deg = None
+    robot.shepherd_turn_command_deg = None
+    robot.heading_turn_target_deg = None
+    robot.heading_command_seq = -1  
+    robot.shepherd_heading_report_time = None
+    robot.shepherd_turn_finished = False
+    robot.shepherd_heading_report_seq = -1
+
+    robot.shepherd_corner_arrived = False
+    robot.shepherd_recovery_active = False
+    robot.shepherd_recovery_duration = 0.0
+
     # Shepherd Pressure 상태 초기화
     robot.shepherd_pressure_active = False
     robot.shepherd_jam_duration = 0.0
     robot.shepherd_local_density = 0.0
     robot.shepherd_wall_blocked = False
     robot.shepherd_pressure_acceleration = pygame.Vector2()
+    robot.shepherd_spacing_velocity = pygame.Vector2()
 
     # 이전 Shepherd 동작이 NORMAL 움직임에 남지 않도록 motion state 초기화
     robot.velocity.update(0.0, 0.0)
@@ -1716,42 +2024,12 @@ def release_shepherd_group(
     robot_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
 ) -> None:
-
-    # 지정된 그룹의 모든 로봇을 순회
     for robot_id in robot_ids:
-        robot = robots_by_id[robot_id]
-
-        # 현재 SHEPHERD인 로봇만 release
-        if robot.role != "SHEPHERD":
-            continue
-
-        # SHEPHERD → NORMAL로 복귀하고 Branch 및 고정 상태 제거
-        robot.role = "NORMAL"
-        robot.role_branch = None
-        robot.shepherd_mode = None
-        robot.shepherd_motion_mode = None
-        robot.shepherd_turn_yaw_deg = None
-        # Shepherd Pressure 상태 초기화
-        robot.shepherd_pressure_active = False
-        robot.shepherd_jam_duration = 0.0
-        robot.shepherd_local_density = 0.0
-        robot.shepherd_wall_blocked = False
-        robot.shepherd_pressure_acceleration = pygame.Vector2()
-        robot.role_frozen = False
-        robot.role_frozen_position = None
-
-        # Shepherd의 기존 움직임이 남지 않도록 motion state 초기화
-        # 별도의 복귀 방향은 주지 않으며 이후 움직임은 다시 SPH가 결정
-        robot.velocity.update(0.0, 0.0)
-        robot.acceleration.update(0.0, 0.0)
-        robot.filtered_acceleration.update(0.0, 0.0)
-        robot.commanded_velocity.update(0.0, 0.0)
-        robot.observed_velocity.update(0.0, 0.0)
+        robot = robots_by_id.get(robot_id)
+        if robot is not None and robot.role == "SHEPHERD":
+            release_robot_to_normal(robot)
 
 
-# Branch Swarm Return Completion 확인
-# 현재 Branch 내부에 Backtracking Shepherd가 남아 있는지 검사하여, 해당 Branch의 물리적 Backtracking 완료 여부를 판정한다.
-# NORMAL 잔류 로봇 수도 함께 수집해 진단값으로 반환한다.
 def branch_swarm_return_complete(
     observation: LocalObservation,
     branch: dict,

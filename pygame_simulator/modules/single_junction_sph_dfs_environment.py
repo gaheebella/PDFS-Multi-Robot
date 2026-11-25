@@ -1894,6 +1894,50 @@ class Robot:
         self.previous_position = self.position.copy()
         self.ingress_lane_x = float(x)
         self.velocity = pygame.Vector2()
+        # ==========================================
+        # Robot physical heading
+        # ==========================================
+
+        # 실제 몸체 방향 (시뮬레이터 내부 상태)
+        self.heading_deg = 0.0
+
+        # Anchor가 전달한 목표 몸체 Heading
+        self.shepherd_target_heading_deg = None
+
+        # Anchor가 계산한 상대 회전 명령
+        self.shepherd_turn_command_deg = None
+
+        # 실제 회전 제어용 목표 자세
+        self.heading_turn_target_deg = None
+
+        # 최근 수락한 Heading 정렬 명령 번호
+        self.heading_command_seq = -1
+
+        # Heading 정렬 상태
+        self.shepherd_heading_ready = False
+
+        # 마지막 Heading 보고 시점
+        self.shepherd_heading_report_time = None
+        self.shepherd_turn_finished = False
+        self.shepherd_heading_report_seq = -1
+
+        # ==========================================
+        # Individual Shepherd Control
+        # ==========================================
+
+        self.shepherd_control_state = None
+
+        # 현재 코너 대기 영역 도달 여부
+        self.shepherd_corner_arrived = False
+
+        # 국소 SPH 복구 상태
+        self.shepherd_recovery_active = False
+        self.shepherd_recovery_duration = 0.0
+
+        # 명령 중복 실행 방지용 순번
+        self.shepherd_last_command_seq = -1
+
+
         self.acceleration = pygame.Vector2()
         self.filtered_acceleration = pygame.Vector2()
         self.radius = ROBOT_RADIUS
@@ -2458,6 +2502,39 @@ class Robot:
                 draw_radius + 2,
                 width=1,
             )
+
+def integrate_shepherd_heading(robot, dt: float, max_turn_rate_deg: float, tolerance_deg: float) -> bool:
+    """Integrate local physical yaw. Completion here is *not* an Anchor ACK."""
+    target = robot.heading_turn_target_deg
+    if target is None:
+        robot.shepherd_turn_finished = False
+        return False
+    if not all(math.isfinite(v) for v in (target, robot.heading_deg, dt, max_turn_rate_deg, tolerance_deg)):
+        raise ValueError("Non-finite Shepherd heading integration input")
+    if dt < 0.0 or max_turn_rate_deg <= 0.0 or tolerance_deg < 0.0:
+        raise ValueError("Invalid Shepherd heading integration parameters")
+    def wrap(angle):
+        return (angle + 180.0) % 360.0 - 180.0
+    error = wrap(target - robot.heading_deg)
+    step = max(-max_turn_rate_deg * dt, min(max_turn_rate_deg * dt, error))
+    robot.heading_deg = wrap(robot.heading_deg + step)
+    robot.shepherd_turn_finished = abs(wrap(target - robot.heading_deg)) <= tolerance_deg
+    return robot.shepherd_turn_finished
+
+
+def create_shepherd_heading_report(robot, timestamp: float, completed_only: bool = False) -> dict | None:
+    """Ideal heading sensor report for this simulation; transport is separate."""
+    if not math.isfinite(timestamp) or not math.isfinite(robot.heading_deg):
+        return None
+    if completed_only and not robot.shepherd_turn_finished:
+        return None
+    return {
+        "robot_id": robot.robot_id,
+        "command_seq": robot.heading_command_seq,
+        "heading_deg": robot.heading_deg,
+        "timestamp": timestamp,
+        "turn_finished": bool(robot.shepherd_turn_finished),
+    }
 
 
 def linear_quantile(values: list[float], probability: float) -> float:

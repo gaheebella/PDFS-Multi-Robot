@@ -231,8 +231,8 @@ from pygame_simulator.modules.utils import role_debug
 #        → 이동 가능해지면 복귀 계속
 #
 #    corridor corner 발견
-#        → BACKTRACK_CORNER_TURN
-#        → Anchor와 동일 Shepherd cohort를 rigid motion으로 함께 회전
+#        → BACKTRACK_CORNER_GATHER → BACKTRACK_CORNER_HEADING_ALIGN
+#        → 개별 HOLD 후 Anchor가 새 방향으로 Heading을 정렬
 #        → 새 corridor에 들어온 뒤 corridor width / heading 조건 확인
 #        → 필요하면 새 corridor 폭 밖의 Shepherd만 NORMAL로 release
 #        → FLOW_BACKTRACK 재개
@@ -360,6 +360,148 @@ from pygame_simulator.modules.utils import role_debug
 # → Anchor Base Return
 # → SYSTEM_COMPLETE
 # =========================================================
+
+
+
+def update_heading_alignment_session(
+    observation,
+    robots_by_id,
+    branch_id,
+    formation_ids,
+    pending_ids,
+    commanded_ids,
+    ready_ids,
+    seq_by_id,
+    target_by_id,
+    target_yaw_deg,
+    next_command_seq,
+    timestamp,
+):
+    """Simulated multi-hop initial-heading and completion-report handshake.
+
+    All reported angles use the simulator's common world yaw convention.
+    This is an ideal sensor/instantaneous-message simulation, not a ROS or RF
+    transport implementation. Ready is recorded ONLY after a report is seen.
+    """
+    pending_ids.intersection_update(formation_ids)
+    commanded_ids.intersection_update(formation_ids)
+    ready_ids.intersection_update(formation_ids)
+    for rid in list(seq_by_id):
+        if rid not in formation_ids:
+            seq_by_id.pop(rid, None)
+            target_by_id.pop(rid, None)
+
+    # Before sending a relative turn, obtain the robot's current reported yaw.
+    uncommanded = pending_ids - commanded_ids - ready_ids
+    reports = relay_shepherd_heading_reports(
+        observation, robots_by_id, uncommanded, timestamp,
+        completed_only=False,
+    ) if uncommanded else {}
+    relative_by_id = {}
+    for rid, report in reports.items():
+        angle = report.get("heading_deg")
+        if isinstance(angle, (int, float)) and math.isfinite(angle):
+            relative_by_id[rid] = calculate_shepherd_turn_deg(target_yaw_deg, angle)
+
+    if relative_by_id:
+        next_command_seq += 1
+        delivered = relay_backtracking_shepherd_command(
+            observation=observation,
+            robots_by_id=robots_by_id,
+            seed_id=None,
+            formation_ids=set(formation_ids),
+            branch_id=branch_id,
+            command="ALIGN_HEADING",
+            target_ids=set(relative_by_id),
+            turn_yaw_by_id=relative_by_id,
+            command_seq=next_command_seq,
+        )
+        for rid in delivered & set(relative_by_id):
+            robot = robots_by_id[rid]
+            if (robot.shepherd_control_state == "ALIGNING"
+                    and robot.heading_command_seq == next_command_seq):
+                commanded_ids.add(rid)
+                seq_by_id[rid] = next_command_seq
+                target_by_id[rid] = target_yaw_deg
+
+    completions = relay_shepherd_heading_reports(
+        observation, robots_by_id, commanded_ids - ready_ids, timestamp,
+        completed_only=True,
+    ) if commanded_ids - ready_ids else {}
+    for rid, report in completions.items():
+        angle = report.get("heading_deg")
+        if (report.get("robot_id") == rid
+                and report.get("command_seq") == seq_by_id.get(rid)
+                and report.get("turn_finished") is True
+                and isinstance(angle, (int, float))
+                and math.isfinite(angle)
+                and abs(calculate_shepherd_turn_deg(target_by_id[rid], angle))
+                    <= HEADING_ALIGN_TOLERANCE_DEG):
+            ready_ids.add(rid)
+            robot = robots_by_id[rid]
+            robot.shepherd_heading_ready = True
+            robot.shepherd_heading_report_time = timestamp
+            robot.shepherd_heading_report_seq = report["command_seq"]
+            # No translational motion until Anchor explicitly sends PUSH/RESUME.
+    return next_command_seq
+
+
+def update_local_recovery_from_simulated_reports(
+    observation, robots_by_id, shepherd_ids, branch_id, dt, timestamp,
+):
+    """Experimental Anchor-triggered recovery based on multi-hop simulated reports.
+
+    Values 5%, 2 seconds and 3 seconds are provisional test parameters.
+    Packet delay, sensor noise and true distributed execution are NOT modeled.
+    """
+    if dt <= 0.0 or not shepherd_ids:
+        return
+    reports = relay_shepherd_motion_reports(
+        observation, robots_by_id, set(shepherd_ids), timestamp,
+    )
+    to_recover, to_resume = set(), set()
+    for rid, report in reports.items():
+        robot = robots_by_id[rid]
+        state = report["control_state"]
+        if state == "PUSH":
+            commanded = report["commanded_speed"]
+            observed = report["observed_speed"]
+            jammed = commanded > 1e-6 and observed < 0.05 * commanded
+            robot.shepherd_jam_duration = (
+                robot.shepherd_jam_duration + dt if jammed else 0.0
+            )
+            if robot.shepherd_jam_duration >= 2.0:
+                to_recover.add(rid)
+        elif state == "LOCAL_SPH_RECOVERY":
+            if report["recovery_duration"] >= 3.0:
+                # Local fail-safe ends the unsuccessful recovery; never re-PUSH.
+                robot.shepherd_control_state = "FAULT"
+                robot.shepherd_recovery_active = False
+                print(f"[LocalSPHRecoveryFailed] robot={rid} elapsed={report['recovery_duration']:.2f}")
+            elif report["observed_speed"] > 0.05 * environment.INITIAL_SAFE_MAX_SPEED:
+                to_resume.add(rid)
+        else:
+            # HOLD and ALIGNING are intentional stops, not jam candidates.
+            robot.shepherd_jam_duration = 0.0
+    if to_recover:
+        received = relay_backtracking_shepherd_command(
+            observation=observation, robots_by_id=robots_by_id,
+            seed_id=None, formation_ids=set(shepherd_ids), branch_id=branch_id,
+            command="LOCAL_SPH_RECOVERY", target_ids=to_recover,
+        )
+        for rid in received & to_recover:
+            if robots_by_id[rid].shepherd_control_state == "LOCAL_SPH_RECOVERY":
+                robots_by_id[rid].shepherd_jam_duration = 0.0
+                print(f"[LocalSPHRecoveryStarted] robot={rid}")
+    if to_resume:
+        received = relay_backtracking_shepherd_command(
+            observation=observation, robots_by_id=robots_by_id,
+            seed_id=None, formation_ids=set(shepherd_ids), branch_id=branch_id,
+            command="RESUME_PUSH", target_ids=to_resume,
+        )
+        for rid in received & to_resume:
+            if robots_by_id[rid].shepherd_control_state == "PUSH":
+                print(f"[LocalSPHRecoveryResumed] robot={rid}")
 
 
 def main() -> None:
@@ -600,7 +742,7 @@ def main() -> None:
     junction_reference_yaw_deg: float | None = None
 
     # Anchor state machine:
-    # ROOT_SETUP → BRANCH_ENTRY → BRANCH_EXPLORE → BACKTRACK_WAIT_SHEPHERD → PRESSURE_PUSH → FLOW_BACKTRACK → BACKTRACK_CORNER_TURN → RETURN_JUNCTION_ENTRANCE
+    # ROOT_SETUP → BRANCH_ENTRY → BRANCH_EXPLORE → BACKTRACK_WAIT_SHEPHERD → BACKTRACK_HEADING_ALIGN → PRESSURE_PUSH → FLOW_BACKTRACK → BACKTRACK_CORNER_GATHER → BACKTRACK_CORNER_HEADING_ALIGN → RETURN_JUNCTION_ENTRANCE
     anchor_motion_mode = "ROOT_SETUP"
 
 
@@ -691,6 +833,43 @@ def main() -> None:
     # Backtracking 중 통과한 corner 수를 기록하는 diagnostic 값
     backtrack_corner_count = 0
     backtrack_corner_plan = None  # frozen Anchor-local corner reference
+
+    # 코너 제어 대상 집합
+    corner_cohort_ids: set[int] = set()
+
+    # Anchor가 코너 도착을 확인한 로봇
+    corner_arrived_ids: set[int] = set()
+
+    # HOLD 명령을 수신한 로봇
+    corner_hold_ids: set[int] = set()
+
+    # Heading 정렬이 완료된 로봇
+    corner_heading_ready_ids: set[int] = set()
+
+    # 동일 코너에서 명령 중복 실행 방지
+    corner_align_command_sent = False
+    corner_staging_order: list[int] = []
+
+    # Heading synchronization runtime
+    heading_reports: dict[int, dict] = {}
+    heading_pending_ids: set[int] = set()
+    heading_ready_ids: set[int] = set()
+
+    # Anchor가 발행하는 명령 순번
+    heading_command_seq = 0
+
+    # 현재 진행 중인 Heading 정렬 명령
+    heading_align_command_sent = False
+
+    # 로봇별로 현재 발행된 회전 명령의 순번 기록
+    heading_command_seq_by_id: dict[int, int] = {}
+
+    # 로봇별로 마지막으로 명령한 목표 Heading 기록
+    heading_target_by_id: dict[int, float] = {}
+
+    # 이미 회전 명령을 발행했으나 완료 보고를 기다리는 대상
+    heading_commanded_ids: set[int] = set()
+
 
     # 시뮬레이션 시작 시 Anchor의 초기 360° LiDAR scan 수행
     anchor_lidar.scan(anchor.position, anchor_yaw_deg)
@@ -786,6 +965,19 @@ def main() -> None:
             # simulation 시간 갱신
             environment.simulation_time += substep_dt
 
+
+            for robot in swarm_robots:
+                if (
+                    robot.role == "SHEPHERD"
+                    and robot.shepherd_control_state == "ALIGNING"
+                ):
+                    environment.integrate_shepherd_heading(
+                        robot,
+                        substep_dt,
+                        SHEPHERD_MAX_TURN_RATE_DEG,
+                        HEADING_ALIGN_TOLERANCE_DEG,
+                    )
+
             # 현재 Anchor 위치/방향에서 새로운 360° LiDAR scan 수행
             anchor_lidar.scan(anchor.position, anchor_yaw_deg)
 
@@ -799,6 +991,11 @@ def main() -> None:
                 ENABLE_DYNAMIC_RECRUITMENT
                 and backtrack_roles_active
                 and active_branch_id is not None
+                and anchor_motion_mode not in (
+                    "BACKTRACK_HEADING_ALIGN",
+                    "BACKTRACK_CORNER_GATHER",
+                    "BACKTRACK_CORNER_HEADING_ALIGN",
+                )
             ):
                 # 1. 최신 Anchor-local 관측
                 dynamic_observation = observation
@@ -821,32 +1018,11 @@ def main() -> None:
                         and getattr(robot, "shepherd_mode", None) == "FORM"
                     )
                 }
-
-                # 4. FORM Shepherd에게 PUSH 명령
-                received_push = set()
+      
                 
+                # 신규 FORM Shepherd를 Heading 정렬 대상으로 등록
                 if form_ids:
-                    # 현재 Branch에 속한 모든 Shepherd를 중계 경로로 사용
-                    relay_ids = {
-                        rid
-                        for rid, robot in robots_by_id.items()
-                        if (
-                            robot.role == "SHEPHERD"
-                            and robot.role_branch == active_branch_id
-                        )
-                    }
-
-                    # 기존 PUSH Shepherd는 명령만 중계
-                    # 신규 FORM Shepherd에게만 PUSH 명령 적용
-                    received_push = relay_backtracking_shepherd_command(
-                        observation=dynamic_observation,
-                        robots_by_id=robots_by_id,
-                        seed_id=None,
-                        formation_ids=relay_ids,
-                        branch_id=active_branch_id,
-                        command="PUSH",
-                        target_ids=set(form_ids),
-                    )
+                    heading_pending_ids.update(form_ids)
 
 
                 # 5. 실제 PUSH 상태인 Shepherd 확인
@@ -860,65 +1036,46 @@ def main() -> None:
                     )
                 }
 
-                # 6. 기존 순서를 유지하면서 그룹 갱신
+                # 현재 Branch에 속한 전체 Shepherd
+                # FORM, ALIGNING, PUSH, HOLD, Recovery를 모두 포함
+                all_shepherd_ids = {
+                    rid
+                    for rid, robot in robots_by_id.items()
+                    if (
+                        robot.role == "SHEPHERD"
+                        and robot.role_branch == active_branch_id
+                    )
+                }
+
+                # 기존 순서는 가능한 한 유지
                 backtrack_chain_order = [
                     rid
                     for rid in backtrack_chain_order
-                    if rid in active_push_ids
+                    if rid in all_shepherd_ids
                 ]
 
                 existing_ids = set(backtrack_chain_order)
 
                 backtrack_chain_order.extend(
-                    sorted(active_push_ids - existing_ids)
+                    sorted(all_shepherd_ids - existing_ids)
                 )
 
-                backtrack_formation_ids = set(active_push_ids)
+                # 이동 상태와 무관하게 Shepherd 소속 집합 유지
+                backtrack_formation_ids = set(all_shepherd_ids)
+                heading_pending_ids.intersection_update(all_shepherd_ids)
+                heading_ready_ids.intersection_update(all_shepherd_ids)
+                heading_commanded_ids.intersection_update(all_shepherd_ids)
 
                 # 새 Shepherd는 FORM/PUSH 중 방향이 초기화되므로
                 # 이동하기 전에 Anchor가 현재 코너/직선 방향을 다시 전파한다.
-                if backtrack_corner_plan is not None and active_push_ids:
-                    direction_by_id, _ = backtrack_corner_shepherd_directions(
-                        backtrack_corner_plan,
-                        dynamic_observation,
-                        anchor_yaw_deg,
-                        set(active_push_ids),
-                        environment.ROBOT_RADIUS,
-                    )
-                    relay_backtracking_shepherd_command(
-                        observation=dynamic_observation,
-                        robots_by_id=robots_by_id,
-                        seed_id=None,
-                        formation_ids=set(active_push_ids),
-                        branch_id=active_branch_id,
-                        command="SET_TURN_DIRECTIONS",
-                        turn_yaw_by_id=direction_by_id,
-                    )
-                elif backtrack_push_yaw_deg is not None and form_ids:
-                    # Anchor가 신규 Shepherd에게 기본 복귀 방향을 중계한다.
-                    # 통신 실패 시 직접 상태를 바꾸지 않는다.
-                    direction_by_id = {
-                        rid: (
-                            getattr(robots_by_id[rid], "shepherd_turn_yaw_deg", None)
-                            if getattr(robots_by_id[rid], "shepherd_turn_yaw_deg", None) is not None
-                            else backtrack_push_yaw_deg
-                        )
-                        for rid in active_push_ids
-                    }
-                    relay_backtracking_shepherd_command(
-                        observation=dynamic_observation,
-                        robots_by_id=robots_by_id,
-                        seed_id=None,
-                        formation_ids=set(active_push_ids),
-                        branch_id=active_branch_id,
-                        command="SET_TURN_DIRECTIONS",
-                        turn_yaw_by_id=direction_by_id,
-                        target_ids=set(form_ids),
-                    )
+
+                # 기존 PUSH 로봇은 현재 승인된 이동 방향을 유지한다.
+                # 신규 FORM 로봇은 Heading 동기화가 끝날 때까지 이동하지 않는다.
+                # 방향 변경은 Heading 완료 처리에서 별도로 수행한다.
 
                 branch_states[active_branch_id][
                     "backtrack_shepherd_ids"
-                ] = set(active_push_ids)
+                ] = set(all_shepherd_ids)
 
                 # 7. 실행 결과 로그
                 print(
@@ -928,7 +1085,6 @@ def main() -> None:
                     f"recruited={sorted(switch_result['recruited'])} "
                     f"released={sorted(switch_result['released'])} "
                     f"pending_release={sorted(switch_result['pending_release'])} "
-                    f"push_ready={sorted(received_push)} "
                     f"active_push_count={len(active_push_ids)}"
                 )
                 current_hops = compute_runtime_anchor_hops(
@@ -957,6 +1113,47 @@ def main() -> None:
 
 
 
+
+            # New FORM robots align independently while existing PUSH robots move.
+            if (backtrack_roles_active and active_branch_id is not None
+                    and backtrack_push_yaw_deg is not None
+                    and anchor_motion_mode in ("PRESSURE_PUSH", "FLOW_BACKTRACK")):
+                current_shepherd_ids = {
+                    rid for rid in backtrack_formation_ids
+                    if (rid in robots_by_id
+                        and robots_by_id[rid].role == "SHEPHERD"
+                        and robots_by_id[rid].role_branch == active_branch_id)
+                }
+                heading_command_seq = update_heading_alignment_session(
+                    observation, robots_by_id, active_branch_id,
+                    current_shepherd_ids, heading_pending_ids,
+                    heading_commanded_ids, heading_ready_ids,
+                    heading_command_seq_by_id, heading_target_by_id,
+                    backtrack_push_yaw_deg, heading_command_seq,
+                    environment.simulation_time,
+                )
+                joining = heading_pending_ids & heading_ready_ids
+                if joining:
+                    delivered = relay_backtracking_shepherd_command(
+                        observation=observation, robots_by_id=robots_by_id,
+                        seed_id=None, formation_ids=current_shepherd_ids,
+                        branch_id=active_branch_id, command="PUSH",
+                        target_ids=set(joining),
+                    )
+                    accepted = {
+                        rid for rid in delivered & joining
+                        if robots_by_id[rid].shepherd_control_state == "PUSH"
+                    }
+                    if accepted:
+                        relay_backtracking_shepherd_command(
+                            observation=observation, robots_by_id=robots_by_id,
+                            seed_id=None, formation_ids=current_shepherd_ids,
+                            branch_id=active_branch_id,
+                            command="SET_TURN_DIRECTIONS", target_ids=set(accepted),
+                            turn_yaw_by_id={rid: backtrack_push_yaw_deg for rid in accepted},
+                        )
+                        heading_pending_ids.difference_update(accepted)
+                        print(f"[DynamicHeadingJoined] branch={active_branch_id} ids={sorted(accepted)}")
 
             # =====================================================
             # Junction Message Broadcast
@@ -1455,354 +1652,396 @@ def main() -> None:
                                         f"total=({total.x:.3f}, {total.y:.3f})"
                                     )
 
-                                # Anchor를 Root로 PUSH 중계
-                                push_ready = prepare_backtracking_shepherd_push(
-                                    observation=observation,
-                                    chain_order=captured_ids,
-                                    robots_by_id=robots_by_id,
-                                    seed_id=None,
-                                    active_branch_id=active_branch_id,
-                                )
-                                if not push_ready:
-                                    release_shepherd_group(set(cohort_ids), robots_by_id)
-                                else:
-                                        # 6-3-5. 초기 Backtracking Shepherd 등록
-                                        # PRESSURE_PUSH 중 Anchor 기준 Hop에 따라
-                                        # Shepherd 구성원이 동적으로 변경된다.
-                                        backtrack_formation_ids = set(captured_ids)
-                                        backtrack_chain_order = list(captured_ids)
-                                        backtrack_roles_active = True
-                                        branch_states[active_branch_id]["backtrack_shepherd_ids"] = set(captured_ids)
-                                        backtrack_required_count = len(captured_ids)
+                               # FORM 완료 후 최초 Heading 정렬 대상을 등록
 
-                                        estimated_backtrack_yaw_deg = None
-                                        
-                                        group_return_direction, agreement = (
-                                            compute_collective_return_direction(
-                                                captured_ids,
-                                                backtrack_motion_snapshot,
+                                backtrack_formation_ids = set(captured_ids)
+                                backtrack_chain_order = list(captured_ids)
+
+                                heading_pending_ids = set(captured_ids)
+                                heading_ready_ids.clear()
+                                heading_align_command_sent = False
+
+                                heading_commanded_ids.clear()
+                                heading_command_seq_by_id.clear()
+                                heading_target_by_id.clear()
+                                heading_reports.clear()
+
+                        
+                          
+                                # 6-3-5. 초기 Backtracking Shepherd 등록
+                                # PRESSURE_PUSH 중 Anchor 기준 Hop에 따라
+                                # Shepherd 구성원이 동적으로 변경된다.
+    
+                                backtrack_roles_active = True
+                                branch_states[active_branch_id]["backtrack_shepherd_ids"] = set(captured_ids)
+                                backtrack_required_count = len(captured_ids)
+
+                                estimated_backtrack_yaw_deg = None
+                                
+                                group_return_direction, agreement = (
+                                    compute_collective_return_direction(
+                                        captured_ids,
+                                        backtrack_motion_snapshot,
+                                    )
+                                )
+
+                                if group_return_direction is None:
+                                    print(
+                                        "[CollectiveDirectionFailed] "
+                                        f"branch={active_branch_id} "
+                                        f"agreement={agreement:.3f}"
+                                    )
+                                else:
+                                    computed_yaw = math.degrees(
+                                        math.atan2(
+                                            group_return_direction.y,
+                                            group_return_direction.x,
+                                        )
+                                    )
+
+                                    print(
+                                        "[CollectiveDirection] "
+                                        f"branch={active_branch_id} "
+                                        f"count={len(captured_ids)} "
+                                        f"agreement={agreement:.3f} "
+                                        f"return_yaw={computed_yaw:.2f}"
+                                    )
+
+
+                                    # ==========================================
+                                    # 검증 전용: 실제 Junction 방향과 비교
+                                    # ==========================================
+
+                                    # 실제 Root Junction 중심 (시뮬레이터 Ground Truth)
+                                    true_junction = pygame.Vector2(
+                                        environment.junction_rect.center
+                                    )
+
+                                    # 초기 Shepherd들의 현재 위치
+                                    shepherd_positions = [
+                                        robots_by_id[rid].position
+                                        for rid in captured_ids
+                                    ]
+
+                                    # Shepherd 집단 중심
+                                    group_center = sum(
+                                        shepherd_positions,
+                                        pygame.Vector2()
+                                    ) / len(shepherd_positions)
+
+                                    # 집단 중심에서 실제 Junction까지의 방향
+                                    true_return_vector = true_junction - group_center
+
+                                    if true_return_vector.length() > 1e-6:
+                                        true_return_yaw = math.degrees(
+                                            math.atan2(
+                                                true_return_vector.y,
+                                                true_return_vector.x
                                             )
                                         )
 
-                                        if group_return_direction is None:
-                                            print(
-                                                "[CollectiveDirectionFailed] "
-                                                f"branch={active_branch_id} "
-                                                f"agreement={agreement:.3f}"
+                                        # 계산한 방향과 실제 방향의 최소 각도 차이
+                                        angle_error = abs(
+                                            (computed_yaw - true_return_yaw + 180) % 360 - 180
+                                        )
+
+                                        print(
+                                            "[ReturnDirectionValidation] "
+                                            f"branch={active_branch_id} "
+                                            f"computed={computed_yaw:.2f} "
+                                            f"ground_truth={true_return_yaw:.2f} "
+                                            f"error={angle_error:.2f}"
+                                        )
+
+                                    print(
+                                            "[ReturnDirectionCheck] "
+                                            f"branch={active_branch_id} "
+                                            f"computed_yaw={computed_yaw:.2f} "
+                                            f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                            f"anchor_reverse_yaw={normalize_angle(anchor_yaw_deg + 180.0):.2f}"
+                                        )
+
+                                    # Shepherd들의 Anchor-local 상대 위치
+                                    relative_by_id = dict(
+                                        zip(
+                                            observation.robot_ids,
+                                            observation.relative_positions,
+                                        )
+                                    )
+
+                                    shepherd_positions_local = [
+                                        relative_by_id[rid]
+                                        for rid in captured_ids
+                                        if rid in relative_by_id
+                                    ]
+
+                                    # Anchor 기준 각 로봇의 상대 위치
+                                    relative_by_id = dict(
+                                        zip(
+                                            observation.robot_ids,
+                                            observation.relative_positions,
+                                        )
+                                    )
+
+                                    # # Anchor와 직접 통신하는 Hop 0 로봇을
+                                    # # LiDAR 통로 방향 측정 기준점으로 사용
+                                    # reference_shepherd_local = relative_by_id.get(
+                                                            # )
+
+                                    # # 기존 평균 복귀 방향을 Anchor-local 좌표계로 변환
+                                    # average_return_direction_local = (
+                                    #     group_return_direction.rotate(-anchor_yaw_deg)
+                                    # )
+
+                                    # wall_debug = {}
+
+                                    # corridor_axis_local = estimate_shepherd_corridor_axis(
+                                    #     observation.lidar_scan,
+                                    #     reference_shepherd_local,
+                                    #     average_return_direction_local,
+                                    #     backtrack_required_width,
+                                    #     debug_out=wall_debug,
+                                    # )
+
+                                    # 1. 모집된 Shepherd들의 Anchor-local 위치 수집
+                                    shepherd_positions_local = {
+                                        rid: relative_by_id[rid]
+                                        for rid in captured_ids
+                                        if rid in relative_by_id
+                                    }
+
+                                    # 2. 집단 평균 복귀 방향을 Anchor-local 좌표계로 변환
+                                    average_return_direction_local = (
+                                        group_return_direction.rotate(-anchor_yaw_deg)
+                                    )
+
+                                    # 3. 1-Hop Shepherd 중 LiDAR 관측 품질이 가장 좋은 로봇 선택
+                                    reference_id, corridor_axis_local, wall_debug = (
+                                        select_best_shepherd_lidar_reference(
+                                            scan=observation.lidar_scan,
+                                            shepherd_positions_local=shepherd_positions_local,
+                                            average_return_direction_local=average_return_direction_local,
+                                            corridor_width=backtrack_required_width,
+                                            comm_range=environment.COMM_RANGE,
+                                            visibility_margin=2.0 * environment.ROBOT_RADIUS,
+                                        )
+                                    )
+
+                                    # 관측 순간의 Anchor 위치·방향으로 화면 좌표 변환
+                                    for side in ("left", "right"):
+                                        debug_wall_world[side] = [
+                                            anchor.position + point.rotate(anchor_yaw_deg)
+                                            for point in wall_debug.get(side, [])
+                                        ]
+
+                                    if corridor_axis_local is None:
+                                        print("[ShepherdCorridorAxis] status=NOT_AVAILABLE")
+
+                                    else:
+                                        # Anchor-local 방향을 시뮬레이터 공통 방향 기준으로 변환
+                                        corridor_axis_world = corridor_axis_local.rotate(
+                                            anchor_yaw_deg
+                                        )
+
+                                        local_axis_yaw = math.degrees(
+                                            math.atan2(
+                                                corridor_axis_local.y,
+                                                corridor_axis_local.x,
                                             )
-                                        else:
-                                            computed_yaw = math.degrees(
-                                                math.atan2(
-                                                    group_return_direction.y,
-                                                    group_return_direction.x,
-                                                )
+                                        )
+
+                                        world_axis_yaw = math.degrees(
+                                            math.atan2(
+                                                corridor_axis_world.y,
+                                                corridor_axis_world.x,
                                             )
+                                        )
 
-                                            print(
-                                                "[CollectiveDirection] "
-                                                f"branch={active_branch_id} "
-                                                f"count={len(captured_ids)} "
-                                                f"agreement={agreement:.3f} "
-                                                f"return_yaw={computed_yaw:.2f}"
+                                        print(
+                                            "[CorridorAxisTransform] "
+                                            f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                            f"local_axis={local_axis_yaw:.2f} "
+                                            f"world_axis={world_axis_yaw:.2f}"
+                                        )
+
+                                        local_axis_yaw = math.degrees(
+                                            math.atan2(
+                                                corridor_axis_local.y,
+                                                corridor_axis_local.x,
                                             )
+                                        )
 
-
-                                            # ==========================================
-                                            # 검증 전용: 실제 Junction 방향과 비교
-                                            # ==========================================
-
-                                            # 실제 Root Junction 중심 (시뮬레이터 Ground Truth)
-                                            true_junction = pygame.Vector2(
-                                                environment.junction_rect.center
+                                        world_axis_yaw = math.degrees(
+                                            math.atan2(
+                                                corridor_axis_world.y,
+                                                corridor_axis_world.x,
                                             )
+                                        )
 
-                                            # 초기 Shepherd들의 현재 위치
-                                            shepherd_positions = [
-                                                robots_by_id[rid].position
-                                                for rid in captured_ids
-                                            ]
+                                        print(
+                                            "[CorridorAxisTransform] "
+                                            f"anchor_yaw={anchor_yaw_deg:.2f} "
+                                            f"local_axis={local_axis_yaw:.2f} "
+                                            f"world_axis={world_axis_yaw:.2f}"
+                                        )
 
-                                            # Shepherd 집단 중심
-                                            group_center = sum(
-                                                shepherd_positions,
-                                                pygame.Vector2()
-                                            ) / len(shepherd_positions)
+                                        # 기존에 추가한 함수 사용
+                                        final_return_direction = select_corridor_return_direction(
+                                            group_return_direction,
+                                            corridor_axis_world,
+                                        )
 
-                                            # 집단 중심에서 실제 Junction까지의 방향
-                                            true_return_vector = true_junction - group_center
-
-                                            if true_return_vector.length() > 1e-6:
-                                                true_return_yaw = math.degrees(
-                                                    math.atan2(
-                                                        true_return_vector.y,
-                                                        true_return_vector.x
-                                                    )
-                                                )
-
-                                                # 계산한 방향과 실제 방향의 최소 각도 차이
-                                                angle_error = abs(
-                                                    (computed_yaw - true_return_yaw + 180) % 360 - 180
-                                                )
-
-                                                print(
-                                                    "[ReturnDirectionValidation] "
-                                                    f"branch={active_branch_id} "
-                                                    f"computed={computed_yaw:.2f} "
-                                                    f"ground_truth={true_return_yaw:.2f} "
-                                                    f"error={angle_error:.2f}"
-                                                )
-
-                                            print(
-                                                    "[ReturnDirectionCheck] "
-                                                    f"branch={active_branch_id} "
-                                                    f"computed_yaw={computed_yaw:.2f} "
-                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
-                                                    f"anchor_reverse_yaw={normalize_angle(anchor_yaw_deg + 180.0):.2f}"
-                                                )
-
-                                            # Shepherd들의 Anchor-local 상대 위치
-                                            relative_by_id = dict(
-                                                zip(
-                                                    observation.robot_ids,
-                                                    observation.relative_positions,
-                                                )
-                                            )
-
-                                            shepherd_positions_local = [
-                                                relative_by_id[rid]
-                                                for rid in captured_ids
-                                                if rid in relative_by_id
-                                            ]
-
-                                            # Anchor 기준 각 로봇의 상대 위치
-                                            relative_by_id = dict(
-                                                zip(
-                                                    observation.robot_ids,
-                                                    observation.relative_positions,
-                                                )
-                                            )
-
-                                            # # Anchor와 직접 통신하는 Hop 0 로봇을
-                                            # # LiDAR 통로 방향 측정 기준점으로 사용
-                                            # reference_shepherd_local = relative_by_id.get(
-                                                                    # )
-
-                                            # # 기존 평균 복귀 방향을 Anchor-local 좌표계로 변환
-                                            # average_return_direction_local = (
-                                            #     group_return_direction.rotate(-anchor_yaw_deg)
-                                            # )
-
-                                            # wall_debug = {}
-
-                                            # corridor_axis_local = estimate_shepherd_corridor_axis(
-                                            #     observation.lidar_scan,
-                                            #     reference_shepherd_local,
-                                            #     average_return_direction_local,
-                                            #     backtrack_required_width,
-                                            #     debug_out=wall_debug,
-                                            # )
-
-                                            # 1. 모집된 Shepherd들의 Anchor-local 위치 수집
-                                            shepherd_positions_local = {
-                                                rid: relative_by_id[rid]
-                                                for rid in captured_ids
-                                                if rid in relative_by_id
-                                            }
-
-                                            # 2. 집단 평균 복귀 방향을 Anchor-local 좌표계로 변환
-                                            average_return_direction_local = (
-                                                group_return_direction.rotate(-anchor_yaw_deg)
-                                            )
-
-                                            # 3. 1-Hop Shepherd 중 LiDAR 관측 품질이 가장 좋은 로봇 선택
-                                            reference_id, corridor_axis_local, wall_debug = (
-                                                select_best_shepherd_lidar_reference(
-                                                    scan=observation.lidar_scan,
-                                                    shepherd_positions_local=shepherd_positions_local,
-                                                    average_return_direction_local=average_return_direction_local,
-                                                    corridor_width=backtrack_required_width,
-                                                    comm_range=environment.COMM_RANGE,
-                                                    visibility_margin=2.0 * environment.ROBOT_RADIUS,
-                                                )
-                                            )
-
-                                            # 관측 순간의 Anchor 위치·방향으로 화면 좌표 변환
-                                            for side in ("left", "right"):
-                                                debug_wall_world[side] = [
-                                                    anchor.position + point.rotate(anchor_yaw_deg)
-                                                    for point in wall_debug.get(side, [])
-                                                ]
-
-                                            if corridor_axis_local is None:
-                                                print("[ShepherdCorridorAxis] status=NOT_AVAILABLE")
-
-                                            else:
-                                                # Anchor-local 방향을 시뮬레이터 공통 방향 기준으로 변환
-                                                corridor_axis_world = corridor_axis_local.rotate(
-                                                    anchor_yaw_deg
-                                                )
-
-                                                local_axis_yaw = math.degrees(
-                                                    math.atan2(
-                                                        corridor_axis_local.y,
-                                                        corridor_axis_local.x,
-                                                    )
-                                                )
-
-                                                world_axis_yaw = math.degrees(
-                                                    math.atan2(
-                                                        corridor_axis_world.y,
-                                                        corridor_axis_world.x,
-                                                    )
-                                                )
-
-                                                print(
-                                                    "[CorridorAxisTransform] "
-                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
-                                                    f"local_axis={local_axis_yaw:.2f} "
-                                                    f"world_axis={world_axis_yaw:.2f}"
-                                                )
-
-                                                local_axis_yaw = math.degrees(
-                                                    math.atan2(
-                                                        corridor_axis_local.y,
-                                                        corridor_axis_local.x,
-                                                    )
-                                                )
-
-                                                world_axis_yaw = math.degrees(
-                                                    math.atan2(
-                                                        corridor_axis_world.y,
-                                                        corridor_axis_world.x,
-                                                    )
-                                                )
-
-                                                print(
-                                                    "[CorridorAxisTransform] "
-                                                    f"anchor_yaw={anchor_yaw_deg:.2f} "
-                                                    f"local_axis={local_axis_yaw:.2f} "
-                                                    f"world_axis={world_axis_yaw:.2f}"
-                                                )
-
-                                                # 기존에 추가한 함수 사용
-                                                final_return_direction = select_corridor_return_direction(
-                                                    group_return_direction,
-                                                    corridor_axis_world,
-                                                )
-
-                                                # 추정된 복귀 벡터를 각도(degree)로 변환
-                                                if final_return_direction is not None:
-                                                    if final_return_direction.length_squared() > 1e-12:
-                                                        estimated_backtrack_yaw_deg = normalize_angle(
-                                                            math.degrees(
-                                                                math.atan2(
-                                                                    final_return_direction.y,
-                                                                    final_return_direction.x,
-                                                                )
-                                                            )
-                                                        )
-
-                                                        print(
-                                                            "[EstimatedBacktrackYaw] "
-                                                            f"branch={active_branch_id} "
-                                                            f"yaw={estimated_backtrack_yaw_deg:.2f}"
-                                                        )
-
-                                                if final_return_direction is None:
-                                                    print("[ShepherdCorridorReturn] status=AMBIGUOUS")
-
-                                                else:
-                                                    final_return_yaw = math.degrees(
+                                        # 추정된 복귀 벡터를 각도(degree)로 변환
+                                        if final_return_direction is not None:
+                                            if final_return_direction.length_squared() > 1e-12:
+                                                estimated_backtrack_yaw_deg = normalize_angle(
+                                                    math.degrees(
                                                         math.atan2(
                                                             final_return_direction.y,
                                                             final_return_direction.x,
                                                         )
                                                     )
+                                                )
 
-                                                    # 검증 전용: LiDAR 결합 복귀 방향과 실제 Junction 방향 비교
-                                                    true_junction = pygame.Vector2(
-                                                        environment.junction_rect.center
-                                                    )
+                                                print(
+                                                    "[EstimatedBacktrackYaw] "
+                                                    f"branch={active_branch_id} "
+                                                    f"yaw={estimated_backtrack_yaw_deg:.2f}"
+                                                )
 
-                                                    group_center = sum(
-                                                        (robots_by_id[rid].position for rid in captured_ids),
-                                                        pygame.Vector2()
-                                                    ) / len(captured_ids)
+                                        if final_return_direction is None:
+                                            print("[ShepherdCorridorReturn] status=AMBIGUOUS")
 
-                                                    true_return_vector = true_junction - group_center
-
-                                                    if true_return_vector.length() > 1e-6:
-                                                        true_yaw = math.degrees(
-                                                            math.atan2(
-                                                                true_return_vector.y,
-                                                                true_return_vector.x,
-                                                            )
-                                                        )
-
-                                                        error = abs(
-                                                            (final_return_yaw - true_yaw + 180) % 360 - 180
-                                                        )
-
-                                                        print(
-                                                            "[FusedDirectionValidation] "
-                                                            f"branch={active_branch_id} "
-                                                            f"fused_yaw={final_return_yaw:.2f} "
-                                                            f"ground_truth={true_yaw:.2f} "
-                                                            f"error={error:.2f}"
-                                                        )
-
-                                                    print(
-                                                        "[ShepherdCorridorReturn] "
-                                                        f"branch={active_branch_id} "
-                                                        f"average_yaw={computed_yaw:.2f} "
-                                                        f"final_yaw={final_return_yaw:.2f}"
-                                                    )
-
-
-                                        # 6-3-6. 현재 Anchor heading의 반대 방향을 Junction 복귀 방향으로 설정
-                                        # backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
-                                        # anchor_yaw_deg = backtrack_push_yaw_deg
-                                            print(
-                                                "[DirectionComparison] "
-                                                f"computed={computed_yaw:.2f} "
-                                                f"current_push=-90.00 "
-                                                f"difference={abs((computed_yaw + 90 + 180) % 360 - 180):.2f}"
+                                        else:
+                                            final_return_yaw = math.degrees(
+                                                math.atan2(
+                                                    final_return_direction.y,
+                                                    final_return_direction.x,
+                                                )
                                             )
-                                        
-                                        # LiDAR 기반 복귀 방향 추정이 성공한 경우에만 PUSH 허용
-                                        if estimated_backtrack_yaw_deg is None:
+
+                                            # 검증 전용: LiDAR 결합 복귀 방향과 실제 Junction 방향 비교
+                                            true_junction = pygame.Vector2(
+                                                environment.junction_rect.center
+                                            )
+
+                                            group_center = sum(
+                                                (robots_by_id[rid].position for rid in captured_ids),
+                                                pygame.Vector2()
+                                            ) / len(captured_ids)
+
+                                            true_return_vector = true_junction - group_center
+
+                                            if true_return_vector.length() > 1e-6:
+                                                true_yaw = math.degrees(
+                                                    math.atan2(
+                                                        true_return_vector.y,
+                                                        true_return_vector.x,
+                                                    )
+                                                )
+
+                                                error = abs(
+                                                    (final_return_yaw - true_yaw + 180) % 360 - 180
+                                                )
+
+                                                print(
+                                                    "[FusedDirectionValidation] "
+                                                    f"branch={active_branch_id} "
+                                                    f"fused_yaw={final_return_yaw:.2f} "
+                                                    f"ground_truth={true_yaw:.2f} "
+                                                    f"error={error:.2f}"
+                                                )
+
                                             print(
-                                                "[BacktrackDirectionUnavailable] "
+                                                "[ShepherdCorridorReturn] "
                                                 f"branch={active_branch_id} "
-                                                "PUSH_BLOCKED=True"
-                                            )
-                                            raise RuntimeError(
-                                                "Backtracking direction unavailable. PUSH not started."
+                                                f"average_yaw={computed_yaw:.2f} "
+                                                f"final_yaw={final_return_yaw:.2f}"
                                             )
 
-                                        backtrack_push_yaw_deg = estimated_backtrack_yaw_deg
 
-                                        print(
-                                            "[BacktrackDirectionApplied] "
-                                            f"branch={active_branch_id} "
-                                            f"source=ESTIMATED "
-                                            f"yaw={backtrack_push_yaw_deg:.2f}"
-                                        )
+                                # 6-3-6. 현재 Anchor heading의 반대 방향을 Junction 복귀 방향으로 설정
+                                # backtrack_push_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
+                                # anchor_yaw_deg = backtrack_push_yaw_deg
+                                    print(
+                                        "[DirectionComparison] "
+                                        f"computed={computed_yaw:.2f} "
+                                        f"current_push=-90.00 "
+                                        f"difference={abs((computed_yaw + 90 + 180) % 360 - 180):.2f}"
+                                    )
+                                
+                                # LiDAR 기반 복귀 방향 추정이 성공한 경우에만 PUSH 허용
+                                if estimated_backtrack_yaw_deg is None:
+                                    print(
+                                        "[BacktrackDirectionUnavailable] "
+                                        f"branch={active_branch_id} "
+                                        "PUSH_BLOCKED=True"
+                                    )
+                                    raise RuntimeError(
+                                        "Backtracking direction unavailable. PUSH not started."
+                                    )
 
-                                        # 6-3-7. 실제 Pressure Push 전에 wall/collision recovery 단계 수행
-                                        # Shepherd는 강체 Wall Detach 없이 개별 PUSH 시작
-                                        backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
-                                        anchor_motion_mode = "PRESSURE_PUSH"
+                                backtrack_push_yaw_deg = estimated_backtrack_yaw_deg
 
-                                        print(
-                                            "[BacktrackingTopologyCaptured] "
-                                            f"branch={active_branch_id} reason={backtrack_trigger_reason} "
-                                            f"root=ANCHOR selected_k={selected_k} hop_counts={hop_counts} "
-                                            f"captured={len(captured_ids)} ids={captured_ids} "
-                                            f"return_yaw={backtrack_push_yaw_deg:.2f} "
-                                            "topology_locked=True reformation=False"
-                                        )
+                                print(
+                                    "[BacktrackDirectionApplied] "
+                                    f"branch={active_branch_id} "
+                                    f"source=ESTIMATED "
+                                    f"yaw={backtrack_push_yaw_deg:.2f}"
+                                )
 
+                                # 6-3-7. 실제 Pressure Push 전에 wall/collision recovery 단계 수행
+                                # Shepherd는 강체 Wall Detach 없이 개별 PUSH 시작
+                                backtrack_wall_detach_resume_mode = "PRESSURE_PUSH"
+                                anchor_motion_mode = "BACKTRACK_HEADING_ALIGN"
+
+                                print(
+                                    "[BacktrackingTopologyCaptured] "
+                                    f"branch={active_branch_id} reason={backtrack_trigger_reason} "
+                                    f"root=ANCHOR selected_k={selected_k} hop_counts={hop_counts} "
+                                    f"captured={len(captured_ids)} ids={captured_ids} "
+                                    f"return_yaw={backtrack_push_yaw_deg:.2f} "
+                                    "topology_locked=True reformation=False"
+                                )
+
+
+
+            elif anchor_motion_mode == "BACKTRACK_HEADING_ALIGN":
+                stop_anchor(anchor)
+                if active_branch_id is None or backtrack_push_yaw_deg is None:
+                    raise RuntimeError("Heading alignment requires an active branch and return yaw")
+                heading_command_seq = update_heading_alignment_session(
+                    observation, robots_by_id, active_branch_id,
+                    set(backtrack_formation_ids), heading_pending_ids,
+                    heading_commanded_ids, heading_ready_ids,
+                    heading_command_seq_by_id, heading_target_by_id,
+                    backtrack_push_yaw_deg, heading_command_seq,
+                    environment.simulation_time,
+                )
+                if backtrack_formation_ids and backtrack_formation_ids <= heading_ready_ids:
+                    # The first PUSH is authorized only after completed turns.
+                    received_push = relay_backtracking_shepherd_command(
+                        observation=observation, robots_by_id=robots_by_id,
+                        seed_id=None, formation_ids=set(backtrack_formation_ids),
+                        branch_id=active_branch_id, command="PUSH",
+                    )
+                    accepted_push = {
+                        rid for rid in received_push
+                        if robots_by_id[rid].shepherd_control_state == "PUSH"
+                        and robots_by_id[rid].shepherd_mode == "PUSH"
+                    }
+                    if accepted_push == backtrack_formation_ids:
+                        direction_by_id = {rid: backtrack_push_yaw_deg for rid in accepted_push}
+                        relay_backtracking_shepherd_command(
+                            observation=observation, robots_by_id=robots_by_id,
+                            seed_id=None, formation_ids=set(backtrack_formation_ids),
+                            branch_id=active_branch_id,
+                            command="SET_TURN_DIRECTIONS",
+                            turn_yaw_by_id=direction_by_id,
+                        )
+                        heading_pending_ids.difference_update(accepted_push)
+                        anchor_motion_mode = "PRESSURE_PUSH"
+                        print(f"[InitialHeadingReady] branch={active_branch_id} ids={sorted(accepted_push)}")
 
             # =================================================
             # 6-4. Backtracking Shepherd Wall Detach
@@ -1894,8 +2133,14 @@ def main() -> None:
                         backtrack_required_width,
                         environment.ROBOT_RADIUS,
                     )
+                    corner_cohort_ids = set(backtrack_formation_ids)
+                    corner_arrived_ids.clear()
+                    corner_hold_ids.clear()
+                    corner_heading_ready_ids.clear()
+                    corner_align_command_sent = False
+                    corner_staging_order.clear()
 
-                    anchor_motion_mode = "BACKTRACK_CORNER_TURN"
+                    anchor_motion_mode = "BACKTRACK_CORNER_GATHER"
 
                     print(
                         "[BacktrackCornerDetected] "
@@ -1924,6 +2169,11 @@ def main() -> None:
                         anchor_yaw_deg,
                         substep_dt,
                         return_yaw_degrees=backtrack_push_yaw_deg,
+                    )
+
+                    update_local_recovery_from_simulated_reports(
+                        observation, robots_by_id, set(backtrack_formation_ids),
+                        active_branch_id, substep_dt, environment.simulation_time,
                     )
 
                     role_debug(
@@ -2014,7 +2264,14 @@ def main() -> None:
                             environment.ROBOT_RADIUS,
                         )
 
-                        anchor_motion_mode = "BACKTRACK_CORNER_TURN"
+                        corner_cohort_ids = set(backtrack_formation_ids)
+                        corner_arrived_ids.clear()
+                        corner_hold_ids.clear()
+                        corner_heading_ready_ids.clear()
+                        corner_align_command_sent = False
+                        corner_staging_order.clear()
+
+                        anchor_motion_mode = "BACKTRACK_CORNER_GATHER"
 
                         print(
                             "[BacktrackCornerDetected] "
@@ -2049,6 +2306,11 @@ def main() -> None:
                         )
 
                         # 개별 이동 결과 확인
+                        update_local_recovery_from_simulated_reports(
+                            observation, robots_by_id, set(backtrack_formation_ids),
+                            active_branch_id, substep_dt, environment.simulation_time,
+                        )
+
                         role_debug(
                             "individual-flow-backtrack",
                             "[IndividualFlowBacktrack] "
@@ -2062,143 +2324,155 @@ def main() -> None:
             # Backtracking 중 corner를 만나면 기존 Shepherd cohort를 그대로 유지한 채
             # Anchor의 LiDAR free-gap 코너링을 Shepherd들이 함께 따라가며 새로운 return corridor에 정렬한다.
             # =================================================
-            elif anchor_motion_mode == "BACKTRACK_CORNER_TURN":
-                if backtrack_corner_plan is None:
-                    raise RuntimeError("BACKTRACK_CORNER_TURN without corner plan")
+            elif anchor_motion_mode == "BACKTRACK_CORNER_GATHER":
+                if backtrack_corner_plan is None or active_branch_id is None:
+                    raise RuntimeError("CORNER_GATHER requires a plan and active branch")
+                if not corner_cohort_ids:
+                    raise RuntimeError("CORNER_GATHER has no Shepherd cohort")
 
-                # 1) First compute independent directions using the latest
-                # Anchor-relative observation. Shepherds never wait for the
-                # Anchor to move or for all other Shepherds to clear.
+                # The gate is a LiDAR-derived heuristic, not a global waypoint.
+                # Allocate staggered waiting distances along the OLD corridor
+                # to avoid placing the entire cohort at one physical point.
                 corner_observation = observation
-                direction_by_id, cleared_ids = backtrack_corner_shepherd_directions(
-                    backtrack_corner_plan,
-                    corner_observation,
-                    anchor_yaw_deg,
-                    set(backtrack_formation_ids),
-                    environment.ROBOT_RADIUS,
-                )
+                current_positions = dict(zip(
+                    corner_observation.robot_ids, corner_observation.relative_positions
+                ))
+                progress_by_id = {}
+                lateral_by_id = {}
+                for rid in corner_cohort_ids:
+                    pos = current_positions.get(rid)
+                    if pos is None:
+                        continue
+                    in_entry = (backtrack_corner_plan.anchor_displacement_local
+                                + pos.rotate(anchor_yaw_deg - backtrack_corner_plan.entry_yaw_deg))
+                    offset = in_entry - backtrack_corner_plan.gate_local
+                    progress_by_id[rid] = offset.dot(backtrack_corner_plan.old_axis)
+                    lateral_by_id[rid] = abs(offset.cross(backtrack_corner_plan.old_axis))
 
-                received = relay_backtracking_shepherd_command(
-                    observation=corner_observation,
-                    robots_by_id=robots_by_id,
-                    seed_id=None,
-                    formation_ids=set(backtrack_formation_ids),
-                    branch_id=active_branch_id,
-                    command="SET_TURN_DIRECTIONS",
-                    turn_yaw_by_id=direction_by_id,
-                )
+                if not corner_staging_order and progress_by_id:
+                    corner_staging_order.extend(sorted(
+                        progress_by_id, key=lambda rid: (-progress_by_id[rid], rid)
+                    ))
+                ordered = [rid for rid in corner_staging_order if rid in progress_by_id]
+                observed_arrivals = set()
+                half_room = max(0.0, 0.5 * backtrack_corner_plan.width - environment.ROBOT_RADIUS)
+                for index, rid in enumerate(ordered):
+                    # Stagger robots along the incoming corridor, with a
+                    # radius-sized buffer at the LiDAR-estimated gate.
+                    waiting_progress = -(2.0 * environment.ROBOT_RADIUS
+                                         + index * 2.5 * environment.ROBOT_RADIUS)
+                    if (progress_by_id[rid] >= waiting_progress
+                            and lateral_by_id[rid] <= half_room):
+                        observed_arrivals.add(rid)
 
-                # 2) Shepherds MOVE FIRST. They remain independent and PUSH
-                # regardless of whether the Anchor's free-gap search succeeds.
+                corner_arrived_ids.update(observed_arrivals)
+                new_hold = corner_arrived_ids - corner_hold_ids
+                if new_hold:
+                    received_hold = relay_backtracking_shepherd_command(
+                        observation=corner_observation,
+                        robots_by_id=robots_by_id,
+                        seed_id=None,
+                        formation_ids=set(corner_cohort_ids),
+                        branch_id=active_branch_id,
+                        command="CORNER_HOLD",
+                        target_ids=new_hold,
+                    )
+                    # Simulated local state acknowledgement, not a real RF ACK.
+                    corner_hold_ids.update({
+                        rid for rid in received_hold & new_hold
+                        if robots_by_id[rid].shepherd_control_state == "CORNER_HOLD"
+                    })
+
+                # HOLD robots do not translate; only non-arrived PUSH members do.
                 backtrack_contact_accelerations, corner_moved, corner_blocked = (
                     update_individual_shepherd_push(
-                        backtrack_chain_order,
-                        robots_by_id,
-                        backtrack_push_yaw_deg,
-                        substep_dt,
+                        backtrack_chain_order, robots_by_id,
+                        backtrack_push_yaw_deg, substep_dt,
                     )
                 )
-
-                # 3) Anchor follows the actual moving Shepherds in its own
-                # LOCAL observation frame; NORMAL robots relay communication.
-                # This does not force unsafe motion when no viable step exists.
-                corner_delta, follow_reason = follow_corner_shepherds_locally(
-                    anchor,
-                    robots,
-                    anchor_lidar,
-                    set(backtrack_formation_ids),
-                    anchor_yaw_deg,
-                    substep_dt,
+                update_local_recovery_from_simulated_reports(
+                    corner_observation, robots_by_id, set(corner_cohort_ids),
+                    active_branch_id, substep_dt, environment.simulation_time,
+                )
+                # Follow with collision and multi-hop connectivity guard.
+                moved_anchor, follow_reason = follow_corner_shepherds_locally(
+                    anchor, robots, anchor_lidar, set(corner_cohort_ids),
+                    anchor_yaw_deg, substep_dt,
                 )
                 advance_backtrack_corner_plan(
-                    backtrack_corner_plan, corner_delta, anchor_yaw_deg,
-                )
-
-                # 4) Rescan after the two physical motion updates. Refresh
-                # progress and clearance (no second physical movement).
-                anchor_lidar.scan(anchor.position, anchor_yaw_deg)
-                corner_observation = LocalObservationBuilder.build(
-                    anchor, robots, anchor_lidar, anchor_yaw_deg,
-                )
-                _, cleared_ids = backtrack_corner_shepherd_directions(
-                    backtrack_corner_plan,
-                    corner_observation,
-                    anchor_yaw_deg,
-                    set(backtrack_formation_ids),
-                    environment.ROBOT_RADIUS,
-                )
-
-                if substep_index == 0:
-                    print(
-                        "[CornerShepherdFirst] "
-                        f"branch={active_branch_id} "
-                        f"active={len(backtrack_formation_ids)} "
-                        f"received={len(received)} "
-                        f"moved={corner_moved} blocked={corner_blocked} "
-                        f"anchor_step={corner_delta.length():.5f} "
-                        f"follow={follow_reason}"
-                    )
-
-                # 5) Existing corner exit rule remains for this first test.
-                all_cleared = bool(backtrack_formation_ids) and (
-                    backtrack_formation_ids <= cleared_ids
+                    backtrack_corner_plan, moved_anchor, anchor_yaw_deg,
                 )
                 if substep_index == 0:
-                    if all_cleared and received == backtrack_formation_ids:
-                        backtrack_corner_exit_stable_count += 1
-                    else:
-                        backtrack_corner_exit_stable_count = 0
                     print(
-                        "[BacktrackCornerProgress] "
-                        f"branch={active_branch_id} "
-                        f"turned={len(backtrack_corner_plan.turned_ids)} "
-                        f"cleared={len(cleared_ids)}/{len(backtrack_formation_ids)} "
-                        f"moved={corner_moved} blocked={corner_blocked} "
-                        f"stable={backtrack_corner_exit_stable_count}/{BACKTRACK_CORNER_EXIT_STABLE_SCANS}"
+                        f"[CornerGather] arrived={len(corner_arrived_ids)}/{len(corner_cohort_ids)} "
+                        f"hold={len(corner_hold_ids)} moved={corner_moved} "
+                        f"blocked={corner_blocked} anchor={follow_reason}"
                     )
+                if (corner_cohort_ids <= corner_arrived_ids
+                        and corner_cohort_ids <= corner_hold_ids):
+                    # Keep the physically stationary cohort, then align yaw.
+                    heading_pending_ids.clear()
+                    heading_pending_ids.update(corner_cohort_ids)
+                    heading_ready_ids.difference_update(corner_cohort_ids)
+                    heading_commanded_ids.difference_update(corner_cohort_ids)
+                    for rid in corner_cohort_ids:
+                        heading_command_seq_by_id.pop(rid, None)
+                        heading_target_by_id.pop(rid, None)
+                    corner_heading_ready_ids.clear()
+                    corner_align_command_sent = False
+                    anchor_motion_mode = "BACKTRACK_CORNER_HEADING_ALIGN"
+                    print(f"[CornerGatherComplete] ids={sorted(corner_cohort_ids)}")
 
-                    if (
-                        backtrack_corner_exit_stable_count
-                        >= BACKTRACK_CORNER_EXIT_STABLE_SCANS
-                    ):
-                        # Anchor가 새 통로의 복귀 방향 결정
-                        new_return_yaw = backtrack_corner_plan.new_yaw_deg
-
-                        # 현재 Shepherd들에게 새 진행 방향 전달
-                        direction_by_id = {
-                            rid: new_return_yaw
-                            for rid in backtrack_formation_ids
-                        }
-
-                        received_direction = relay_backtracking_shepherd_command(
-                            observation=corner_observation,
-                            robots_by_id=robots_by_id,
-                            seed_id=None,
-                            formation_ids=set(backtrack_formation_ids),
-                            branch_id=active_branch_id,
-                            command="SET_TURN_DIRECTIONS",
-                            turn_yaw_by_id=direction_by_id,
+            elif anchor_motion_mode == "BACKTRACK_CORNER_HEADING_ALIGN":
+                if backtrack_corner_plan is None or active_branch_id is None:
+                    raise RuntimeError("CORNER_HEADING_ALIGN requires plan and active branch")
+                stop_anchor(anchor)
+                new_return_yaw = backtrack_corner_plan.new_yaw_deg
+                heading_command_seq = update_heading_alignment_session(
+                    observation, robots_by_id, active_branch_id,
+                    set(corner_cohort_ids), heading_pending_ids,
+                    heading_commanded_ids, heading_ready_ids,
+                    heading_command_seq_by_id, heading_target_by_id,
+                    new_return_yaw, heading_command_seq,
+                    environment.simulation_time,
+                )
+                corner_heading_ready_ids.update(heading_ready_ids & corner_cohort_ids)
+                if corner_cohort_ids and corner_cohort_ids <= corner_heading_ready_ids:
+                    direction_by_id = {rid: new_return_yaw for rid in corner_cohort_ids}
+                    received_direction = relay_backtracking_shepherd_command(
+                        observation=observation, robots_by_id=robots_by_id,
+                        seed_id=None, formation_ids=set(corner_cohort_ids),
+                        branch_id=active_branch_id,
+                        command="SET_TURN_DIRECTIONS",
+                        turn_yaw_by_id=direction_by_id,
+                    )
+                    accepted_direction = {
+                        rid for rid in received_direction
+                        if robots_by_id[rid].shepherd_turn_yaw_deg == new_return_yaw
+                    }
+                    if accepted_direction == corner_cohort_ids:
+                        received_resume = relay_backtracking_shepherd_command(
+                            observation=observation, robots_by_id=robots_by_id,
+                            seed_id=None, formation_ids=set(corner_cohort_ids),
+                            branch_id=active_branch_id, command="RESUME_PUSH",
                         )
-
-                        if received_direction == backtrack_formation_ids:
-                            # 방향 갱신이 완료되면 개별 PUSH 유지
+                        resumed = {
+                            rid for rid in received_resume
+                            if robots_by_id[rid].shepherd_control_state == "PUSH"
+                        }
+                        if resumed == corner_cohort_ids:
                             backtrack_push_yaw_deg = new_return_yaw
                             backtrack_corner_exit_stable_count = 0
                             backtrack_corner_plan = None
-
+                            heading_pending_ids.difference_update(resumed)
+                            corner_cohort_ids.clear()
+                            corner_staging_order.clear()
+                            corner_arrived_ids.clear()
+                            corner_hold_ids.clear()
+                            corner_heading_ready_ids.clear()
                             reset_junction_entrance_detector(anchor_lidar)
                             anchor_motion_mode = "FLOW_BACKTRACK"
-
-                            print(
-                                "[BacktrackCornerExit] "
-                                f"branch={active_branch_id} "
-                                f"corner_index={backtrack_corner_count} "
-                                f"new_return_yaw={backtrack_push_yaw_deg:.2f} "
-                                f"shepherd_count={len(backtrack_formation_ids)}"
-                            )
-                        else:
-                            stop_anchor(anchor)
-
+                            print(f"[BacktrackCornerExit] branch={active_branch_id} yaw={new_return_yaw:.2f}")
 
             # =================================================
             # 6-8. Parent Junction Stationary Confirmation
@@ -2490,6 +2764,20 @@ def main() -> None:
                 backtrack_formation_ids.clear()
                 backtrack_chain_order.clear()
                 backtrack_roles_active = False
+                heading_reports.clear()
+                heading_pending_ids.clear()
+                heading_ready_ids.clear()
+                heading_commanded_ids.clear()
+                heading_command_seq_by_id.clear()
+                heading_target_by_id.clear()
+                heading_align_command_sent = False
+                corner_cohort_ids.clear()
+                corner_staging_order.clear()
+                corner_arrived_ids.clear()
+                corner_hold_ids.clear()
+                corner_heading_ready_ids.clear()
+                corner_align_command_sent = False
+                backtrack_corner_plan = None
 
                 # 6-13-3. 실제 Branch 복귀가 완료된 시점에서 현재 Branch를 VISITED로 확정
                 mark_branch_visited(
@@ -2615,6 +2903,19 @@ def main() -> None:
                     backtrack_formation_ids.clear()
                     backtrack_chain_order.clear()
                     backtrack_roles_active = False
+                    heading_reports.clear()
+                    heading_pending_ids.clear()
+                    heading_ready_ids.clear()
+                    heading_commanded_ids.clear()
+                    heading_command_seq_by_id.clear()
+                    heading_target_by_id.clear()
+                    heading_align_command_sent = False
+                    corner_cohort_ids.clear()
+                    corner_arrived_ids.clear()
+                    corner_hold_ids.clear()
+                    corner_heading_ready_ids.clear()
+                    corner_align_command_sent = False
+                    backtrack_corner_plan = None
                     backtrack_formation_stable_count = 0
                     backtrack_reverse_stable_count = 0
                     swarm_return_stable_count = 0
@@ -2919,6 +3220,9 @@ def main() -> None:
                         "PRESSURE_PUSH",
                         "FLOW_BACKTRACK",
                         "BACKTRACK_CORNER_TURN",
+                        "BACKTRACK_HEADING_ALIGN",
+                        "BACKTRACK_CORNER_GATHER",
+                        "BACKTRACK_CORNER_HEADING_ALIGN",
                         "RETURN_JUNCTION_ENTRANCE",
                         "RETURN_CENTER_ESTIMATE",
                         "RETURN_CENTER_TRANSIT",
