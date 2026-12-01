@@ -25,6 +25,28 @@ ROBOT_SENSING_RANGE = (
     24.0 * SIMULATION_LENGTH_SCALE
 )
 
+# =========================================================
+# Individual Following Control
+# =========================================================
+
+# 거리 오차에 대한 비례 제어 Gain (1/s)
+FOLLOWING_GAIN = 2.0
+
+# 추종 대상과 유지할 목표 중심 간 거리
+FOLLOWING_TARGET_DISTANCE = (
+    4.0 * SIMULATION_LENGTH_SCALE
+)
+
+# Shepherd 최대 추종 속도
+FOLLOWING_MAX_SPEED = (
+    11.0 * SIMULATION_LENGTH_SCALE
+)
+
+# 0으로 나누는 문제 방지
+FOLLOWING_EPSILON = 1e-6
+
+
+
 W_TAU_NOISE_FRACTION = 0.05
 W_TAU_ALPHA = 0.30
 ADAPTIVE_W_MARGIN_RATIO = 0.05
