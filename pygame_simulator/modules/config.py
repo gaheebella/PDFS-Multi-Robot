@@ -10,6 +10,21 @@ from .map_geometry import (
 # simulation.  Only the Anchor owns this long-range sensor.
 LIDAR_RAYS = 360
 LIDAR_MAX_RANGE = 150.0 * SIMULATION_LENGTH_SCALE
+
+# =========================================================
+# Individual Robot Sensing
+# =========================================================
+
+# Anchor의 주변 로봇 관측 범위
+ANCHOR_ROBOT_SENSING_RANGE = (
+    150.0 * SIMULATION_LENGTH_SCALE
+)
+
+# NORMAL / SHEPHERD 공통 관측 범위
+ROBOT_SENSING_RANGE = (
+    24.0 * SIMULATION_LENGTH_SCALE
+)
+
 W_TAU_NOISE_FRACTION = 0.05
 W_TAU_ALPHA = 0.30
 ADAPTIVE_W_MARGIN_RATIO = 0.05

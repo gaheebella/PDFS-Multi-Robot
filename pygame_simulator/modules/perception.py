@@ -175,7 +175,30 @@ class LocalObservation:
     lidar_scan: LidarScan
 
 
+# =========================================================
+# Individual Robot Local Observation
+# =========================================================
 
+@dataclass
+class NeighborObservation:
+    """개별 로봇이 관측한 하나의 이웃 로봇 정보."""
+
+    relative_position: pygame.Vector2
+
+    distance: float
+
+
+@dataclass
+class IndividualObservation:
+    """개별 로봇의 국소 관측 정보."""
+
+    robot_id: int
+
+    anchor_visible: bool
+
+    anchor_relative_position: pygame.Vector2 | None
+
+    neighbors: tuple[NeighborObservation, ...]
 
 
 # LiDAR의 각 ray 거리값에 원형 이동평균(Circular Moving Average)을 적용하여
@@ -933,7 +956,72 @@ class LocalObservationBuilder:
 
 
 
+# =========================================================
+# Individual Robot Sensing
+# =========================================================
 
+def build_individual_observation(
+    robot,
+    robots,
+    anchor,
+    sensing_range,
+) -> IndividualObservation:
+
+    # Anchor 관측 정보 초기화
+    anchor_visible = False
+    anchor_relative_position = None
+
+    # 관측된 이웃 로봇 목록
+    neighbors = []
+
+    # 센서 관측 모사
+    for other in robots:
+
+        # 1. 자기 자신은 관측 대상에서 제외
+        if other.robot_id == robot.robot_id:
+            continue
+
+        # 2. 자신과 다른 로봇 사이의 위치 차이
+        offset = other.position - robot.position
+
+        # 3. 상대 거리 계산
+        distance = offset.length()
+
+        # 4. 센싱 범위 밖의 로봇 제외
+        if distance > sensing_range:
+            continue
+
+        # 5. 자신의 좌표계로 상대 위치 변환
+        relative_position = (
+            world_offset_to_anchor_local(
+                offset,
+                robot.heading_deg,
+            )
+        )
+
+        # 6. Anchor인지 확인
+        if other.robot_id == anchor.robot_id:
+
+            anchor_visible = True
+            anchor_relative_position = relative_position
+
+        # 7. 일반 이웃 로봇 정보 저장
+        else:
+
+            neighbors.append(
+                NeighborObservation(
+                    relative_position=relative_position,
+                    distance=distance,
+                )
+            )
+
+    # 8. 자신의 국소 관측 정보 반환
+    return IndividualObservation(
+        robot_id=robot.robot_id,
+        anchor_visible=anchor_visible,
+        anchor_relative_position=anchor_relative_position,
+        neighbors=tuple(neighbors),
+    )
 
 # Adaptive W-τ 기반 LiDAR detector가 현재 관측에서 Junction 증거를 검출했는지 반환한다.
 # AnchorLidar.scan() 과정에서 adaptive threshold로 Opening들을 검출하고,
