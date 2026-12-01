@@ -19,6 +19,13 @@ import pygame
 
 pygame.init()
 
+from .robot_fsm import (
+    RobotMode,
+    BacktrackingPhase,
+    RecruitmentInformation,
+    check_state_transition,
+)
+
 # =========================================================
 # 1. Display
 # =========================================================
@@ -1955,6 +1962,32 @@ class Robot:
         self.latest_contact_point: Optional[pygame.Vector2] = None
         self.role = "NORMAL"
 
+
+        # =================================================
+        # Individual Robot FSM
+        # =================================================
+
+        # 현재 작업 모드
+        self.mode = RobotMode.EXPLORATION
+
+        # 현재 Backtracking 진행 단계
+        self.phase = None
+
+        # Anchor 기준 Hop 수
+        self.anchor_hop = float("inf")
+
+        # 현재 추종 대상
+        self.parent_id = None
+
+        # 자신의 국소 관측 정보
+        self.local_observation = None
+
+        # 자신의 모집 및 해제 판단 정보
+        self.recruitment_info = RecruitmentInformation()
+
+        # 최근 수신한 Anchor Broadcast
+        self.latest_anchor_message = None
+
         self.shepherd_anchor: Optional[pygame.Vector2] = None
         self.shepherd_origin: Optional[pygame.Vector2] = None
         self.shepherd_branch: Optional[str] = None
@@ -2043,6 +2076,37 @@ class Robot:
         self.total_distance += distance
         self.distance_by_role[self.role] = self.distance_by_role.get(self.role, 0.0) + distance
         self.previous_position = self.position.copy()
+
+
+
+    # =====================================================
+    # Individual FSM State Update
+    # =====================================================
+
+    def update_state(self, max_hop):
+
+        # 기존 역할 저장
+        previous_role = self.role
+
+        # 자신의 모집 및 해제 정보에 따라 역할 전환
+        self.role = check_state_transition(
+            current_state=self.role,
+            mode=self.mode,
+            phase=self.phase,
+            information=self.recruitment_info,
+            max_hop=max_hop,
+        )
+
+        # SHEPHERD 역할 해제 시 Parent 초기화
+        if (
+            previous_role == "SHEPHERD"
+            and self.role == "NORMAL"
+        ):
+            self.parent_id = None
+
+        return self.role
+
+
 
     def update(self, dt: float):
         old_position = self.position.copy()
