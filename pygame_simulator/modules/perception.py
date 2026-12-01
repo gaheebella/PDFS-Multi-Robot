@@ -201,6 +201,79 @@ class IndividualObservation:
     neighbors: tuple[NeighborObservation, ...]
 
 
+# =========================================================
+# Anchor Local Robot Sensing
+# =========================================================
+
+def build_anchor_robot_observation(
+    anchor,
+    robots,
+    sensing_range,
+) -> AnchorRobotObservation:
+
+    neighbors = []
+
+    for robot in robots:
+
+        # Anchor 자신 제외
+        if robot.robot_id == anchor.robot_id:
+            continue
+
+        # Anchor 기준 상대 위치 계산
+        offset = robot.position - anchor.position
+
+        distance = offset.length()
+
+        # Anchor 관측 범위 밖의 로봇 제외
+        if distance > sensing_range:
+            continue
+
+        # Anchor Local Coordinate 변환
+        relative_position = (
+            world_offset_to_anchor_local(
+                offset,
+                anchor.heading_deg,
+            )
+        )
+
+        neighbors.append(
+            AnchorNeighborObservation(
+                robot_id=robot.robot_id,
+                relative_position=relative_position,
+                distance=distance,
+                role=robot.role,
+            )
+        )
+
+    return AnchorRobotObservation(
+        anchor_id=anchor.robot_id,
+        neighbors=tuple(neighbors),
+    )
+
+# =========================================================
+# Anchor Robot Observation
+# =========================================================
+
+@dataclass
+class AnchorNeighborObservation:
+
+    robot_id: int
+
+    relative_position: pygame.Vector2
+
+    distance: float
+
+    role: str
+
+
+@dataclass
+class AnchorRobotObservation:
+
+    anchor_id: int
+
+    neighbors: tuple[AnchorNeighborObservation, ...]
+
+
 # LiDAR의 각 ray 거리값에 원형 이동평균(Circular Moving Average)을 적용하여
 # 순간적인 거리 측정 noise와 작은 변동을 완화하고 부드러운 range profile을 생성한다.
 # 360° LiDAR는 첫 번째 ray와 마지막 ray가 서로 인접하므로,

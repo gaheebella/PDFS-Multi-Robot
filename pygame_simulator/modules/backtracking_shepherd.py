@@ -2279,7 +2279,67 @@ def compute_runtime_anchor_hops(
     # 5. 현재 Anchor 기준 로봇별 최소 Hop 반환
     return hops
 
+# =========================================================
+# Local Anchor Hop Calculation
+# =========================================================
 
+def compute_local_anchor_hops(
+    observation,
+    comm_range,
+):
+
+    # Anchor 관측 범위 내 로봇의 상대 위치
+    positions = {
+        neighbor.robot_id: neighbor.relative_position
+        for neighbor in observation.neighbors
+    }
+
+    # Anchor 자신은 Hop 0
+    hops = {
+        observation.anchor_id: 0
+    }
+
+    # Anchor Local Coordinate의 원점
+    positions[observation.anchor_id] = (
+        pygame.Vector2(0, 0)
+    )
+
+    # BFS 시작
+    frontier = [observation.anchor_id]
+
+    while frontier:
+
+        next_frontier = []
+
+        for source_id in frontier:
+
+            source_position = positions[source_id]
+
+            for robot_id, position in positions.items():
+
+                # 이미 방문한 로봇 제외
+                if robot_id in hops:
+                    continue
+
+                # 두 로봇 사이의 상대 거리
+                distance = (
+                    position - source_position
+                ).length()
+
+                # 통신 가능 범위 확인
+                if distance > comm_range:
+                    continue
+
+                # 이전 로봇의 Hop + 1
+                hops[robot_id] = (
+                    hops[source_id] + 1
+                )
+
+                next_frontier.append(robot_id)
+
+        frontier = next_frontier
+
+    return hops
 
 
 

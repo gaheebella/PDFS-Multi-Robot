@@ -26,6 +26,13 @@ from .robot_fsm import (
     check_state_transition,
 )
 
+from .communication import (
+    is_message_valid,
+    is_new_message,
+    get_own_recruitment_info,
+)
+
+
 # =========================================================
 # 1. Display
 # =========================================================
@@ -1988,6 +1995,9 @@ class Robot:
         # 최근 수신한 Anchor Broadcast
         self.latest_anchor_message = None
 
+        # Anchor가 전달한 최대 Hop
+        self.max_anchor_hop = 0
+
         self.shepherd_anchor: Optional[pygame.Vector2] = None
         self.shepherd_origin: Optional[pygame.Vector2] = None
         self.shepherd_branch: Optional[str] = None
@@ -2080,6 +2090,83 @@ class Robot:
 
 
     # =====================================================
+    # Anchor Broadcast Reception
+    # =====================================================
+
+    def receive_anchor_broadcast(
+        self,
+        message,
+        current_time,
+        timeout,
+    ):
+
+        # 유효하지 않은 메시지 제외
+        if not is_message_valid(
+            message,
+            current_time,
+            timeout,
+        ):
+            return False
+
+        # 중복 또는 이전 메시지 제외
+        if not is_new_message(
+            message,
+            self.latest_anchor_message,
+        ):
+            return False
+
+        # 새로운 메시지 저장
+        self.latest_anchor_message = message
+
+        return True
+
+
+
+        # =====================================================
+    
+    
+    # =====================================================
+    # Individual Communication Update
+    # =====================================================
+
+    def update_communication(
+        self,
+        current_time,
+        timeout,
+    ):
+
+        message = self.latest_anchor_message
+
+        # 자신의 모집 정보 갱신
+        self.recruitment_info = (
+            get_own_recruitment_info(
+                robot_id=self.robot_id,
+                message=message,
+                current_time=current_time,
+                timeout=timeout,
+            )
+        )
+
+        # 자신의 Anchor 기준 Hop 갱신
+        self.anchor_hop = (
+            self.recruitment_info.hop
+        )
+
+        # 메시지가 유효한 경우 작업 정보 갱신
+        if is_message_valid(
+            message,
+            current_time,
+            timeout,
+        ):
+
+            self.mode = message.mode
+
+            self.phase = message.phase
+
+            self.max_anchor_hop = (
+                message.max_hop
+            )
+    # =====================================================
     # Individual FSM State Update
     # =====================================================
 
@@ -2105,6 +2192,8 @@ class Robot:
             self.parent_id = None
 
         return self.role
+
+
 
 
 
