@@ -809,6 +809,142 @@ def create_backtrack_corner_plan(
 
 
 
+def clear_anchor_corner_entry_locally(
+    anchor: environment.Robot,
+    robots: list[environment.Robot],
+    lidar: AnchorLidar,
+    shepherd_ids: set[int],
+    yaw_degrees: float,
+    dt: float,
+    plan: BacktrackCornerPlan,
+) -> tuple[pygame.Vector2, str]:
+    """Make limited room for incoming Shepherds without moving through robots.
+
+    This is an obstacle- and link-guarded *local* clearance maneuver, not a
+    global waypoint or a guarantee that all Shepherds fit inside the corner.
+    The candidate is the Anchor-selected NEW corridor heading. Moving is
+    permitted only when a nearby Shepherd's clearance strictly improves.
+    """
+    if dt <= 0 or not shepherd_ids:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_NO_COHORT"
+
+    lidar.scan(anchor.position, yaw_degrees)
+    before = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+    positions = dict(zip(before.robot_ids, before.relative_positions))
+    robots_by_id = {robot.robot_id: robot for robot in robots}
+    local_shepherds = {
+        rid: positions[rid] for rid in shepherd_ids
+        if rid in positions and rid in robots_by_id
+        and robots_by_id[rid].role == "SHEPHERD"
+    }
+    if len(local_shepherds) != len(shepherd_ids):
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_MISSING_SHEPHERD_REPORT"
+
+    nearest_before = min(p.length() for p in local_shepherds.values())
+    max_radius = max(
+        anchor.radius + robots_by_id[rid].radius for rid in local_shepherds
+    )
+    # No reason to leave the corner if nobody is close enough to be blocked.
+    if nearest_before > max_radius + 2.0 * environment.GRID_SPACING:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_NO_NEARBY_BLOCKER"
+
+    # Avoid moving indefinitely away from the LiDAR-derived corner reference.
+    # This is a conservative travel budget, NOT a proven staging-space bound.
+    current_new_progress = plan.anchor_displacement_local.dot(plan.new_axis)
+    max_new_progress = max(
+        2.0 * environment.ROBOT_RADIUS,
+        0.35 * plan.width,
+    )
+    if current_new_progress >= max_new_progress:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_TRAVEL_LIMIT"
+
+    def reachable_ids(local_positions: dict[int, pygame.Vector2]) -> set[int]:
+        seen = {
+            rid for rid, pos in local_positions.items()
+            if rid != before.lidar_robot_id and pos.length() <= environment.COMM_RANGE
+        }
+        queue = deque(seen)
+        while queue:
+            source = queue.popleft()
+            source_pos = local_positions.get(source)
+            if source_pos is None:
+                continue
+            for rid, pos in local_positions.items():
+                if (rid != before.lidar_robot_id and rid not in seen
+                        and (pos - source_pos).length() <= environment.COMM_RANGE):
+                    seen.add(rid)
+                    queue.append(rid)
+        return seen & shepherd_ids
+
+    connected_before = reachable_ids(positions)
+    # A disconnected cohort cannot be "repaired" by guessing a displacement.
+    if connected_before != shepherd_ids:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_COHORT_DISCONNECTED"
+
+    # Convert the NEW corridor direction into the current Anchor-local frame.
+    direction = pygame.Vector2(1.0, 0.0).rotate(
+        plan.new_yaw_deg - yaw_degrees
+    )
+    if direction.length_squared() <= 1e-12:
+        stop_anchor(anchor)
+        return pygame.Vector2(), "CLEARANCE_INVALID_DIRECTION"
+    direction = direction.normalize()
+    available = max_new_progress - current_new_progress
+    speed = min(ANCHOR_FORWARD_SPEED * 0.4, available / dt)
+
+    saved = (
+        anchor.position.copy(), anchor.previous_position.copy(),
+        anchor.velocity.copy(), anchor.commanded_velocity.copy(),
+        anchor.observed_velocity.copy(), anchor.acceleration.copy(),
+    )
+
+    def restore() -> None:
+        (position, previous, velocity, commanded, observed, accel) = saved
+        anchor.position.update(position)
+        anchor.previous_position.update(previous)
+        anchor.velocity.update(velocity)
+        anchor.commanded_velocity.update(commanded)
+        anchor.observed_velocity.update(observed)
+        anchor.acceleration.update(accel)
+
+    for fraction in (1.0, 0.5, 0.25, 0.125):
+        restore()
+        moved = integrate_anchor_local_command(
+            anchor, direction * speed * fraction, yaw_degrees, dt
+        )
+        if moved.length_squared() <= 1e-12:
+            continue
+
+        # Check ALL observed robots, including NORMALs and held Shepherds.
+        if any(
+            (pos - moved).length() < anchor.radius + robots_by_id[rid].radius + 1e-4
+            for rid, pos in positions.items()
+            if rid != before.lidar_robot_id and rid in robots_by_id
+        ):
+            continue
+
+        new_nearest = min((pos - moved).length() for pos in local_shepherds.values())
+        if new_nearest <= nearest_before + 1e-5:
+            continue
+
+        lidar.scan(anchor.position, yaw_degrees)
+        after = LocalObservationBuilder.build(anchor, robots, lidar, yaw_degrees)
+        after_positions = dict(zip(after.robot_ids, after.relative_positions))
+        if not connected_before <= reachable_ids(after_positions):
+            continue
+        return moved, f"CLEARANCE_NEW_CORRIDOR_{fraction:.3f}"
+
+    restore()
+    lidar.scan(anchor.position, yaw_degrees)
+    stop_anchor(anchor)
+    return pygame.Vector2(), "CLEARANCE_NO_SAFE_STEP"
+
+
 def follow_corner_shepherds_locally(
     anchor: environment.Robot,
     robots: list[environment.Robot],

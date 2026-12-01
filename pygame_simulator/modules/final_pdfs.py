@@ -2362,7 +2362,9 @@ def main() -> None:
                     waiting_progress = -(2.0 * environment.ROBOT_RADIUS
                                          + index * 2.5 * environment.ROBOT_RADIUS)
                     if (progress_by_id[rid] >= waiting_progress
-                            and lateral_by_id[rid] <= half_room):
+                            and lateral_by_id[rid] <= half_room
+                            and current_positions[rid].length()
+                            >= anchor.radius + robots_by_id[rid].radius + 1e-3):
                         observed_arrivals.add(rid)
 
                 corner_arrived_ids.update(observed_arrivals)
@@ -2394,11 +2396,14 @@ def main() -> None:
                     corner_observation, robots_by_id, set(corner_cohort_ids),
                     active_branch_id, substep_dt, environment.simulation_time,
                 )
-                # Follow with collision and multi-hop connectivity guard.
-                moved_anchor, follow_reason = follow_corner_shepherds_locally(
+                # Anchor first makes room along its LiDAR-selected NEW corridor.
+                # This never disables collision tests or forces Shepherd movement.
+                moved_anchor, follow_reason = clear_anchor_corner_entry_locally(
                     anchor, robots, anchor_lidar, set(corner_cohort_ids),
-                    anchor_yaw_deg, substep_dt,
+                    anchor_yaw_deg, substep_dt, backtrack_corner_plan,
                 )
+                # Do NOT fall back to following Shepherds when clearance fails:
+                # that could put the Anchor back into their approach corridor.
                 advance_backtrack_corner_plan(
                     backtrack_corner_plan, moved_anchor, anchor_yaw_deg,
                 )
