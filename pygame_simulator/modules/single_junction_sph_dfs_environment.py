@@ -30,7 +30,9 @@ from .communication import (
     is_message_valid,
     is_new_message,
     get_own_recruitment_info,
+    get_neighbor_hop_information,
 )
+
 
 
 # =========================================================
@@ -1998,6 +2000,13 @@ class Robot:
         # Anchor가 전달한 최대 Hop
         self.max_anchor_hop = 0
 
+        # 자신의 좌표계 기준 Following 속도
+        self.following_velocity_local = pygame.Vector2()
+
+        # 현재 Following 방식
+        self.following_type = "STOP"
+
+
         self.shepherd_anchor: Optional[pygame.Vector2] = None
         self.shepherd_origin: Optional[pygame.Vector2] = None
         self.shepherd_branch: Optional[str] = None
@@ -2193,7 +2202,94 @@ class Robot:
 
         return self.role
 
+    # =====================================================
+    # Individual Following Update
+    # =====================================================
 
+    def update_following(
+        self,
+        anchor_id,
+        current_time,
+        timeout,
+    ):
+
+        # Circular Import 방지를 위한 Local Import
+        from .following_control import (
+            compute_shepherd_following,
+        )
+
+        # 1. SHEPHERD가 아니면 Following 비활성화
+        if self.role != "SHEPHERD":
+
+            self.parent_id = None
+
+            self.following_velocity_local = (
+                pygame.Vector2()
+            )
+
+            self.following_type = "STOP"
+
+            return self.following_velocity_local
+
+        # 2. 실제 Backtracking 단계에서만 Following 수행
+        if (
+            self.mode != RobotMode.BACKTRACKING
+            or self.phase != BacktrackingPhase.ACTIVE_BACKTRACKING
+            or self.local_observation is None
+            or not self.recruitment_info.is_valid
+        ):
+
+            self.parent_id = None
+
+            self.following_velocity_local = (
+                pygame.Vector2()
+            )
+
+            self.following_type = "STOP"
+
+            return self.following_velocity_local
+
+        # 3. Broadcast에서 이웃 Hop 정보 추출
+        neighbor_hops = get_neighbor_hop_information(
+            message=self.latest_anchor_message,
+            current_time=current_time,
+            timeout=timeout,
+        )
+
+        # 4. 만료된 Broadcast로 Following하지 않음
+        if not is_message_valid(
+            self.latest_anchor_message,
+            current_time,
+            timeout,
+        ):
+
+            self.parent_id = None
+            self.following_velocity_local = pygame.Vector2()
+            self.following_type = "STOP"
+
+            return self.following_velocity_local
+
+        # 5. 자신의 국소 정보로 Following 계산
+        result = compute_shepherd_following(
+            observation=self.local_observation,
+            anchor_id=anchor_id,
+            own_hop=self.anchor_hop,
+            neighbor_hops=neighbor_hops,
+            previous_parent_id=self.parent_id,
+        )
+
+        # 6. 계산 결과를 자신의 Instance에 저장
+        self.parent_id = result.parent_id
+
+        self.following_velocity_local = (
+            result.velocity_local
+        )
+
+        self.following_type = (
+            result.following_type
+        )
+
+        return self.following_velocity_local
 
 
 

@@ -183,6 +183,8 @@ class LocalObservation:
 class NeighborObservation:
     """개별 로봇이 관측한 하나의 이웃 로봇 정보."""
 
+    robot_id: int
+
     relative_position: pygame.Vector2
 
     distance: float
@@ -1083,6 +1085,7 @@ def build_individual_observation(
 
             neighbors.append(
                 NeighborObservation(
+                    robot_id=other.robot_id,
                     relative_position=relative_position,
                     distance=distance,
                 )

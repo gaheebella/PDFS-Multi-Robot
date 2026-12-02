@@ -319,3 +319,31 @@ def relay_broadcast_round(
             received_ids.add(receiver.robot_id)
 
     return received_ids
+
+
+
+# =========================================================
+# Broadcast Hop Information
+# =========================================================
+
+def get_neighbor_hop_information(
+    message,
+    current_time,
+    timeout,
+):
+
+    # 메시지 유효성 검사
+    if not is_message_valid(
+        message,
+        current_time,
+        timeout,
+    ):
+        return {}
+
+    # ID별 Hop 정보 생성
+    return {
+        info.robot_id: info.hop
+        for info in message.robot_information
+        if info.visible_from_anchor
+        and 1 <= info.hop < float("inf")
+    }
