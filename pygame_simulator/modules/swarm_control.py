@@ -173,6 +173,52 @@ def create_staggered_grid_robots(
 # 다음 simulation step
 
 
+
+# =========================================================
+# Shared SPH Pairwise Pressure Force
+# =========================================================
+
+def compute_sph_pair_pressure_force(
+    relative_offset: pygame.Vector2,
+    density_i: float,
+    density_j: float,
+    pressure_i: float,
+    pressure_j: float,
+    smoothing_length: float,
+) -> pygame.Vector2:
+
+    # 1. 두 로봇 사이의 거리
+    distance_sq = relative_offset.length_squared()
+
+    # 2. SPH 상호작용 범위 확인
+    if (
+        distance_sq <= environment.EPSILON
+        or distance_sq > smoothing_length**2
+    ):
+
+        return pygame.Vector2()
+
+    # 3. 기존 SPH Kernel Gradient
+    gradient = environment.spiky_gradient(
+        relative_offset,
+        smoothing_length,
+    )
+
+    # 4. 기존 대칭형 Pressure coefficient
+    pressure_coefficient = (
+        pressure_i
+        / max(density_i**2, environment.EPSILON)
+
+        + pressure_j
+        / max(density_j**2, environment.EPSILON)
+    )
+
+    # 5. 기존 SPH Pressure Force
+    return -pressure_coefficient * gradient
+
+
+
+
 # =========================================================
 # SPH Internal Force
 #
@@ -216,14 +262,15 @@ def compute_sph_only_forces(
             # 두 로봇 사이의 SPH kernel gradient 계산
             gradient = environment.spiky_gradient(r_ij, h)
 
-            # 두 로봇의 압력과 밀도를 이용한 대칭형 pressure coefficient 계산
-            pressure_coefficient = (
-                robot_i.pressure / max(robot_i.density**2, environment.EPSILON)
-                + robot_j.pressure / max(robot_j.density**2, environment.EPSILON)
+            # 공통 SPH Pressure 계산 함수 재사용
+            pressure_force += compute_sph_pair_pressure_force(
+                relative_offset=r_ij,
+                density_i=robot_i.density,
+                density_j=robot_j.density,
+                pressure_i=robot_i.pressure,
+                pressure_j=robot_j.pressure,
+                smoothing_length=h,
             )
-
-            # 압력력 누적
-            pressure_force += -pressure_coefficient * gradient
 
             # 두 로봇의 상대속도로 서로 접근 중인지 확인
             v_ij = robot_i.velocity - robot_j.velocity

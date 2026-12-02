@@ -230,3 +230,35 @@ def compute_shepherd_following(
         parent_id=parent.robot_id,
         following_type="PARENT",
     )
+
+
+# =========================================================
+# Following + Conditional Local SPH
+# =========================================================
+
+def combine_following_and_sph_velocity(
+    following_velocity_local: pygame.Vector2,
+    sph_velocity_local: pygame.Vector2,
+    max_speed: float = FOLLOWING_MAX_SPEED,
+) -> pygame.Vector2:
+
+    # 1. 유효한 최대 속도 확인
+    if max_speed <= 0.0:
+
+        raise ValueError(
+            "max_speed must be positive"
+        )
+
+    # 2. Following과 SPH 속도 보정 결합
+    velocity = (
+        following_velocity_local
+        + sph_velocity_local
+    )
+
+    # 3. 최종 이동 속도 제한
+    if velocity.length() > max_speed:
+
+        velocity.scale_to_length(max_speed)
+
+    # 4. 최종 Local Coordinate 속도 반환
+    return velocity

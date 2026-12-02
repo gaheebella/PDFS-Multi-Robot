@@ -1099,6 +1099,85 @@ def build_individual_observation(
         neighbors=tuple(neighbors),
     )
 
+# =========================================================
+# Individual Local Density
+# =========================================================
+
+def compute_individual_local_density(
+    observation: IndividualObservation,
+    smoothing_length: float,
+) -> float:
+
+    # 1. 유효한 smoothing length인지 확인
+    if smoothing_length <= 0.0:
+
+        raise ValueError(
+            "smoothing_length must be positive"
+        )
+
+    # 2. 자기 자신의 밀도 기여도
+    density = environment.spiky_kernel(
+        0.0,
+        smoothing_length,
+    )
+
+    # 3. 관측된 주변 로봇의 밀도 기여도
+    for neighbor in observation.neighbors:
+
+        distance = neighbor.distance
+
+        # SPH 영향 범위 밖의 로봇 제외
+        if distance > smoothing_length:
+
+            continue
+
+        # 기존 SPH Kernel 재사용
+        density += environment.spiky_kernel(
+            distance,
+            smoothing_length,
+        )
+
+    # 4. 최종 국소 밀도 반환
+    return max(
+        density,
+        environment.EPSILON,
+    )
+
+
+# =========================================================
+# Individual Local Crowding Detection
+# =========================================================
+
+def is_individual_overcrowded(
+    local_density: float,
+    reference_density: float,
+    density_ratio_threshold: float,
+) -> bool:
+
+    # 1. 유효한 기준 밀도 확인
+    if reference_density <= 0.0:
+
+        raise ValueError(
+            "reference_density must be positive"
+        )
+
+    # 2. 유효한 임계값 확인
+    if density_ratio_threshold < 1.0:
+
+        raise ValueError(
+            "density_ratio_threshold must be at least 1.0"
+        )
+
+    # 3. 현재 밀도와 기준 밀도의 비율
+    density_ratio = (
+        local_density / reference_density
+    )
+
+    # 4. 밀집 여부 판단
+    return density_ratio > density_ratio_threshold
+
+
+
 # Adaptive W-τ 기반 LiDAR detector가 현재 관측에서 Junction 증거를 검출했는지 반환한다.
 # AnchorLidar.scan() 과정에서 adaptive threshold로 Opening들을 검출하고,
 # 유효한 threshold가 존재하면서 필요한 Opening 조건이 만족되면

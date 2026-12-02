@@ -45,6 +45,14 @@ FOLLOWING_MAX_SPEED = (
 # 0으로 나누는 문제 방지
 FOLLOWING_EPSILON = 1e-6
 
+# =========================================================
+# Shepherd Local SPH Activation
+# =========================================================
+
+# 국소 밀도 기반 SPH 활성화 임계값
+# 초기 실험값: 기준 밀도의 120%
+SHEPHERD_LOCAL_SPH_DENSITY_RATIO = 1.2
+
 
 
 W_TAU_NOISE_FRACTION = 0.05

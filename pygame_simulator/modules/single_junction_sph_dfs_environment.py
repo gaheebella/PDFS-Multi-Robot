@@ -2006,6 +2006,25 @@ class Robot:
         # 현재 Following 방식
         self.following_type = "STOP"
 
+        # 최종 Shepherd 제어 속도
+        self.shepherd_command_velocity_local = pygame.Vector2()
+
+        # =========================================================
+        # Individual Shepherd Local SPH
+        # =========================================================
+
+        # 자신의 국소 밀도
+        self.shepherd_local_density = 0.0
+
+        # 기준 밀도 대비 현재 밀도 비율
+        self.shepherd_local_density_ratio = 0.0
+
+        # 현재 Local SPH 활성화 여부
+        self.shepherd_pressure_active = False
+
+        # 기존 SPH 가속도로 계산한 속도 보정값
+        self.shepherd_spacing_velocity = pygame.Vector2()
+
 
         self.shepherd_anchor: Optional[pygame.Vector2] = None
         self.shepherd_origin: Optional[pygame.Vector2] = None
@@ -2290,6 +2309,184 @@ class Robot:
         )
 
         return self.following_velocity_local
+
+
+
+    # =====================================================
+    # Individual Shepherd Local SPH
+    # =====================================================
+
+    def update_local_sph(
+        self,
+        reference_density,
+        smoothing_length,
+        sph_acceleration_world,
+        dt,
+    ):
+
+        from .perception import (
+            compute_individual_local_density,
+            is_individual_overcrowded,
+        )
+
+        from .config import (
+            SHEPHERD_LOCAL_SPH_DENSITY_RATIO,
+            SHEPHERD_SPH_GAIN,
+            SHEPHERD_SPH_DAMPING,
+            SHEPHERD_SPH_MAX_CORRECTION_RATIO,
+            FOLLOWING_MAX_SPEED,
+        )
+
+        # 1. 활성화 여부 초기화
+        self.shepherd_pressure_active = False
+
+        self.shepherd_local_density = 0.0
+
+        self.shepherd_local_density_ratio = 0.0
+
+        # 2. SHEPHERD가 아니거나
+        # Following이 유효하지 않으면 SPH 보정 비활성화
+        if (
+            self.role != "SHEPHERD"
+            or self.mode != RobotMode.BACKTRACKING
+            or self.phase != BacktrackingPhase.ACTIVE_BACKTRACKING
+            or self.local_observation is None
+            or not self.recruitment_info.is_valid
+            or self.following_type not in ("DIRECT", "PARENT")
+        ):
+
+            self.shepherd_spacing_velocity.update(
+                0.0, 0.0
+            )
+
+            return pygame.Vector2()
+
+        # 3. 자신의 Local Density 계산
+        self.shepherd_local_density = (
+            compute_individual_local_density(
+                observation=self.local_observation,
+                smoothing_length=smoothing_length,
+            )
+        )
+
+        # 4. 밀집 여부 판단
+        self.shepherd_pressure_active = (
+            is_individual_overcrowded(
+                local_density=self.shepherd_local_density,
+                reference_density=reference_density,
+                density_ratio_threshold=(
+                    SHEPHERD_LOCAL_SPH_DENSITY_RATIO
+                ),
+            )
+        )
+
+        self.shepherd_local_density_ratio = (
+            self.shepherd_local_density
+            / reference_density
+        )
+
+        # 5. 밀집되지 않았으면 Following만 수행
+        if not self.shepherd_pressure_active:
+
+            self.shepherd_spacing_velocity.update(
+                0.0, 0.0
+            )
+
+            return pygame.Vector2()
+
+        # 6. 기존 SPH 속도 보정의 감쇠
+        self.shepherd_spacing_velocity *= max(
+            0.0,
+            1.0 - SHEPHERD_SPH_DAMPING * dt,
+        )
+
+        # 7. 기존 SPH 가속도를 속도 보정으로 변환
+        self.shepherd_spacing_velocity += (
+            SHEPHERD_SPH_GAIN
+            * sph_acceleration_world
+            * dt
+        )
+
+        # 8. SPH 보정 속도의 최대값 제한
+        self.shepherd_spacing_velocity = limit_vector(
+            self.shepherd_spacing_velocity,
+            SHEPHERD_SPH_MAX_CORRECTION_RATIO
+            * FOLLOWING_MAX_SPEED,
+        )
+
+        # 9. 시뮬레이터 World Vector를
+        # 자신의 Local Coordinate로 변환
+        correction_local = (
+            self.shepherd_spacing_velocity.rotate(
+                -self.heading_deg
+            )
+        )
+
+        return correction_local
+
+    # =====================================================
+    # Integrated Shepherd Motion Controller
+    # =====================================================
+
+    def update_shepherd_controller(
+        self,
+        anchor_id,
+        current_time,
+        timeout,
+        reference_density,
+        smoothing_length,
+        sph_acceleration_world,
+        dt,
+    ):
+
+        from .following_control import (
+            combine_following_and_sph_velocity,
+        )
+
+        # 1. 기존 Following 계산
+        following_velocity_local = (
+            self.update_following(
+                anchor_id=anchor_id,
+                current_time=current_time,
+                timeout=timeout,
+            )
+        )
+
+        # 2. 밀집 여부 판단 및 기존 SPH 보정 계산
+        sph_velocity_local = self.update_local_sph(
+            reference_density=reference_density,
+            smoothing_length=smoothing_length,
+            sph_acceleration_world=sph_acceleration_world,
+            dt=dt,
+        )
+
+        # 3. SHEPHERD가 아니거나
+        # 유효한 Following 대상이 없으면 정지
+        if (
+            self.role != "SHEPHERD"
+            or self.following_type not in ("DIRECT", "PARENT")
+        ):
+
+            self.shepherd_command_velocity_local.update(
+                0.0, 0.0
+            )
+
+            return self.shepherd_command_velocity_local
+
+        # 4. Following + Local SPH 최종 속도
+        self.shepherd_command_velocity_local = (
+            combine_following_and_sph_velocity(
+                following_velocity_local=(
+                    following_velocity_local
+                ),
+                sph_velocity_local=(
+                    sph_velocity_local
+                ),
+            )
+        )
+
+        # 5. 최종 속도 반환
+        return self.shepherd_command_velocity_local
 
 
 
@@ -11695,21 +11892,64 @@ def compute_initial_junction_soft_wall_force(
         + INITIAL_JUNCTION_SOFT_WALL_DAMPING * outward_speed
     )
 
+# =========================================================
+# Individual SPH Pressure
+# =========================================================
+
+def compute_individual_pressure(
+    density: float,
+    reference_density: float,
+    positive_only: bool = False,
+) -> float:
+
+    # 1. 기준 밀도 대비 현재 밀도 비율
+    ratio = density / max(
+        reference_density,
+        EPSILON,
+    )
+
+    # 2. 기존 SPH Pressure 수식
+    pressure = (
+        PRESSURE_GAIN
+        * density
+        * (
+            ratio**STIFFNESS_EXPONENT - 1.0
+        )
+    )
+
+    # 3. 양압만 사용하는 옵션
+    if positive_only:
+
+        pressure = max(
+            pressure,
+            0.0,
+        )
+
+    return pressure
+
 
 def compute_pressures(robots, reference_density):
+
     for robot in robots:
+
         if getattr(robot, "is_lidar_robot", False):
             robot.density_ratio = 1.0
             robot.pressure = 0.0
             continue
 
-        ratio = robot.density / max(reference_density, EPSILON)
-        robot.density_ratio = ratio
-        robot.pressure = (
-            PRESSURE_GAIN
-            * robot.density
-            * (ratio**STIFFNESS_EXPONENT - 1.0)
+        ratio = robot.density / max(
+            reference_density,
+            EPSILON,
         )
+
+        robot.density_ratio = ratio
+
+        robot.pressure = compute_individual_pressure(
+            density=robot.density,
+            reference_density=reference_density,
+            positive_only=False,
+        )
+
 
 
 def update_transfer_continuity_control(robots) -> None:
