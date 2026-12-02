@@ -80,6 +80,7 @@ def is_release_required(
     return (
         not information.is_valid
         or not information.visible_from_anchor
+        or not information.is_behind_anchor
         or not (1 <= information.hop <= max_hop)
     )
 
