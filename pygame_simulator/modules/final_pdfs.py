@@ -54,7 +54,38 @@ from pygame_simulator.modules.swarm_control import (
 from pygame_simulator.modules.utils import role_debug
 
 
+# =====================================================
+# Distributed Backtracking Controller
+# =====================================================
 
+from pygame_simulator.modules.robot_fsm import (
+    RobotMode,
+    RobotState,
+    BacktrackingPhase,
+)
+
+from pygame_simulator.modules.perception import (
+    build_individual_observation,
+    build_anchor_robot_observation,
+)
+
+from pygame_simulator.modules.communication import (
+    build_anchor_broadcast,
+    relay_broadcast_round,
+)
+
+from pygame_simulator.modules.backtracking_shepherd import (
+    compute_local_anchor_hops,
+)
+
+from pygame_simulator.modules.repositioning_control import (
+    evaluate_repositioning_status,
+    update_anchor_repositioning,
+)
+
+from pygame_simulator.modules.swarm_control import (
+    move_sph_by_axes,
+)
 
 
 
@@ -504,6 +535,117 @@ def update_local_recovery_from_simulated_reports(
                 print(f"[LocalSPHRecoveryResumed] robot={rid}")
 
 
+
+
+# =====================================================
+# Distributed Backtracking State Update
+# =====================================================
+
+def update_distributed_backtracking_states(
+    anchor,
+    swarm_robots,
+    phase,
+    session_id,
+    sequence,
+    max_hop,
+    current_time,
+    timeout,
+):
+
+    # 1. Anchor의 주변 로봇 상대 위치 관측
+    anchor_observation = build_anchor_robot_observation(
+        anchor=anchor,
+        robots=swarm_robots,
+        sensing_range=ANCHOR_ROBOT_SENSING_RANGE,
+    )
+
+    # 2. Anchor 기준 Multi-hop 계산
+    hops = compute_local_anchor_hops(
+        observation=anchor_observation,
+        comm_range=environment.COMM_RANGE,
+    )
+
+    # 3. Anchor Broadcast 메시지 생성
+    message = build_anchor_broadcast(
+        observation=anchor_observation,
+        hops=hops,
+        session_id=session_id,
+        sequence=sequence,
+        current_time=current_time,
+        mode=RobotMode.BACKTRACKING,
+        phase=phase,
+        max_hop=max_hop,
+    )
+
+    # 4. Anchor 메시지 Multi-hop 전달
+    # 모집 Hop과 Broadcast 전달 범위를 분리
+    for _ in range(len(swarm_robots)):
+
+        received_ids = relay_broadcast_round(
+            anchor=anchor,
+            robots=swarm_robots,
+            anchor_message=message,
+            comm_range=environment.COMM_RANGE,
+            current_time=current_time,
+            timeout=timeout,
+        )
+
+        # 새로운 메시지 수신자가 없으면 종료
+        if not received_ids:
+            break
+
+    # Individual sensing에서는 Anchor도 포함
+    all_robots = [anchor, *swarm_robots]
+
+    # 5. 각 로봇의 센싱 및 상태 전환
+    for robot in swarm_robots:
+
+        # 기존 Marker 및 고정 Guard 보호
+        if robot.role not in ("NORMAL", "SHEPHERD"):
+            continue
+
+        if getattr(robot, "role_frozen", False):
+            continue
+
+        previous_role = robot.role
+
+        # 자신의 Local Coordinate 기반 관측
+        robot.local_observation = (
+            build_individual_observation(
+                robot=robot,
+                robots=all_robots,
+                anchor=anchor,
+                sensing_range=ROBOT_SENSING_RANGE,
+            )
+        )
+
+        # 수신한 Broadcast 정보 갱신
+        robot.update_communication(
+            current_time=current_time,
+            timeout=timeout,
+        )
+
+        # 자신의 역할 결정
+        robot.update_state(
+            max_hop=max_hop
+        )
+
+        # 실제 역할이 변경된 경우만 로그 출력
+        if previous_role != robot.role:
+
+            print(
+                f"[DistributedRoleTransition] "
+                f"id={robot.robot_id} "
+                f"{previous_role}->{robot.role} "
+                f"hop={robot.anchor_hop} "
+                f"behind="
+                f"{robot.recruitment_info.is_behind_anchor}"
+            )
+
+    return anchor_observation
+
+
+
 def main() -> None:
 
 
@@ -718,8 +860,10 @@ def main() -> None:
     # Anchor의 현재 heading과 Physical DFS 탐색 state machine 및 이동 odometry를 관리한다.
     # =====================================================
 
-    # 초기 yaw로 시작하며 이후 선택된 Branch 방향에 따라 runtime으로 갱신
     anchor_yaw_deg = ANCHOR_YAW_DEG
+
+    # 기존 Anchor yaw와 개별 Robot heading 동기화
+    anchor.heading_deg = anchor_yaw_deg
 
     # 로봇별 최근 이동 벡터 기록
     robot_motion_history = defaultdict(
@@ -771,6 +915,40 @@ def main() -> None:
 
     # Dead-end가 일시적인 LiDAR 관측이 아닌지 확인하기 위한 연속 검출 횟수
     dead_end_stable_count = 0
+
+    # =====================================================
+    # Distributed Backtracking Runtime State
+    # =====================================================
+
+    # 새로운 Backtracking 진행 단계
+    distributed_backtracking_phase = None
+
+    # Backtracking 세션 및 Broadcast 메시지 관리
+    backtrack_session_id = 0
+    backtrack_broadcast_sequence = 0
+
+    # 초기 모집된 Shepherd ID
+    initial_backtracking_shepherd_ids: set[int] = set()
+
+    # 최대 Shepherd 모집 Hop
+    distributed_max_hop = BACKTRACK_FIXED_HOPS
+
+    # Broadcast 정보 유효시간
+    distributed_message_timeout = 0.5
+
+    # Repositioning 완료 판단 파라미터
+    repositioning_normal_approach_distance = (
+        3.0 * environment.ROBOT_RADIUS
+    )
+
+    repositioning_rear_clearance = (
+        2.0 * environment.ROBOT_RADIUS
+    )
+
+    # Repositioning 이동 속도
+    repositioning_forward_speed = (
+        ANCHOR_FORWARD_SPEED
+    )
 
 
     # Backtracking Shepherd formation에 필요한 corridor width와 탐색 종료 원인
@@ -956,6 +1134,11 @@ def main() -> None:
         # Pause 상태에서는 substep을 실행하지 않는다.
         # =====================================================
         for substep_index in range(0 if paused else 8):
+            # 물리적 충돌 처리를 위한 이동 전 위치 저장
+            substep_start_positions = {
+                robot.robot_id: robot.position.copy()
+                for robot in [anchor, *swarm_robots]
+            }
 
             # 이번 substep에서 Backtracking Shepherd가 NORMAL과 접촉하여 전달한 물리적 가속도를 저장
             backtrack_contact_accelerations: dict[int, pygame.Vector2] = {}
@@ -968,7 +1151,8 @@ def main() -> None:
 
             for robot in swarm_robots:
                 if (
-                    robot.role == "SHEPHERD"
+                    distributed_backtracking_phase is None
+                    and robot.role == "SHEPHERD"
                     and robot.shepherd_control_state == "ALIGNING"
                 ):
                     environment.integrate_shepherd_heading(
@@ -977,6 +1161,9 @@ def main() -> None:
                         SHEPHERD_MAX_TURN_RATE_DEG,
                         HEADING_ALIGN_TOLERANCE_DEG,
                     )
+
+            # 기존 Anchor yaw와 Robot heading 동기화
+            anchor.heading_deg = anchor_yaw_deg
 
             # 현재 Anchor 위치/방향에서 새로운 360° LiDAR scan 수행
             anchor_lidar.scan(anchor.position, anchor_yaw_deg)
@@ -988,7 +1175,8 @@ def main() -> None:
             # Dynamic Shepherd Role Switching
             # ==========================================
             if (
-                ENABLE_DYNAMIC_RECRUITMENT
+                distributed_backtracking_phase is None
+                and ENABLE_DYNAMIC_RECRUITMENT
                 and backtrack_roles_active
                 and active_branch_id is not None
                 and anchor_motion_mode not in (
@@ -1491,9 +1679,20 @@ def main() -> None:
                         for rid, history in robot_motion_history.items()
                     }
 
-                    anchor_motion_mode = "BACKTRACK_WAIT_SHEPHERD"
+                    # 새로운 Distributed Backtracking 시작
+                    backtrack_session_id += 1
+                    backtrack_broadcast_sequence = 0
+
+                    initial_backtracking_shepherd_ids.clear()
+
+                    distributed_backtracking_phase = (
+                        BacktrackingPhase.INITIAL_RECRUITMENT
+                    )
+
+                    anchor_motion_mode = "DISTRIBUTED_BACKTRACKING"
 
 
+                    
                     print(
                         "[BacktrackTrigger] "
                         f"reason=MARKER active_branch={active_branch_id} "
@@ -1525,8 +1724,17 @@ def main() -> None:
                                 for rid, history in robot_motion_history.items()
                             }
 
-                            anchor_motion_mode = "BACKTRACK_WAIT_SHEPHERD"
+                            # 새로운 Distributed Backtracking 시작
+                            backtrack_session_id += 1
+                            backtrack_broadcast_sequence = 0
 
+                            initial_backtracking_shepherd_ids.clear()
+
+                            distributed_backtracking_phase = (
+                                BacktrackingPhase.INITIAL_RECRUITMENT
+                            )
+
+                            anchor_motion_mode = "DISTRIBUTED_BACKTRACKING"
                             print(
                                 "[BacktrackTrigger] "
                                 f"reason=DEAD_END active_branch={active_branch_id} "
@@ -1575,6 +1783,191 @@ def main() -> None:
                         # 절대 위치 대신 실제 Anchor-local 이동량을 Branch exploration odometry에 누적
                         branch_explore_traveled += explore_delta.length()
 
+            # =================================================
+            # Distributed Backtracking
+            # =================================================
+
+            elif anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
+
+                # Anchor Heading 동기화
+                anchor.heading_deg = anchor_yaw_deg
+
+                # Broadcast sequence 갱신
+                backtrack_broadcast_sequence += 1
+
+                # 개별 로봇 센싱, 통신, 상태 전환
+                anchor_robot_observation = (
+                    update_distributed_backtracking_states(
+                        anchor=anchor,
+                        swarm_robots=swarm_robots,
+                        phase=distributed_backtracking_phase,
+                        session_id=backtrack_session_id,
+                        sequence=backtrack_broadcast_sequence,
+                        max_hop=distributed_max_hop,
+                        current_time=environment.simulation_time,
+                        timeout=distributed_message_timeout,
+                    )
+                )
+
+                # =============================================
+                # Phase 1. Initial Recruitment
+                # =============================================
+
+                if (
+                    distributed_backtracking_phase
+                    == BacktrackingPhase.INITIAL_RECRUITMENT
+                ):
+
+                    # 초기 Shepherd 모집 동안 Anchor 정지
+                    stop_anchor(anchor)
+
+                    # 실제 Shepherd로 전환된 로봇 확인
+                    initial_backtracking_shepherd_ids = {
+                        robot.robot_id
+                        for robot in swarm_robots
+                        if (
+                            robot.role == "SHEPHERD"
+                            and not getattr(
+                                robot,
+                                "role_frozen",
+                                False,
+                            )
+                            and robot.mode == RobotMode.BACKTRACKING
+                            and robot.phase
+                            == BacktrackingPhase.INITIAL_RECRUITMENT
+                        )
+                    }
+
+                    # Shepherd 모집 완료
+                    if initial_backtracking_shepherd_ids:
+
+                        print(
+                            "[DistributedInitialRecruitment] "
+                            f"count={len(initial_backtracking_shepherd_ids)} "
+                            f"ids={sorted(initial_backtracking_shepherd_ids)}"
+                        )
+
+                        # 복귀 방향으로 Heading 변경
+                        anchor_yaw_deg = normalize_angle(
+                            anchor_yaw_deg + 180.0
+                        )
+
+                        anchor.heading_deg = anchor_yaw_deg
+
+                        # Repositioning 단계로 전환
+                        distributed_backtracking_phase = (
+                            BacktrackingPhase.REPOSITIONING
+                        )
+
+                        print(
+                            "[DistributedPhase] "
+                            "INITIAL_RECRUITMENT -> REPOSITIONING"
+                        )
+
+                # =============================================
+                # Phase 2. Repositioning
+                # =============================================
+
+                elif (
+                    distributed_backtracking_phase
+                    == BacktrackingPhase.REPOSITIONING
+                ):
+
+                    # Anchor 재배치 이동 및 완료 여부 판단
+                    repositioning_status, repositioning_delta = (
+                        update_anchor_repositioning(
+                            anchor=anchor,
+                            observation=anchor_robot_observation,
+                            initial_shepherd_ids=(
+                                initial_backtracking_shepherd_ids
+                            ),
+                            normal_approach_distance=(
+                                repositioning_normal_approach_distance
+                            ),
+                            rear_clearance=(
+                                repositioning_rear_clearance
+                            ),
+                            forward_speed=(
+                                repositioning_forward_speed
+                            ),
+                            dt=substep_dt,
+                        )
+                    )
+
+                    # Repositioning 완료 시 Hop 재계산 단계로 전환
+                    if repositioning_status.completed:
+
+                        stop_anchor(anchor)
+
+                        distributed_backtracking_phase = (
+                            BacktrackingPhase.HOP_REINITIALIZATION
+                        )
+
+                        print(
+                            "[DistributedPhase] "
+                            "REPOSITIONING -> HOP_REINITIALIZATION"
+                        )
+                # =============================================
+                # Phase 3. Hop Reinitialization
+                # =============================================
+
+                elif (
+                    distributed_backtracking_phase
+                    == BacktrackingPhase.HOP_REINITIALIZATION
+                ):
+
+                    stop_anchor(anchor)
+
+                    # 현재 Anchor 기준 재선정된 Shepherd
+                    active_shepherd_ids = {
+                        robot.robot_id
+                        for robot in swarm_robots
+                        if (
+                            robot.role == "SHEPHERD"
+                            and not getattr(
+                                robot,
+                                "role_frozen",
+                                False,
+                            )
+                            and robot.mode == RobotMode.BACKTRACKING
+                            and robot.phase
+                            == BacktrackingPhase.HOP_REINITIALIZATION
+                        )
+                    }
+
+                    if active_shepherd_ids:
+
+                        print(
+                            "[DistributedHopReinitialization] "
+                            f"count={len(active_shepherd_ids)} "
+                            f"ids={sorted(active_shepherd_ids)}"
+                        )
+
+                        distributed_backtracking_phase = (
+                            BacktrackingPhase.ACTIVE_BACKTRACKING
+                        )
+
+                        print(
+                            "[DistributedPhase] "
+                            "HOP_REINITIALIZATION -> ACTIVE_BACKTRACKING"
+                        )
+
+                # =============================================
+                # Phase 4. Active Backtracking
+                # =============================================
+
+                elif (
+                    distributed_backtracking_phase
+                    == BacktrackingPhase.ACTIVE_BACKTRACKING
+                ):
+
+                    follow_corridor_locally(
+                        anchor=anchor,
+                        observation=observation,
+                        yaw_degrees=anchor_yaw_deg,
+                        dt=substep_dt,
+                        forward_speed=BACKTRACK_ANCHOR_FORWARD_SPEED,
+                    )
 
             # =================================================
             # 6-3. Backtracking Shepherd Formation
@@ -3214,6 +3607,121 @@ def main() -> None:
                     robot.observed_velocity.update(0.0, 0.0)
                     continue
 
+                # Distributed Backtracking 준비 단계의 Shepherd 정지
+                if (
+                    anchor_motion_mode == "DISTRIBUTED_BACKTRACKING"
+                    and robot.role == "SHEPHERD"
+                    and robot.mode == RobotMode.BACKTRACKING
+                    and distributed_backtracking_phase in (
+                        BacktrackingPhase.INITIAL_RECRUITMENT,
+                        BacktrackingPhase.REPOSITIONING,
+                        BacktrackingPhase.HOP_REINITIALIZATION,
+                    )
+                ):
+
+                    robot.previous_position.update(
+                        robot.position
+                    )
+
+                    robot.velocity.update(0.0, 0.0)
+                    robot.acceleration.update(0.0, 0.0)
+
+                    robot.filtered_acceleration.update(
+                        0.0, 0.0
+                    )
+
+                    robot.commanded_velocity.update(
+                        0.0, 0.0
+                    )
+
+                    robot.observed_velocity.update(
+                        0.0, 0.0
+                    )
+
+                    continue
+                # Distributed Active Backtracking Shepherd
+                if (
+                    anchor_motion_mode == "DISTRIBUTED_BACKTRACKING"
+                    and robot.role == "SHEPHERD"
+                    and robot.mode == RobotMode.BACKTRACKING
+                    and robot.phase
+                    == BacktrackingPhase.ACTIVE_BACKTRACKING
+                    and distributed_backtracking_phase
+                    == BacktrackingPhase.ACTIVE_BACKTRACKING
+                ):
+
+                    # 기존 SPH 가속도 저장
+                    sph_acceleration_world = (
+                        robot.acceleration.copy()
+                    )
+
+                    # Following + 밀집 시 Local SPH
+                    velocity_local = (
+                        robot.update_shepherd_controller(
+                            anchor_id=anchor.robot_id,
+                            current_time=(
+                                environment.simulation_time
+                            ),
+                            timeout=(
+                                distributed_message_timeout
+                            ),
+                            reference_density=(
+                                reference_density
+                            ),
+                            smoothing_length=(
+                                environment.SMOOTHING_LENGTH
+                            ),
+                            sph_acceleration_world=(
+                                sph_acceleration_world
+                            ),
+                            dt=substep_dt,
+                        )
+                    )
+
+                    # 물리 엔진 좌표계로 변환
+                    command_world = velocity_local.rotate(
+                        robot.heading_deg
+                    )
+
+                    old_position = robot.position.copy()
+
+                    robot.commanded_velocity.update(
+                        command_world
+                    )
+
+                    # 기존 이동 함수 재사용
+                    move_sph_by_axes(
+                        robot,
+                        command_world * substep_dt,
+                    )
+
+                    # 실제 이동 속도 계산
+                    realized_velocity = (
+                        robot.position - old_position
+                    ) / max(
+                        substep_dt,
+                        environment.EPSILON,
+                    )
+
+                    robot.velocity.update(
+                        realized_velocity
+                    )
+
+                    robot.observed_velocity.update(
+                        realized_velocity
+                    )
+
+                    robot.previous_position.update(
+                        old_position
+                    )
+
+                    # SPH 중복 적분 방지
+                    robot.acceleration.update(
+                        0.0, 0.0
+                    )
+
+                    continue
+
                 # FINAL_BASE_PUSH Shepherd는 별도 Final Push controller가 직접 이동시키므로 SPH 적분 제외
                 if anchor_motion_mode == "FINAL_BASE_PUSH" and robot.robot_id in final_push_ids:
                     robot.acceleration.update(0.0, 0.0)
@@ -3243,6 +3751,27 @@ def main() -> None:
                 # 7-5. 나머지 NORMAL 로봇은 SPH 가속도를 실제 속도와 위치에 적분
                 integrate_sph_only_robot(robot, substep_dt)
 
+                        # Distributed Backtracking 물리적 충돌 처리
+            
+            if anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
+
+                stalled, overlap_count, max_overlap = (
+                    commit_nonpenetrating_robot_motion(
+                        robots=swarm_robots,
+                        anchor=anchor,
+                        start_positions=substep_start_positions,
+                        dt=substep_dt,
+                    )
+                )
+
+                # 중첩 발생 여부 확인
+                if overlap_count > 0 and substep_index == 0:
+
+                    print(
+                        "[DistributedPhysicalOverlap] "
+                        f"count={overlap_count} "
+                        f"max_depth={max_overlap:.4f}"
+                    )
         
             # 7-6. Pressure Push to Flow Backtracking Transition
             # Pressure Push 이후 NORMAL들의 실제 observed velocity를 확인하여 충분한 로봇이 Junction 방향으로 역류하면 FLOW_BACKTRACK으로 전환한다.

@@ -211,6 +211,7 @@ def follow_corridor_locally(
     observation: LocalObservation,
     yaw_degrees: float,
     dt: float,
+    forward_speed: float = ANCHOR_FORWARD_SPEED,
 ) -> pygame.Vector2:
     """Move forward while centring from only local left/right LiDAR returns."""
 
@@ -230,7 +231,10 @@ def follow_corridor_locally(
     # 실제 이동 후 Anchor-local odometry를 반환
     return integrate_anchor_local_command(
         anchor,
-        pygame.Vector2(ANCHOR_FORWARD_SPEED, lateral_speed),
+        pygame.Vector2(
+            forward_speed,
+            lateral_speed,
+        ),
         yaw_degrees,
         dt,
     )
