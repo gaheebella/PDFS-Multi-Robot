@@ -1,8 +1,7 @@
 from __future__ import annotations
 from collections import defaultdict, deque
 
-
-import math 
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -642,7 +641,28 @@ def update_distributed_backtracking_states(
                 f"{robot.recruitment_info.is_behind_anchor}"
             )
 
+    # DEBUG: Shepherd 모집 수 확인
+    normal_count = sum(
+        robot.role == "NORMAL"
+        for robot in swarm_robots
+    )
+
+    shepherd_count = sum(
+        robot.role == "SHEPHERD"
+        and not getattr(robot, "role_frozen", False)
+        for robot in swarm_robots
+    )
+
+    print(
+        "[RecruitmentDebug] "
+        f"phase={phase} "
+        f"max_hop={max_hop} "
+        f"normal={normal_count} "
+        f"shepherd={shepherd_count}"
+    )
+
     return anchor_observation
+
 
 
 
@@ -1787,13 +1807,34 @@ def main() -> None:
             # Distributed Backtracking
             # =================================================
 
+            
             elif anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
 
                 # Anchor Heading 동기화
                 anchor.heading_deg = anchor_yaw_deg
 
+                # DEBUG: Anchor 중앙 이동 상태 확인
+                if substep_index == 0:
+
+                    left_range, right_range = (
+                        extract_lateral_wall_ranges(
+                            observation.lidar_scan
+                        )
+                    )
+
+                    print(
+                        "[AnchorCenteringDebug] "
+                        f"phase={distributed_backtracking_phase} "
+                        f"yaw={anchor_yaw_deg:.2f} "
+                        f"left={left_range:.4f} "
+                        f"right={right_range:.4f} "
+                        f"error={right_range - left_range:.4f} "
+                        f"speed={anchor.velocity.length():.4f}"
+                    )
+
                 # Broadcast sequence 갱신
                 backtrack_broadcast_sequence += 1
+
 
                 # 개별 로봇 센싱, 통신, 상태 전환
                 anchor_robot_observation = (
@@ -1873,26 +1914,55 @@ def main() -> None:
                     == BacktrackingPhase.REPOSITIONING
                 ):
 
+                    
                     # Anchor 재배치 이동 및 완료 여부 판단
-                    repositioning_status, repositioning_delta = (
-                        update_anchor_repositioning(
-                            anchor=anchor,
-                            observation=anchor_robot_observation,
-                            initial_shepherd_ids=(
-                                initial_backtracking_shepherd_ids
-                            ),
-                            normal_approach_distance=(
-                                repositioning_normal_approach_distance
-                            ),
-                            rear_clearance=(
-                                repositioning_rear_clearance
-                            ),
-                            forward_speed=(
-                                repositioning_forward_speed
-                            ),
-                            dt=substep_dt,
-                        )
+                    (
+                        repositioning_status,
+                        anchor_yaw_deg,
+                        repositioning_delta,
+                    ) = update_anchor_repositioning(
+                        anchor=anchor,
+                        observation=anchor_robot_observation,
+                        initial_shepherd_ids=(
+                            initial_backtracking_shepherd_ids
+                        ),
+                        normal_approach_distance=(
+                            repositioning_normal_approach_distance
+                        ),
+                        rear_clearance=(
+                            repositioning_rear_clearance
+                        ),
+                        forward_speed=(
+                            repositioning_forward_speed
+                        ),
+                        dt=substep_dt,
+                        corridor_observation=observation,
+                        yaw_degrees=anchor_yaw_deg,
                     )
+
+                    # 갱신된 Anchor Heading 동기화
+                    anchor.heading_deg = anchor_yaw_deg
+
+                    # Repositioning 진행 상태 확인
+                    if substep_index == 0:
+
+                        print(
+                            "[DistributedRepositioning] "
+                            f"all_observed="
+                            f"{repositioning_status.all_shepherds_observed} "
+                            f"passed="
+                            f"{repositioning_status.shepherds_passed} "
+                            f"normal_detected="
+                            f"{repositioning_status.normal_detected} "
+                            f"normal_distance="
+                            f"{repositioning_status.nearest_normal_distance:.3f} "
+                            f"required_distance="
+                            f"{repositioning_normal_approach_distance:.3f} "
+                            f"moved="
+                            f"{repositioning_delta.length():.4f} "
+                            f"completed="
+                            f"{repositioning_status.completed}"
+                        )
 
                     # Repositioning 완료 시 Hop 재계산 단계로 전환
                     if repositioning_status.completed:
@@ -3753,7 +3823,9 @@ def main() -> None:
 
                         # Distributed Backtracking 물리적 충돌 처리
             
-            if anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
+                        # Distributed Backtracking 물리적 충돌 처리
+            # Repositioning 디버깅을 위해 일시적으로 비활성화
+            if False and anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
 
                 stalled, overlap_count, max_overlap = (
                     commit_nonpenetrating_robot_motion(

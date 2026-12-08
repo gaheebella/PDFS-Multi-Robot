@@ -3,8 +3,12 @@ import math
 import pygame
 
 from .anchor_control import (
-    integrate_anchor_local_command,
+    move_anchor_through_free_gap,
     stop_anchor,
+)
+
+from .perception import (
+    find_branch_free_gap,
 )
 
 @dataclass
@@ -166,10 +170,6 @@ def is_repositioning_direction_clear(
 
 
 
-# =====================================================
-# Anchor Repositioning Movement
-# =====================================================
-
 def update_anchor_repositioning(
     anchor,
     observation,
@@ -178,6 +178,8 @@ def update_anchor_repositioning(
     rear_clearance,
     forward_speed,
     dt,
+    corridor_observation,
+    yaw_degrees,
 ):
 
     # 1. 현재 Repositioning 완료 여부 판단
@@ -193,21 +195,64 @@ def update_anchor_repositioning(
 
         stop_anchor(anchor)
 
-        return status, pygame.Vector2()
+        return (
+            status,
+            yaw_degrees,
+            pygame.Vector2(),
+        )
 
-    # 3. Anchor-local 전진 속도 생성
-    local_velocity = pygame.Vector2(
-        forward_speed,
-        0.0,
+    # 3. 현재 LiDAR scan 획득
+    scan = corridor_observation.lidar_scan
+
+    # 4. 기존 Anchor 알고리즘으로
+    #    이동 가능한 통로 방향 탐색
+    target_gap_angle = find_branch_free_gap(
+        scan
+    )
+    print(
+        "[RepositioningNavigation] "
+        f"yaw={yaw_degrees:.2f} "
+        f"target_gap={target_gap_angle}"
     )
 
-    # 4. 기존 Anchor 이동 함수 재사용
-    local_delta = integrate_anchor_local_command(
-        anchor=anchor,
-        local_velocity=local_velocity,
-        yaw_degrees=anchor.heading_deg,
-        dt=dt,
+    # 5. 이동 가능한 방향이 없으면 정지
+    if target_gap_angle is None:
+
+        stop_anchor(anchor)
+
+        return (
+            status,
+            yaw_degrees,
+            pygame.Vector2(),
+        )
+
+    # 6. 기존 Anchor 이동 알고리즘 재사용
+    #    Heading 갱신 및 전진
+    new_yaw, local_delta = (
+        move_anchor_through_free_gap(
+            anchor=anchor,
+            scan=scan,
+            yaw_degrees=yaw_degrees,
+            target_local_angle=target_gap_angle,
+            dt=dt,
+            max_forward_speed=forward_speed,
+        )
     )
 
-    # 5. 완료 판단 및 이동 결과 반환
-    return status, local_delta
+    # 7. Anchor의 개별 Heading 동기화
+    anchor.heading_deg = new_yaw
+
+    # 8. 완료 상태, 변경된 Heading,
+    #    실제 이동량 반환
+    return (
+        status,
+        new_yaw,
+        local_delta,
+    )
+    print(
+        "[RepositioningMovement] "
+        f"old_yaw={yaw_degrees:.2f} "
+        f"new_yaw={new_yaw:.2f} "
+        f"turn={new_yaw - yaw_degrees:.2f} "
+        f"moved={local_delta.length():.4f}"
+    )

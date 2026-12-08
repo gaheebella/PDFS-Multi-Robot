@@ -2460,6 +2460,23 @@ class Robot:
             dt=dt,
         )
 
+        # DEBUG: Shepherd Local SPH 작동 상태 확인
+        print(
+            "[ShepherdLocalSPHDebug] "
+            f"id={self.robot_id} "
+            f"phase={self.phase} "
+            f"hop={self.anchor_hop} "
+            f"following={self.following_type} "
+            f"parent={self.parent_id} "
+            f"valid={self.recruitment_info.is_valid} "
+            f"density={self.shepherd_local_density:.6f} "
+            f"ratio={self.shepherd_local_density_ratio:.3f} "
+            f"active={self.shepherd_pressure_active} "
+            f"sph_accel={sph_acceleration_world.length():.4f} "
+            f"following_vel={following_velocity_local.length():.4f} "
+            f"sph_vel={sph_velocity_local.length():.4f}"
+        )
+
         # 3. SHEPHERD가 아니거나
         # 유효한 Following 대상이 없으면 정지
         if (
