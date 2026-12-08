@@ -2780,10 +2780,12 @@ def commit_nonpenetrating_robot_motion(
             min_dist = robot.radius + other.radius
             if (candidate - other.position).length_squared() >= (min_dist - 1e-6)**2:
                 continue
-            # Never allow Shepherd/NORMAL to drag or relocate the Anchor.
-            if other is anchor or id(other) in fixed or id(other) in visiting:
-                visiting.remove(key)
-                return False
+            if (
+                    id(other) in fixed
+                    or id(other) in visiting
+                ):
+                    visiting.remove(key)
+                    return False
             if not attempt(other, step, visiting, changed):
                 visiting.remove(key)
                 return False

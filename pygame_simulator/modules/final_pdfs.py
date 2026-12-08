@@ -2026,18 +2026,55 @@ def main() -> None:
                 # Phase 4. Active Backtracking
                 # =============================================
 
+                
                 elif (
                     distributed_backtracking_phase
                     == BacktrackingPhase.ACTIVE_BACKTRACKING
                 ):
 
-                    follow_corridor_locally(
-                        anchor=anchor,
-                        observation=observation,
-                        yaw_degrees=anchor_yaw_deg,
-                        dt=substep_dt,
-                        forward_speed=BACKTRACK_ANCHOR_FORWARD_SPEED,
-                    )
+                    # 1. 현재 LiDAR 관측 정보
+                    scan = observation.lidar_scan
+
+                    # 2. 이동 가능한 Free Gap 방향 탐색
+                    target_gap_angle = find_branch_free_gap(scan)
+
+                    # 3. 이동 가능한 방향이 없으면 정지
+                    if target_gap_angle is None:
+
+                        stop_anchor(anchor)
+
+                    else:
+
+                        # 4. Free Gap 방향으로 회전 및 이동
+                        anchor_yaw_deg, local_delta = (
+                            move_anchor_through_free_gap(
+                                anchor=anchor,
+                                scan=scan,
+                                yaw_degrees=anchor_yaw_deg,
+                                target_local_angle=target_gap_angle,
+                                dt=substep_dt,
+                                max_forward_speed=(
+                                    BACKTRACK_ANCHOR_FORWARD_SPEED
+                                ),
+                            )
+                        )
+
+                        # 5. Anchor Heading 동기화
+                        anchor.heading_deg = anchor_yaw_deg
+
+                    # 6. 이동 방향 확인
+                    if substep_index == 0:
+                        print(
+                            "[BacktrackNavigation] "
+                            f"position=({anchor.position.x:.4f}, "
+                            f"{anchor.position.y:.4f}) "
+                            f"yaw={anchor_yaw_deg:.2f} "
+                            f"target_gap={target_gap_angle} "
+                            f"speed={anchor.velocity.length():.4f} "
+                            f"moved={local_delta.length() if target_gap_angle is not None else 0.0:.6f} "
+                            f"dt={substep_dt:.6f}"
+                        )
+
 
             # =================================================
             # 6-3. Backtracking Shepherd Formation
@@ -3772,6 +3809,37 @@ def main() -> None:
                         substep_dt,
                         environment.EPSILON,
                     )
+
+                    # Shepherd 실제 이동 상태 확인
+                    if substep_index == 0:
+
+                        requested_delta = command_world * substep_dt
+                        actual_delta = robot.position - old_position
+
+                        requested_distance = requested_delta.length()
+                        actual_distance = actual_delta.length()
+
+                        anchor_distance = (
+                            anchor.position - robot.position
+                        ).length()
+
+                        movement_ratio = (
+                            actual_distance / requested_distance
+                            if requested_distance > environment.EPSILON
+                            else 0.0
+                        )
+
+                        print(
+                            "[ShepherdMovementDebug] "
+                            f"id={robot.robot_id} "
+                            f"anchor_speed={anchor.velocity.length():.4f} "
+                            f"anchor_distance={anchor_distance:.4f} "
+                            f"command_speed={command_world.length():.4f} "
+                            f"actual_speed={realized_velocity.length():.4f} "
+                            f"requested_move={requested_distance:.6f} "
+                            f"actual_move={actual_distance:.6f} "
+                            f"movement_ratio={movement_ratio:.4f}"
+                        )
 
                     robot.velocity.update(
                         realized_velocity
