@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import math
+import struct
 
 from .robot_fsm import (
     RobotMode,
@@ -8,69 +10,160 @@ from .robot_fsm import (
 
 
 # =========================================================
-# Individual Robot Information
+# Legacy Individual Robot Information
 # =========================================================
 
 @dataclass(frozen=True)
 class RobotHopInformation:
+    """Compatibility type retained while receivers migrate to local messages."""
 
     robot_id: int
-
     hop: float
-
     visible_from_anchor: bool
-
     is_behind_anchor: bool
 
 
 # =========================================================
-# Anchor Broadcast Message
+# Fixed-size Broadcast Messages
 # =========================================================
 
 @dataclass(frozen=True)
 class AnchorBroadcastMessage:
+    """Anchor-wide task state; its payload does not scale with robot count."""
 
     session_id: int
-
     sequence: int
-
     timestamp: float
-
     mode: RobotMode
-
     phase: BacktrackingPhase
-
     max_hop: int
 
-    robot_information: tuple[RobotHopInformation, ...]
 
+@dataclass(frozen=True)
+class NeighborBroadcastMessage:
+    """A robot's fixed-size, locally computed distributed-state message."""
+
+    sender_id: int
+    session_id: int
+    sequence: int
+    timestamp: float
+    hop: float
+    anchor_relative_x: float
+    anchor_relative_y: float
+    anchor_relative_heading: float
+    pose_valid: bool
+
+
+# Network byte order makes the packet layout and size deterministic on every host.
+# uint32 sender/session/sequence + float64 timestamp + four float32 values + uint8 flag
+_NEIGHBOR_BROADCAST_FORMAT = "!IIIdffffB"
+NEIGHBOR_BROADCAST_SIZE = struct.calcsize(_NEIGHBOR_BROADCAST_FORMAT)
+
+
+def serialize_neighbor_broadcast(
+    message: NeighborBroadcastMessage,
+) -> bytes:
+    """Encode a NeighborBroadcastMessage into its 37-byte wire representation."""
+
+    return struct.pack(
+        _NEIGHBOR_BROADCAST_FORMAT,
+        message.sender_id,
+        message.session_id,
+        message.sequence,
+        message.timestamp,
+        message.hop,
+        message.anchor_relative_x,
+        message.anchor_relative_y,
+        message.anchor_relative_heading,
+        int(message.pose_valid),
+    )
+
+
+def deserialize_neighbor_broadcast(
+    payload: bytes,
+) -> NeighborBroadcastMessage:
+    """Decode exactly one fixed-size NeighborBroadcastMessage packet."""
+
+    if len(payload) != NEIGHBOR_BROADCAST_SIZE:
+        raise ValueError(
+            "invalid NeighborBroadcastMessage payload size: "
+            f"expected {NEIGHBOR_BROADCAST_SIZE}, got {len(payload)}"
+        )
+
+    (
+        sender_id,
+        session_id,
+        sequence,
+        timestamp,
+        hop,
+        anchor_relative_x,
+        anchor_relative_y,
+        anchor_relative_heading,
+        pose_valid,
+    ) = struct.unpack(_NEIGHBOR_BROADCAST_FORMAT, payload)
+
+    return NeighborBroadcastMessage(
+        sender_id=sender_id,
+        session_id=session_id,
+        sequence=sequence,
+        timestamp=timestamp,
+        hop=hop,
+        anchor_relative_x=anchor_relative_x,
+        anchor_relative_y=anchor_relative_y,
+        anchor_relative_heading=anchor_relative_heading,
+        pose_valid=bool(pose_valid),
+    )
 
 
 # =========================================================
-# Message Validation
+# Message Validation and Sequence
 # =========================================================
 
 def is_message_valid(
     message,
     current_time,
     timeout,
+    session_id=None,
+    sequence=None,
 ):
 
     if message is None:
-
         return False
 
-    # 메시지가 생성된 이후 경과 시간
-    elapsed_time = (
-        current_time - message.timestamp
-    )
+    if session_id is not None and message.session_id != session_id:
+        return False
 
-    return (
-        0.0 <= elapsed_time <= timeout
+    if sequence is not None and message.sequence != sequence:
+        return False
+
+    elapsed_time = current_time - message.timestamp
+    return 0.0 <= elapsed_time <= timeout
+
+
+def is_new_message(
+    incoming_message,
+    previous_message,
+):
+
+    if incoming_message is None:
+        return False
+
+    if previous_message is None:
+        return True
+
+    incoming_key = (
+        incoming_message.session_id,
+        incoming_message.sequence,
     )
+    previous_key = (
+        previous_message.session_id,
+        previous_message.sequence,
+    )
+    return incoming_key > previous_key
+
 
 # =========================================================
-# Individual Recruitment Information
+# Individual Recruitment and Neighbor State
 # =========================================================
 
 def get_own_recruitment_info(
@@ -79,100 +172,75 @@ def get_own_recruitment_info(
     current_time,
     timeout,
 ):
+    """Read locally advertised information; Anchor messages carry no robot list."""
 
-    # 1. 메시지 유효성 검사
-    if not is_message_valid(
+    if not isinstance(message, NeighborBroadcastMessage):
+        return RecruitmentInformation()
+
+    if message.sender_id != robot_id or not is_message_valid(
         message,
         current_time,
         timeout,
     ):
-
         return RecruitmentInformation()
 
-    # 2. 자신의 ID에 해당하는 정보 추출
-    for info in message.robot_information:
-
-        if info.robot_id != robot_id:
-
-            continue
-
-        return RecruitmentInformation(
-            hop=info.hop,
-            visible_from_anchor=(
-                info.visible_from_anchor
-            ),
-            is_behind_anchor=(
-                info.is_behind_anchor
-            ),
-            is_valid=True,
-        )
-
-    # 3. 자신의 정보가 없는 경우
-    return RecruitmentInformation()
+    return RecruitmentInformation(
+        hop=message.hop,
+        visible_from_anchor=False,
+        is_behind_anchor=False,
+        is_valid=(
+            message.pose_valid
+            and math.isfinite(message.hop)
+            and message.hop >= 1
+        ),
+    )
 
 
-# =========================================================
-# Message Validation
-# =========================================================
-
-def is_message_valid(
+def get_neighbor_hop_information(
     message,
     current_time,
     timeout,
+    session_id=None,
+    sequence=None,
 ):
+    """Return valid neighbor Hop values from fixed-size local broadcasts."""
 
-    if message is None:
+    if isinstance(message, NeighborBroadcastMessage):
+        candidates = (message,)
+    elif isinstance(message, dict):
+        candidates = message.values()
+    elif message is None or isinstance(message, AnchorBroadcastMessage):
+        candidates = ()
+    else:
+        candidates = message
 
-        return False
+    neighbor_hops = {}
+    for message in candidates:
+        if not isinstance(message, NeighborBroadcastMessage):
+            continue
+        if not is_message_valid(
+            message,
+            current_time,
+            timeout,
+            session_id,
+            sequence,
+        ):
+            continue
+        if not (1 <= message.hop < float("inf")):
+            continue
 
-    # 메시지가 생성된 이후 경과 시간
-    elapsed_time = (
-        current_time - message.timestamp
-    )
+        previous = neighbor_hops.get(message.sender_id)
+        if previous is None or message.hop < previous:
+            neighbor_hops[message.sender_id] = message.hop
 
-    return (
-        0.0 <= elapsed_time <= timeout
-    )
-
-
-# =========================================================
-# Message Sequence
-# =========================================================
-
-def is_new_message(
-        
-    incoming_message,
-    previous_message,
-):
-
-    if incoming_message is None:
-
-        return False
-
-    if previous_message is None:
-
-        return True
-
-    incoming_key = (
-        incoming_message.session_id,
-        incoming_message.sequence,
-    )
-
-    previous_key = (
-        previous_message.session_id,
-        previous_message.sequence,
-    )
-
-    return incoming_key > previous_key
-
+    return neighbor_hops
 
 
 # =========================================================
-# Anchor Broadcast Generation
+# Anchor Common Broadcast Generation
 # =========================================================
 
 def build_anchor_broadcast(
-        
     observation,
     hops,
     session_id,
@@ -182,35 +250,13 @@ def build_anchor_broadcast(
     phase,
     max_hop,
 ):
+    """Build the common Anchor packet.
 
-    robot_information = []
+    ``observation`` and ``hops`` remain accepted temporarily so existing callers
+    can migrate independently; neither is serialized into the packet.
+    """
 
-    # Anchor가 관측한 로봇 정보
-    for neighbor in observation.neighbors:
-
-        robot_id = neighbor.robot_id
-
-        # 현재 Anchor 기준 Hop
-        hop = hops.get(
-            robot_id,
-            float("inf"),
-        )
-
-        # Anchor 후방 여부 판단
-        is_behind_anchor = (
-            neighbor.relative_position.x < 0
-        )
-
-        robot_information.append(
-            RobotHopInformation(
-                robot_id=robot_id,
-                hop=hop,
-                visible_from_anchor=True,
-                is_behind_anchor=is_behind_anchor,
-            )
-        )
-
-    # 모든 로봇에 전달할 동일한 메시지 생성
+    del observation, hops
     return AnchorBroadcastMessage(
         session_id=session_id,
         sequence=sequence,
@@ -218,14 +264,37 @@ def build_anchor_broadcast(
         mode=mode,
         phase=phase,
         max_hop=max_hop,
-        robot_information=tuple(
-            robot_information
-        ),
+    )
+
+
+def build_neighbor_broadcast(
+    sender_id,
+    session_id,
+    sequence,
+    current_time,
+    hop,
+    anchor_relative_x,
+    anchor_relative_y,
+    anchor_relative_heading,
+    pose_valid,
+):
+    """Build one robot's fixed-size local-state packet."""
+
+    return NeighborBroadcastMessage(
+        sender_id=sender_id,
+        session_id=session_id,
+        sequence=sequence,
+        timestamp=current_time,
+        hop=hop,
+        anchor_relative_x=anchor_relative_x,
+        anchor_relative_y=anchor_relative_y,
+        anchor_relative_heading=anchor_relative_heading,
+        pose_valid=pose_valid,
     )
 
 
 # =========================================================
-# Multi-hop Broadcast Relay
+# Broadcast Relay
 # =========================================================
 
 def relay_broadcast_round(
@@ -236,114 +305,82 @@ def relay_broadcast_round(
     current_time,
     timeout,
 ):
+    """Relay the Anchor's common task message only."""
 
-    # 1. Anchor를 제외한 통신 참여 로봇
     participants = [
         robot for robot in robots
         if robot.robot_id != anchor.robot_id
     ]
-
-    # 2. 이번 Round 시작 시점의 메시지 상태 저장
     transmitters = []
 
-    # Anchor Broadcast
-    if is_message_valid(
-        anchor_message,
-        current_time,
-        timeout,
-    ):
+    if is_message_valid(anchor_message, current_time, timeout):
+        transmitters.append((anchor, anchor_message))
 
-        transmitters.append(
-            (anchor, anchor_message)
-        )
-
-    # 기존 메시지를 받은 로봇도 Relay 가능
     for robot in participants:
-
         message = robot.latest_anchor_message
+        if is_message_valid(message, current_time, timeout):
+            transmitters.append((robot, message))
 
-        if is_message_valid(
-            message,
-            current_time,
-            timeout,
-        ):
-
-            transmitters.append(
-                (robot, message)
-            )
-
-    # 3. 수신에 성공한 로봇 ID
     received_ids = set()
-
-    # 4. 각 로봇의 메시지 수신 처리
     for receiver in participants:
-
         newest_message = None
-
         for sender, message in transmitters:
-
-            # 자기 자신 제외
             if sender.robot_id == receiver.robot_id:
                 continue
-
-            # 통신 거리 계산
-            distance = (
-                sender.position - receiver.position
-            ).length()
-
-            # 통신 범위 밖이면 전달 불가
-            if distance > comm_range:
+            if (sender.position - receiver.position).length() > comm_range:
                 continue
-
-            # 수신 가능한 메시지 중 최신 메시지 선택
-            if is_new_message(
-                message,
-                newest_message,
-            ):
-
+            if is_new_message(message, newest_message):
                 newest_message = message
 
-        # 5. 수신 가능한 메시지가 없으면 제외
         if newest_message is None:
             continue
-
-        # 6. 각 로봇이 자신의 메시지 수신 함수 실행
-        accepted = receiver.receive_anchor_broadcast(
+        if receiver.receive_anchor_broadcast(
             newest_message,
             current_time,
             timeout,
-        )
-
-        if accepted:
-
+        ):
             received_ids.add(receiver.robot_id)
 
     return received_ids
 
 
-
-# =========================================================
-# Broadcast Hop Information
-# =========================================================
-
-def get_neighbor_hop_information(
-    message,
+def relay_neighbor_broadcast_round(
+    robots,
+    outgoing_messages,
+    comm_range,
     current_time,
     timeout,
+    session_id=None,
+    sequence=None,
 ):
+    """Deliver local broadcasts by range, separately from the Anchor relay.
 
-    # 메시지 유효성 검사
-    if not is_message_valid(
-        message,
-        current_time,
-        timeout,
-    ):
-        return {}
+    The return value maps receiver IDs to valid neighboring packets received in
+    this round. Robot instances own persistence and sequence replacement.
+    """
 
-    # ID별 Hop 정보 생성
-    return {
-        info.robot_id: info.hop
-        for info in message.robot_information
-        if info.visible_from_anchor
-        and 1 <= info.hop < float("inf")
-    }
+    transmitters = [
+        (robot, outgoing_messages.get(robot.robot_id))
+        for robot in robots
+    ]
+    deliveries = {}
+    for receiver in robots:
+        received = []
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id:
+                continue
+            if not isinstance(message, NeighborBroadcastMessage):
+                continue
+            if not is_message_valid(
+                message,
+                current_time,
+                timeout,
+                session_id,
+                sequence,
+            ):
+                continue
+            if (sender.position - receiver.position).length() <= comm_range:
+                received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
+
+    return deliveries

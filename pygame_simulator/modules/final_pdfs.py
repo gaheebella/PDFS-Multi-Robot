@@ -71,10 +71,7 @@ from pygame_simulator.modules.perception import (
 from pygame_simulator.modules.communication import (
     build_anchor_broadcast,
     relay_broadcast_round,
-)
-
-from pygame_simulator.modules.backtracking_shepherd import (
-    compute_local_anchor_hops,
+    relay_neighbor_broadcast_round,
 )
 
 from pygame_simulator.modules.repositioning_control import (
@@ -551,23 +548,18 @@ def update_distributed_backtracking_states(
     timeout,
 ):
 
-    # 1. Anchor의 주변 로봇 상대 위치 관측
+    # Anchor-local observation remains available for repositioning and
+    # diagnostics; it is not used to compute distributed recruitment Hops.
     anchor_observation = build_anchor_robot_observation(
         anchor=anchor,
         robots=swarm_robots,
         sensing_range=ANCHOR_ROBOT_SENSING_RANGE,
     )
 
-    # 2. Anchor 기준 Multi-hop 계산
-    hops = compute_local_anchor_hops(
-        observation=anchor_observation,
-        comm_range=environment.COMM_RANGE,
-    )
-
-    # 3. Anchor Broadcast 메시지 생성
+    # 1. Anchor broadcasts only the common task state.
     message = build_anchor_broadcast(
         observation=anchor_observation,
-        hops=hops,
+        hops={},
         session_id=session_id,
         sequence=sequence,
         current_time=current_time,
@@ -576,8 +568,7 @@ def update_distributed_backtracking_states(
         max_hop=max_hop,
     )
 
-    # 4. Anchor 메시지 Multi-hop 전달
-    # 모집 Hop과 Broadcast 전달 범위를 분리
+    # 2. Relay the common Anchor state independently from local Hop messages.
     for _ in range(len(swarm_robots)):
 
         received_ids = relay_broadcast_round(
@@ -593,22 +584,20 @@ def update_distributed_backtracking_states(
         if not received_ids:
             break
 
-    # Individual sensing에서는 Anchor도 포함
+    # 3. Individual sensing includes the Anchor.
     all_robots = [anchor, *swarm_robots]
 
-    # 5. 각 로봇의 센싱 및 상태 전환
-    for robot in swarm_robots:
-
-        # 기존 Marker 및 고정 Guard 보호
-        if robot.role not in ("NORMAL", "SHEPHERD"):
-            continue
-
-        if getattr(robot, "role_frozen", False):
-            continue
-
-        previous_role = robot.role
-
-        # 자신의 Local Coordinate 기반 관측
+    # Every role-switching participant senses locally and records whether it
+    # can directly communicate with the Anchor. Roles are not changed here.
+    participants = [
+        robot
+        for robot in swarm_robots
+        if (
+            robot.role in ("NORMAL", "SHEPHERD")
+            and not getattr(robot, "role_frozen", False)
+        )
+    ]
+    for robot in participants:
         robot.local_observation = (
             build_individual_observation(
                 robot=robot,
@@ -617,13 +606,98 @@ def update_distributed_backtracking_states(
                 sensing_range=ROBOT_SENSING_RANGE,
             )
         )
+        robot.anchor_directly_connected = (
+            (anchor.position - robot.position).length()
+            <= environment.COMM_RANGE
+        )
 
-        # 수신한 Broadcast 정보 갱신
+        # A new Anchor sequence must not inherit a prior Hop or pose estimate.
+        # Following state and physical state intentionally remain unchanged.
+        robot.neighbor_messages.clear()
+        robot.anchor_hop = float("inf")
+        robot.hop_parent_id = None
+        robot.anchor_relative_position = None
+        robot.anchor_relative_heading = None
+        robot.relative_pose_valid = False
+        robot.is_behind_anchor = False
+
+        # Direct links provide the initial one-hop state for this round.
         robot.update_communication(
             current_time=current_time,
             timeout=timeout,
+            session_id=session_id,
+            sequence=sequence,
         )
 
+    # 4. Synchronous local communication rounds propagate Hop information.
+    # A fresh per-round receive set permits state refinement within the same
+    # Anchor sequence without retaining an obsolete path from a prior round.
+    for _ in range(max(1, max_hop)):
+        outgoing_messages = {
+            robot.robot_id: robot.build_neighbor_broadcast(
+                current_time=current_time,
+                sequence=sequence,
+            )
+            for robot in participants
+        }
+        deliveries = relay_neighbor_broadcast_round(
+            robots=participants,
+            outgoing_messages=outgoing_messages,
+            comm_range=environment.COMM_RANGE,
+            current_time=current_time,
+            timeout=timeout,
+            session_id=session_id,
+            sequence=sequence,
+        )
+
+        for robot in participants:
+            robot.neighbor_messages.clear()
+            for neighbor_message in deliveries[robot.robot_id]:
+                robot.receive_neighbor_broadcast(
+                    neighbor_message,
+                    current_time=current_time,
+                    timeout=timeout,
+                )
+
+        # Apply the received snapshot only after every receiver has completed
+        # the round, avoiding list-order bias in Hop propagation.
+        for robot in participants:
+            robot.update_communication(
+                current_time=current_time,
+                timeout=timeout,
+                session_id=session_id,
+                sequence=sequence,
+            )
+
+    within_hop_robots = [
+        robot
+        for robot in participants
+        if 1 <= robot.anchor_hop <= max_hop
+    ]
+    valid_pose_robots = [
+        robot
+        for robot in within_hop_robots
+        if robot.relative_pose_valid
+    ]
+    invalid_pose_ids = [
+        robot.robot_id
+        for robot in within_hop_robots
+        if not robot.relative_pose_valid
+    ]
+    if sequence % 60 == 0:
+        print(
+            "[DistributedCalculationDebug] "
+            f"sequence={sequence} "
+            f"within_hop={len(within_hop_robots)} "
+            f"valid_pose={len(valid_pose_robots)} "
+            f"invalid_pose_ids={invalid_pose_ids}"
+        )
+
+    distributed_calculation_complete = True
+
+    # 5. Individual FSM updates protect fixed roles and use only local state.
+    for robot in participants:
+        previous_role = robot.role
         # 자신의 역할 결정
         robot.update_state(
             max_hop=max_hop
@@ -661,7 +735,7 @@ def update_distributed_backtracking_states(
         f"shepherd={shepherd_count}"
     )
 
-    return anchor_observation
+    return anchor_observation, distributed_calculation_complete
 
 
 
@@ -1837,7 +1911,10 @@ def main() -> None:
 
 
                 # 개별 로봇 센싱, 통신, 상태 전환
-                anchor_robot_observation = (
+                (
+                    anchor_robot_observation,
+                    distributed_calculation_complete,
+                ) = (
                     update_distributed_backtracking_states(
                         anchor=anchor,
                         swarm_robots=swarm_robots,
@@ -1880,7 +1957,10 @@ def main() -> None:
                     }
 
                     # Shepherd 모집 완료
-                    if initial_backtracking_shepherd_ids:
+                    if (
+                        initial_backtracking_shepherd_ids
+                        and distributed_calculation_complete
+                    ):
 
                         print(
                             "[DistributedInitialRecruitment] "
@@ -2005,7 +2085,10 @@ def main() -> None:
                         )
                     }
 
-                    if active_shepherd_ids:
+                    if (
+                        active_shepherd_ids
+                        and distributed_calculation_complete
+                    ):
 
                         print(
                             "[DistributedHopReinitialization] "

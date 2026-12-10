@@ -49,6 +49,11 @@ class RecruitmentInformation:
 
     visible_from_anchor: bool = False
 
+    # Anchor-relative pose may be measured directly or estimated through a
+    # valid local neighbor message. ``visible_from_anchor`` remains for
+    # compatibility with existing callers but is no longer a role criterion.
+    relative_pose_valid: bool = False
+
     is_behind_anchor: bool = False
 
     is_valid: bool = False
@@ -66,7 +71,7 @@ def is_recruitment_eligible(
 
     return (
         information.is_valid
-        and information.visible_from_anchor
+        and information.relative_pose_valid
         and information.is_behind_anchor
         and 1 <= information.hop <= max_hop
     )
@@ -79,7 +84,7 @@ def is_release_required(
 
     return (
         not information.is_valid
-        or not information.visible_from_anchor
+        or not information.relative_pose_valid
         or not information.is_behind_anchor
         or not (1 <= information.hop <= max_hop)
     )

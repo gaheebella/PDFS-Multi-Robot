@@ -189,6 +189,8 @@ class NeighborObservation:
 
     distance: float
 
+    relative_heading: float = 0.0
+
 
 @dataclass
 class IndividualObservation:
@@ -201,6 +203,8 @@ class IndividualObservation:
     anchor_relative_position: pygame.Vector2 | None
 
     neighbors: tuple[NeighborObservation, ...]
+
+    anchor_relative_heading: float | None = None
 
 
 # =========================================================
@@ -1045,6 +1049,7 @@ def build_individual_observation(
     # Anchor 관측 정보 초기화
     anchor_visible = False
     anchor_relative_position = None
+    anchor_relative_heading = None
 
     # 관측된 이웃 로봇 목록
     neighbors = []
@@ -1073,12 +1078,16 @@ def build_individual_observation(
                 robot.heading_deg,
             )
         )
+        relative_heading = normalize_angle(
+            other.heading_deg - robot.heading_deg
+        )
 
         # 6. Anchor인지 확인
         if other.robot_id == anchor.robot_id:
 
             anchor_visible = True
             anchor_relative_position = relative_position
+            anchor_relative_heading = relative_heading
 
         # 7. 일반 이웃 로봇 정보 저장
         else:
@@ -1088,6 +1097,7 @@ def build_individual_observation(
                     robot_id=other.robot_id,
                     relative_position=relative_position,
                     distance=distance,
+                    relative_heading=relative_heading,
                 )
             )
 
@@ -1097,6 +1107,7 @@ def build_individual_observation(
         anchor_visible=anchor_visible,
         anchor_relative_position=anchor_relative_position,
         neighbors=tuple(neighbors),
+        anchor_relative_heading=anchor_relative_heading,
     )
 
 # =========================================================

@@ -27,9 +27,10 @@ from .robot_fsm import (
 )
 
 from .communication import (
+    NeighborBroadcastMessage,
+    build_neighbor_broadcast,
     is_message_valid,
     is_new_message,
-    get_own_recruitment_info,
     get_neighbor_hop_information,
 )
 
@@ -1988,6 +1989,12 @@ class Robot:
         # 현재 추종 대상
         self.parent_id = None
 
+        # Anchor까지의 Hop 계산 경로와 실제 Following 대상을 분리한다.
+        self.hop_parent_id = None
+
+        # Main Loop가 현재 Anchor와 직접 통신 가능한지를 설정한다.
+        self.anchor_directly_connected = False
+
         # 자신의 국소 관측 정보
         self.local_observation = None
 
@@ -1996,6 +2003,15 @@ class Robot:
 
         # 최근 수신한 Anchor Broadcast
         self.latest_anchor_message = None
+
+        # 이웃이 직접 전파한 최신 distributed-state 메시지
+        self.neighbor_messages = {}
+
+        # 자신의 좌표계에서 추정한 Anchor 상대 자세
+        self.anchor_relative_position = None
+        self.anchor_relative_heading = None
+        self.relative_pose_valid = False
+        self.is_behind_anchor = False
 
         # Anchor가 전달한 최대 Hop
         self.max_anchor_hop = 0
@@ -2148,11 +2164,244 @@ class Robot:
 
         return True
 
+    # =====================================================
+    # Neighbor Distributed-state Reception
+    # =====================================================
 
+    def receive_neighbor_broadcast(
+        self,
+        message,
+        current_time,
+        timeout,
+    ):
 
-        # =====================================================
-    
-    
+        if not isinstance(message, NeighborBroadcastMessage):
+            return False
+
+        anchor_message = self.latest_anchor_message
+        if not is_message_valid(
+            anchor_message,
+            current_time,
+            timeout,
+        ):
+            return False
+
+        if not is_message_valid(
+            message,
+            current_time,
+            timeout,
+            session_id=anchor_message.session_id,
+            sequence=anchor_message.sequence,
+        ):
+            return False
+
+        previous = self.neighbor_messages.get(message.sender_id)
+        if not is_new_message(message, previous):
+            return False
+
+        self.neighbor_messages[message.sender_id] = message
+        return True
+
+    def _valid_neighbor_messages(
+        self,
+        current_time,
+        timeout,
+        session_id,
+    ):
+
+        anchor_message = self.latest_anchor_message
+        if anchor_message is None:
+            return ()
+
+        return tuple(
+            message
+            for message in self.neighbor_messages.values()
+            if is_message_valid(
+                message,
+                current_time,
+                timeout,
+                session_id=session_id,
+                sequence=anchor_message.sequence,
+            )
+        )
+
+    def update_distributed_hop(
+        self,
+        current_time,
+        timeout,
+        session_id,
+    ):
+
+        from .backtracking_shepherd import (
+            compute_individual_anchor_hop,
+        )
+
+        messages = self._valid_neighbor_messages(
+            current_time,
+            timeout,
+            session_id,
+        )
+        self.anchor_hop, self.hop_parent_id = compute_individual_anchor_hop(
+            messages,
+            anchor_directly_connected=self.anchor_directly_connected,
+        )
+
+    def update_relative_pose(
+        self,
+        current_time,
+        timeout,
+        session_id,
+    ):
+
+        from .relative_pose import (
+            compose_relative_pose,
+            is_behind_anchor,
+        )
+
+        self.anchor_relative_position = None
+        self.anchor_relative_heading = None
+        self.relative_pose_valid = False
+        self.is_behind_anchor = False
+
+        observation = self.local_observation
+        if observation is None:
+            return
+
+        # A direct measurement takes precedence over a relayed estimate.
+        if (
+            observation.anchor_visible
+            and observation.anchor_relative_position is not None
+            and observation.anchor_relative_heading is not None
+        ):
+            self.anchor_relative_position = (
+                observation.anchor_relative_position.copy()
+            )
+            self.anchor_relative_heading = (
+                observation.anchor_relative_heading
+            )
+        else:
+            neighbors_by_id = {
+                neighbor.robot_id: neighbor
+                for neighbor in observation.neighbors
+            }
+            pose_candidates = [
+                message
+                for message in self._valid_neighbor_messages(
+                    current_time,
+                    timeout,
+                    session_id,
+                )
+                if (
+                    message.pose_valid
+                    and message.sender_id in neighbors_by_id
+                    and message.hop < self.anchor_hop
+                )
+            ]
+            message = min(
+                pose_candidates,
+                key=lambda message: (
+                    message.hop,
+                    message.sender_id,
+                ),
+                default=None,
+            )
+            neighbor = (
+                neighbors_by_id.get(message.sender_id)
+                if message is not None
+                else None
+            )
+
+            if (
+                message is not None
+                and neighbor is not None
+                and message.pose_valid
+                and is_message_valid(
+                    message,
+                    current_time,
+                    timeout,
+                    session_id=session_id,
+                    sequence=self.latest_anchor_message.sequence,
+                )
+            ):
+                composed = compose_relative_pose(
+                    neighbor_relative_position=neighbor.relative_position,
+                    neighbor_relative_heading=neighbor.relative_heading,
+                    neighbor_anchor_position=pygame.Vector2(
+                        message.anchor_relative_x,
+                        message.anchor_relative_y,
+                    ),
+                    neighbor_anchor_heading=(
+                        message.anchor_relative_heading
+                    ),
+                )
+                if composed is not None:
+                    (
+                        self.anchor_relative_position,
+                        self.anchor_relative_heading,
+                    ) = composed
+
+        if (
+            self.anchor_relative_position is None
+            or self.anchor_relative_heading is None
+        ):
+            return
+
+        self.relative_pose_valid = True
+        self.is_behind_anchor = is_behind_anchor(
+            self.anchor_relative_position,
+            self.anchor_relative_heading,
+        )
+
+    def update_recruitment_info(
+        self,
+        anchor_message_valid,
+    ):
+
+        direct_anchor_visible = bool(
+            self.local_observation is not None
+            and self.local_observation.anchor_visible
+        )
+        self.recruitment_info = RecruitmentInformation(
+            hop=self.anchor_hop,
+            visible_from_anchor=direct_anchor_visible,
+            relative_pose_valid=self.relative_pose_valid,
+            is_behind_anchor=self.is_behind_anchor,
+            is_valid=(
+                anchor_message_valid
+                and self.relative_pose_valid
+                and 1 <= self.anchor_hop < float("inf")
+            ),
+        )
+
+    def build_neighbor_broadcast(
+        self,
+        current_time,
+        sequence,
+    ):
+
+        anchor_message = self.latest_anchor_message
+        if anchor_message is None:
+            return None
+        if anchor_message.sequence != sequence:
+            return None
+
+        position = self.anchor_relative_position or pygame.Vector2()
+        return build_neighbor_broadcast(
+            sender_id=self.robot_id,
+            session_id=anchor_message.session_id,
+            sequence=sequence,
+            current_time=current_time,
+            hop=self.anchor_hop,
+            anchor_relative_x=position.x,
+            anchor_relative_y=position.y,
+            anchor_relative_heading=(
+                self.anchor_relative_heading
+                if self.anchor_relative_heading is not None
+                else 0.0
+            ),
+            pose_valid=self.relative_pose_valid,
+        )
+
     # =====================================================
     # Individual Communication Update
     # =====================================================
@@ -2161,39 +2410,47 @@ class Robot:
         self,
         current_time,
         timeout,
+        session_id=None,
+        sequence=None,
     ):
 
         message = self.latest_anchor_message
 
-        # 자신의 모집 정보 갱신
-        self.recruitment_info = (
-            get_own_recruitment_info(
-                robot_id=self.robot_id,
-                message=message,
-                current_time=current_time,
-                timeout=timeout,
-            )
-        )
-
-        # 자신의 Anchor 기준 Hop 갱신
-        self.anchor_hop = (
-            self.recruitment_info.hop
-        )
-
-        # 메시지가 유효한 경우 작업 정보 갱신
-        if is_message_valid(
+        anchor_message_valid = is_message_valid(
             message,
             current_time,
             timeout,
-        ):
+            session_id=session_id,
+            sequence=sequence,
+        )
+
+        # Common Anchor state selects the active distributed-message session.
+        if anchor_message_valid:
 
             self.mode = message.mode
-
             self.phase = message.phase
+            self.max_anchor_hop = message.max_hop
 
-            self.max_anchor_hop = (
-                message.max_hop
+            self.update_distributed_hop(
+                current_time,
+                timeout,
+                message.session_id,
             )
+            self.update_relative_pose(
+                current_time,
+                timeout,
+                message.session_id,
+            )
+        else:
+            self.anchor_hop = float("inf")
+            self.hop_parent_id = None
+            self.parent_id = None
+            self.anchor_relative_position = None
+            self.anchor_relative_heading = None
+            self.relative_pose_valid = False
+            self.is_behind_anchor = False
+
+        self.update_recruitment_info(anchor_message_valid)
     # =====================================================
     # Individual FSM State Update
     # =====================================================
@@ -2256,6 +2513,7 @@ class Robot:
             or self.phase != BacktrackingPhase.ACTIVE_BACKTRACKING
             or self.local_observation is None
             or not self.recruitment_info.is_valid
+            or not self.recruitment_info.relative_pose_valid
         ):
 
             self.parent_id = None
@@ -2268,14 +2526,7 @@ class Robot:
 
             return self.following_velocity_local
 
-        # 3. Broadcast에서 이웃 Hop 정보 추출
-        neighbor_hops = get_neighbor_hop_information(
-            message=self.latest_anchor_message,
-            current_time=current_time,
-            timeout=timeout,
-        )
-
-        # 4. 만료된 Broadcast로 Following하지 않음
+        # 3. 만료된 Broadcast로 Following하지 않음
         if not is_message_valid(
             self.latest_anchor_message,
             current_time,
@@ -2287,6 +2538,20 @@ class Robot:
             self.following_type = "STOP"
 
             return self.following_velocity_local
+
+        # 4. 현재 session/sequence에서 수신한 이웃 Hop만 사용한다.
+        valid_messages = self._valid_neighbor_messages(
+            current_time=current_time,
+            timeout=timeout,
+            session_id=self.latest_anchor_message.session_id,
+        )
+        neighbor_hops = get_neighbor_hop_information(
+            message=valid_messages,
+            current_time=current_time,
+            timeout=timeout,
+            session_id=self.latest_anchor_message.session_id,
+            sequence=self.latest_anchor_message.sequence,
+        )
 
         # 5. 자신의 국소 정보로 Following 계산
         result = compute_shepherd_following(

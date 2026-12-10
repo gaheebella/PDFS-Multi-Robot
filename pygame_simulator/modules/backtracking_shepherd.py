@@ -2344,6 +2344,50 @@ def compute_local_anchor_hops(
     return hops
 
 
+# =========================================================
+# Distributed Individual Anchor Hop Calculation
+# =========================================================
+
+def compute_individual_anchor_hop(
+    valid_neighbor_messages,
+    anchor_directly_connected=False,
+):
+    """Compute one robot's Anchor hop from local, valid neighbor messages.
+
+    Direct sensing and direct communication are deliberately distinct: only a
+    direct communication link makes a robot one hop from the Anchor. Otherwise
+    the robot selects the lowest-hop valid neighbor, with sender ID as a stable
+    tie-breaker. Message validity, session matching, and timeout handling are
+    performed by the communication layer before this function is called.
+    """
+
+    if anchor_directly_connected:
+        return 1, None
+
+    candidates = [
+        message
+        for message in valid_neighbor_messages
+        if (
+            math.isfinite(message.hop)
+            and 1 <= message.hop
+            and message.hop == int(message.hop)
+        )
+    ]
+
+    if not candidates:
+        return float("inf"), None
+
+    parent = min(
+        candidates,
+        key=lambda message: (
+            message.hop,
+            message.sender_id,
+        ),
+    )
+
+    return parent.hop + 1, parent.sender_id
+
+
 
 def compute_dynamic_shepherd_role_changes(
     observation: LocalObservation,
