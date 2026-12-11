@@ -1228,11 +1228,6 @@ def main() -> None:
         # Pause 상태에서는 substep을 실행하지 않는다.
         # =====================================================
         for substep_index in range(0 if paused else 8):
-            # 물리적 충돌 처리를 위한 이동 전 위치 저장
-            substep_start_positions = {
-                robot.robot_id: robot.position.copy()
-                for robot in [anchor, *swarm_robots]
-            }
 
             # 이번 substep에서 Backtracking Shepherd가 NORMAL과 접촉하여 전달한 물리적 가속도를 저장
             backtrack_contact_accelerations: dict[int, pygame.Vector2] = {}
@@ -3972,29 +3967,6 @@ def main() -> None:
                 # 7-5. 나머지 NORMAL 로봇은 SPH 가속도를 실제 속도와 위치에 적분
                 integrate_sph_only_robot(robot, substep_dt)
 
-                        # Distributed Backtracking 물리적 충돌 처리
-            
-                        # Distributed Backtracking 물리적 충돌 처리
-            # Repositioning 디버깅을 위해 일시적으로 비활성화
-            if False and anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
-
-                stalled, overlap_count, max_overlap = (
-                    commit_nonpenetrating_robot_motion(
-                        robots=swarm_robots,
-                        anchor=anchor,
-                        start_positions=substep_start_positions,
-                        dt=substep_dt,
-                    )
-                )
-
-                # 중첩 발생 여부 확인
-                if overlap_count > 0 and substep_index == 0:
-
-                    print(
-                        "[DistributedPhysicalOverlap] "
-                        f"count={overlap_count} "
-                        f"max_depth={max_overlap:.4f}"
-                    )
         
             # 7-6. Pressure Push to Flow Backtracking Transition
             # Pressure Push 이후 NORMAL들의 실제 observed velocity를 확인하여 충분한 로봇이 Junction 방향으로 역류하면 FLOW_BACKTRACK으로 전환한다.
