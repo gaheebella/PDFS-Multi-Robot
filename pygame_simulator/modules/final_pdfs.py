@@ -1779,8 +1779,6 @@ def main() -> None:
                     )
 
                     anchor_motion_mode = "DISTRIBUTED_BACKTRACKING"
-
-
                     
                     print(
                         "[BacktrackTrigger] "
