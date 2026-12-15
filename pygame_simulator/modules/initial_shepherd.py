@@ -1,3 +1,34 @@
+# [CURRENT] Junction 중심에 등록된 Branch별 입구에 자연 유입된 NORMAL을
+# 선정하고 현재 위치에서 고정해 초기 Shepherd 경계를 형성한다. Physical DFS가
+# 선택하지 않은 입구에 군집이 유입되는 것을 억제하려는 방식이다. 선정 지표는
+# 투영된 빈틈에 대한 근사이며 모든 실제 로봇의 비관통·봉쇄를 보장하지 않는다.
+#
+# Main Loop 순서: Junction 검출·정지 확인 → 중심 추정 및 Branch 등록 → 각
+# substep SPH 이동 후 local 관측 → form_initial_junction_shepherd_boundaries().
+# Branch 목록 순서대로 미봉쇄 입구를 검사하고, 모든 Branch가 봉쇄되면 각
+# 그룹에서 Marker 1대를 선택해 UNVISITED 표시로 고정한다. 이후 Branch 역순으로
+# DFS 순서를 정하고 선택 Branch의 Shepherd만 NORMAL로 해제하며 Marker를 남긴다.
+# 기존 복귀 뒤 재봉쇄 분기도 있으나 현재 final_pdfs 호출은 이 함수의 필수
+# junction_message_received_ids 인자를 생략하므로 해당 호출에 도달하면 TypeError가
+# 발생한다. 도달 여부는 별도이며 이를 정상적인 재봉쇄로 단정하지 않는다.
+#
+# Branch의 entrance_a/b, midpoint, branch_axis, entrance_tangent는 perception의
+# register_outgoing_branches()에서 Anchor-local로 생성된다. center각 θ에서
+# axis=(cosθ,sinθ), tangent=(-sinθ,cosθ), midpoint=axis×(Junction 깊이/2),
+# 끝점=midpoint±tangent×(기준 통로 폭/2). 거리 단위는 시뮬레이터 거리다.
+# 실제 입구 관측 mouth 끝점과 등록 시 기준 폭으로 만든 entrance 끝점은 구별한다.
+# 이 파일은 목표 slot·행/열·slot 간격, 목표 위치 이동, settled/span/edge/internal
+# gap 또는 complete-row READY 지표를 계산하지 않는다. 중앙에서 현재 관측을 보고
+# 후보를 선별해 Robot 객체를 직접 변경하며, 개별 slot 선택이나 고정 크기 메시지로
+# 역할 명령을 전달하는 구현은 없다. broadcast 수신 ID 인자는 현재 판정에 미사용이다.
+#
+# 초기 Guard는 role=SHEPHERD, role_branch 및 role_frozen으로 Branch에 고정된다.
+# 분산 Backtracking Shepherd는 role 문자열은 같지만 별도 Robot FSM의 mode/phase,
+# Hop·상대 자세 조건으로 모집하며 고정 Guard는 분산 참여 목록에서 제외된다.
+# Marker는 이후 Branch 표시 역할이며 초기 Guard 중 선택되어 같은 위치에 고정된다.
+# [SHARED] freeze 함수는 Marker 생성에도 재사용된다. [UNVERIFIED]는 호출이
+# 확인되지 않은 보조 경로이며 Coverage 미실행만으로 Legacy를 뜻하지 않는다.
+
 from __future__ import annotations
 
 import math
@@ -25,6 +56,11 @@ from pygame_simulator.modules.utils import role_debug
 # Branch 입구 폭 안에 있으면서 입구보다 너무 뒤쪽에 있지 않으면 True를 반환한다.
 # 한 번 입구를 지나 Branch 안쪽으로 깊게 들어간 로봇도 계속 후보로 인정한다.
 # ① 입구 폭 안에 있는가(lateral) → ② 입구에 도달했거나 안쪽으로 들어갔는가(depth) → 둘 다 만족하면 Initial Shepherd 후보
+# [CURRENT] form_initial_junction_shepherd_boundaries()의 후보 필터. 입력은
+# Anchor-local 위치와 등록 Branch geometry, 반환은 입구 영역 포함 여부다.
+# offset=p-midpoint, depth=offset·axis, lateral=offset·tangent, 폭=|b-a|.
+# |lateral|<=폭/2+반경+측방 margin 및 depth>=-(반경+깊이 margin)을 요구한다.
+# 깊이에 상한은 없으므로 입구 단면 위에 실제로 모였는지까지 확인하지 않는다.
 def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) -> bool:
 
     # Branch 입구의 중심점
@@ -65,6 +101,9 @@ def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) ->
 # Anchor에서 로봇 방향으로 LiDAR를 쐈을 때, 벽을 만나기 전에 로봇이 있는가?”를 검사
 # 특정 로봇과 Anchor 사이에 벽이 없는지 확인하여 직접 LOS(Line of Sight)가 확보되는지 판단한다.
 # 로봇의 Anchor-relative 위치와 해당 방향의 LiDAR wall range만 사용하며 절대좌표는 사용하지 않는다.
+# [UNVERIFIED] 관측의 local 상대 위치로 bearing을 구해 가장 가까운 LiDAR ray
+# 벽 거리와 비교하고 distance<=wall_range+반경이면 True다. 이 파일의 현재 후보
+# 필터에서는 호출하지 않으며 저장소 Python 호출자와 Coverage 본문 실행은 미확인.
 def robot_has_direct_anchor_los(robot_id: int, observation: LocalObservation) -> bool:
 
     # observation에서 해당 robot의 Anchor-relative local 위치를 찾는다.
@@ -100,6 +139,9 @@ def robot_has_direct_anchor_los(robot_id: int, observation: LocalObservation) ->
 # Anchor가 Junction 확인 메시지(JUNCTION_CONFIRMED)를 broadcast했을 때,
 # Anchor의 직접 통신거리(COMM_RANGE) 안에 있는 NORMAL 로봇들의 ID를 반환한다.
 # 여기서는 통신거리만 검사하며, 실제 Shepherd 선정 시 필요한 LOS는 이후 별도로 검사한다.
+# [CURRENT] Main Loop가 Junction 확인 후 호출. 관측 목록 중 NORMAL이고 Anchor
+# 중심 거리 <=COMM_RANGE인 ID 집합을 계산한다. 실제 패킷 송수신·LOS 검사가
+# 아니라 중앙에서 수신 가능성을 모사하며, 이 결과는 현재 formation 조건에 쓰이지 않는다.
 def update_junction_broadcast_receivers(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -143,6 +185,11 @@ def update_junction_broadcast_receivers(
 # Hop 1 → Hop 2 → ... → INITIAL_SHEPHERD_HOPS까지 통신 영역을 확장한다.
 # 이렇게 연결된 로봇들을 해당 Branch의 Initial Shepherd 모집 영역으로 반환한다.
 # 모든 계산은 Anchor-relative local position을 사용하며 절대좌표는 사용하지 않는다.
+# [CURRENT] formation이 현재 후보 ID와 Anchor-local 관측·Branch를 전달한다.
+# 가장 깊은 depth를 seed Hop 0으로 고르고 동률이면 |lateral|이 작은 후보를 우선한다.
+# 이후 각 층의 후보와 거리<=COMM_RANGE인 미방문 후보를 최대 INITIAL_SHEPHERD_HOPS
+# 층까지 확장한다. 반환은 (전체 ID 집합, 층별 집합); 후보가 없으면 빈 집합이다.
+# 이는 중앙집중식 거리 그래프이며 Anchor Hop 0 기반 distributed broadcast와 다르다.
 def collect_initial_shepherd_hop_region(
     observation: LocalObservation,
     branch: dict,
@@ -254,6 +301,12 @@ def collect_initial_shepherd_hop_region(
 # Multi-hop으로 형성된 특정 Hop layer의 로봇들이 Branch 입구 전체 폭을 충분히 덮고 있는지 검사한다.
 # 해당 layer 로봇들의 lateral coverage를 합친 뒤 가장 큰 빈틈(max_gap)을 계산하고,
 # 그 빈틈이 로봇 직경 이하이면 해당 Hop layer가 입구를 충분히 덮었다고 판단한다.
+# [CURRENT] formation은 단일 층이 아니라 전체 cohort를 전달한다. 각 local 위치를
+# tangent에 투영한 중심 c=(p-midpoint)·tangent+폭/2에 대해 [c-r,c+r]을
+# [0,폭]으로 자른다. r=max(ROBOT_RADIUS,WALL_CONTACT_RADIUS). 정렬한 구간의
+# 양쪽 끝과 내부 빈틈 중 최대 max_gap<=2×ROBOT_RADIUS이면 True와 gap 반환.
+# 빈 집합은 (False,inf), 유효 구간이 없으면 (False,폭). gap은 거리 단위다.
+# 서로 다른 depth의 로봇도 같은 선에 투영하므로 실제 2차원 봉쇄를 보장하지 않는다.
 def shepherd_hop_layer_is_fully_covered(
     observation: LocalObservation,
     branch: dict,
@@ -380,6 +433,17 @@ def shepherd_hop_layer_is_fully_covered(
 # Hop 수는 고정되지만 각 Hop에 포함되는 로봇 수는 여러 대이며,
 # 입구가 물리적으로 봉쇄될 때까지 새로운 로봇의 유입과 coverage 검사를 반복한다.
 # =========================================================
+# [CURRENT] Main Loop 초기 formation에서 SPH 이동 후 호출한다. 관측·Robot 사전·
+# Branch 목록·상태·수신 ID 집합을 입력받아 각 미봉쇄 Branch를 목록 순서로 처리.
+# 후보는 Anchor 제외 현재 NORMAL이면서 입구 영역에 있는 로봇이다. 수신 ID와 LOS는
+# 실제 조건에 포함되지 않는다. 앞서 봉쇄한 Branch 로봇은 SHEPHERD로 바뀌므로
+# 다음 Branch의 NORMAL 후보에서 제외된다. 중앙에서 집단 전체를 선정한다.
+# required_hop_ready는 계산되지만 sealed에는 사용되지 않는다. 정확한 Branch READY는
+# cohort_covered, 즉 투영 최대 gap<=직경이다. 미충족이면 역할을 바꾸지 않고
+# 다음 호출에서 재평가한다. 충족 시 cohort 전체를 SHEPHERD로 바꿔 현재 world
+# 위치에 고정하고 initial_sealed=True; 전체 Branch가 sealed일 때만 True 반환.
+# 고정 전 NORMAL 이동은 Main Loop의 SPH 적분과 벽 검사에 의존하며 이 함수는
+# 슬롯 배치·개별 목표·이동 속도·로봇 간 충돌 검사를 수행하지 않는다.
 def form_initial_junction_shepherd_boundaries(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -490,6 +554,8 @@ def form_initial_junction_shepherd_boundaries(
             observation, branch, hop_region_ids
         )
 
+        # 계산한 required_hop_ready는 이 대입에 사용되지 않는다. 투영 gap 기준만
+        # 사용하므로 실제 공간에서 완전한 비관통 차단이 증명되는 것은 아니다.
         # 현재 구현의 최종 봉쇄 조건은 전체 cohort의 physical coverage
         sealed = cohort_covered
 
@@ -555,6 +621,9 @@ def form_initial_junction_shepherd_boundaries(
 # “이 로봇은 이제 이 Branch의 Initial Shepherd야”라고 역할만 바꾸는 함수 (SHEPHERD 역할만 주고 계속 SPH로 움직이게 하는 것)
 # Junction 입구 형성 중 선택된 로봇을 임시 SHEPHERD로 전환한다.
 # 아직 입구가 완성되지 않았으므로 고정하지 않고 SPH에 따라 계속 이동한다.
+# [CURRENT] formation이 봉쇄 판정 후 호출. Robot.role과 role_branch를 설정하고
+# freeze를 해제한다. 같은 호출 안에서 이어 freeze_role_robot()이 호출되므로
+# 이 경로에는 목표 slot까지 이동하는 중간 Shepherd 단계가 없다. 반환값은 None.
 def assign_initial_shepherd_role(
     robot: environment.Robot,
     branch_id: str,
@@ -575,6 +644,9 @@ def assign_initial_shepherd_role(
 # Role Robot Freeze
 # “이 로봇에게 역할을 부여한 다음, 지금 서 있는 바로 그 자리에 고정해라”
 # 로봇에 지정된 역할과 Branch를 부여하고, 현재 물리적 위치에서 완전히 정지·고정한다.
+# [SHARED] formation 및 dfs_logic의 Marker 생성에서 호출한다. 현재 world 위치를
+# role_frozen_position으로 복사하고 역할·Branch 및 속도/가속도를 설정·초기화한다.
+# Main Loop의 role_frozen 분기가 이후 위치를 유지한다. 반환값은 None이다.
 def freeze_role_robot(
     robot: environment.Robot,
     role: str,

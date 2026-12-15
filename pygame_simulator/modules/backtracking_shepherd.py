@@ -1,3 +1,21 @@
+# 이 모듈에는 개별 분산 Hop 계산, 역할 해제 공통 기능과 기존 Shepherd
+# 모집·명령·물리 Push·복귀 판정 코드가 함께 있다. [CURRENT]는 확인된 현재
+# 분산 경로, [SHARED]는 다른 단계에서도 재사용되는 기능을 뜻한다.
+# [UNVERIFIED]는 기존 방식의 호출 분기가 남아 있으나 현 실행에서의 도달성을
+# 확정하지 못했거나 호출자를 찾지 못한 경우다. [LEGACY]는 현재 실행 경로에서
+# 제외된 것이 확인된 이전 구현에만 사용한다. 실험의 미실행은 그 증거가 아니다.
+#
+# 현재 분산 경로: final_pdfs의 동기식 통신 round → Robot.update_communication()
+# → update_distributed_hop() → compute_individual_anchor_hop(). 이어서 Robot이
+# 이웃 메시지로 상대 자세를 추정하고 모집 정보를 구성해 robot_fsm에 전달한다.
+# Following Parent는 following_control이 관측 및 Hop으로 별도 선택한다.
+# 과거 방식의 Anchor 중심 관측·BFS, FORM/PUSH 명령 relay와는 다른 경로다.
+# release 함수들은 분산 FSM의 동적 역할 변경과는 별개로 Branch 개방 및
+# 최종 복귀 등의 단계에서도 사용된다. 나머지 Main Loop의 기존 motion mode
+# 호출 분기는 존재하므로 그 분기의 도달 여부를 별도로 확인해야 한다.
+# 의존성: environment의 로봇·물리, config의 임계값, geometry 좌표 변환,
+# perception 관측, swarm_control의 SPH/이동을 사용한다.
+
 from __future__ import annotations
 
 import math
@@ -59,6 +77,9 @@ from pygame_simulator.modules.utils import role_debug
 # Anchor 자신과 NORMAL이 아닌 로봇은 제외하고, Anchor-local 좌표 기준 진행방향 뒤쪽(x < 0)에 있으면서, Anchor와의 거리가 COMM_RANGE 이내인 로봇만 선택한다.
 # 즉, multi-hop이 아니라 Anchor와 직접 1-hop communication 가능한
 # 후방 NORMAL 로봇들의 ID를 반환한다.
+# [UNVERIFIED] 기존 직접 통신 후방 후보 탐색. observation과 ID별 Robot을
+# 받아 조건에 맞는 NORMAL ID 목록 반환; find_dynamic_recruitment_candidates가
+# 호출하지만 그 호출자의 현재 경로는 확인되지 않았다.
 def get_anchor_nearby_backtracking_normals(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -121,6 +142,8 @@ def get_anchor_nearby_backtracking_normals(
 #
 # 모든 위치 판단은 Anchor-relative local position을 사용한다.
 # =========================================================
+# [UNVERIFIED] 기존 seed 기반 모집: 후방(x < -반경), 직접 통신 범위 NORMAL 중
+# (거리, ID) 최솟값을 선택해 ID 또는 None 반환. 저장소 내 호출 지점 미확인.
 def find_backtracking_seed(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -178,6 +201,9 @@ def find_backtracking_seed(
 # 흐름:
 # Hop 0 seed → 뒤쪽 NORMAL 후보 추출 → Hop 1 모집 → Hop 2 모집 → 전체 cohort 반환
 # =========================================================
+# [UNVERIFIED] seed ID를 Hop 0으로 하는 기존 후방 NORMAL 2-hop 모집. 관측과
+# Robot 사전에서 통신거리 BFS 유사 확장 후 (전체 ID, 층별 집합)을 반환한다.
+# 현재 Anchor-rooted 개별 분산 Hop 경로의 호출 지점은 확인되지 않았다.
 def collect_backtracking_seed_one_two_hop(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -286,6 +312,8 @@ def collect_backtracking_seed_one_two_hop(
 # Backtracking을 시작하기에 Anchor 주변 crowd의 로봇 수가 충분한지 판단하는 최소 개수 기준이다.
 # 위치 정보는 사용하지 않고 corridor_width와 robot/formation 크기 파라미터만 사용한다.
 # =========================================================
+# [UNVERIFIED] 기존 adaptive 모집의 기준 수: max(2, ceil(폭/간격)+1),
+# 간격=max(직경, 설정 간격). collect_backtracking_anchor_adaptive_hop이 호출한다.
 def required_backtracking_crowd_count(corridor_width: float) -> int:
 
     # Backtracking crowd에서 로봇 사이에 필요한 기준 간격
@@ -307,6 +335,8 @@ def required_backtracking_crowd_count(corridor_width: float) -> int:
 # Hop 0~2로 모집된 cohort에서 seed를 반드시 포함하고,
 # seed와 가까운 순서로 required_count만큼 최종 Backtracking Shepherd를 선택한다.
 # =========================================================
+# [UNVERIFIED] 기존 seed cohort에서 seed와 가까운 순서로 최대 required_count
+# ID를 반환한다. 입력은 관측·후보·seed·개수이며 저장소 내 호출 지점 미확인.
 def select_backtracking_formation_cohort(
     observation: LocalObservation,
     cohort_ids: set[int],
@@ -355,10 +385,14 @@ def select_backtracking_formation_cohort(
 
 
 
+# [UNVERIFIED] 기존 heading/명령 relay의 공통 보조: 도 단위 각도를
+# [-180,180)으로 반환. 기존 분기 호출은 있으나 현재 도달성은 미확인.
 def wrap_heading_deg(angle_deg: float) -> float:
     return (angle_deg + 180.0) % 360.0 - 180.0
 
 
+# [UNVERIFIED] 목표 heading - 현재 heading을 정규화해 회전각(도)을 반환한다.
+# final_pdfs의 기존 heading alignment 세션에서 호출한다.
 def calculate_shepherd_turn_deg(
     target_heading_deg: float,
     current_heading_deg: float,
@@ -371,6 +405,9 @@ def calculate_shepherd_turn_deg(
 
 
 
+# [UNVERIFIED] 기존 heading alignment: 관측 위치와 COMM_RANGE로 Anchor-rooted
+# BFS 도달성을 모사해 target SHEPHERD의 heading 보고 dict를 반환한다.
+# final_pdfs alignment 및 motion report에서 호출; 패킷 지연은 모사하지 않는다.
 def relay_shepherd_heading_reports(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -409,6 +446,8 @@ def relay_shepherd_heading_reports(
     return reports
 
 
+# [UNVERIFIED] 기존 recovery가 호출하는 모의 telemetry. 도달 가능한 대상의
+# heading 보고를 필터로 상태·속도·밀도 등의 ID별 dict를 반환한다.
 def relay_shepherd_motion_reports(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -445,6 +484,10 @@ def relay_shepherd_motion_reports(
 # Hop 0 seed에서 시작하여 선택된 Shepherd formation 내부의 COMM_RANGE 연결을 따라
 # FORM / PUSH / RELEASE 명령을 multi-hop으로 전달하고, 수신한 로봇에 해당 상태를 적용한다.
 # =========================================================
+# [UNVERIFIED] 기존 FORM/PUSH/RELEASE 및 heading 등 명령 relay. 관측 위치로
+# Anchor-rooted 통신 BFS 후 formation 대상에 명령을 적용하고 수신 ID 집합을
+# 반환한다. final_pdfs의 기존 motion mode 및 formation/dynamic 함수에서 호출.
+# 현재 분산 FSM의 공통 Anchor/Neighbor broadcast와는 별도 구현이다.
 def relay_backtracking_shepherd_command(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -787,6 +830,8 @@ def relay_backtracking_shepherd_command(
 # Backtracking에 사용할 Shepherd 로봇 전체에게 FORM 명령이 전달됐는지 확인하고, 
 # 모두 받았을 때만 formation 시작을 승인
 # =========================================================
+# [UNVERIFIED] 기존 formation 시작: 유효 종료 이벤트를 요구하고 FORM relay가
+# formation 전원에게 도달하면 True. final_pdfs BACKTRACK_WAIT_SHEPHERD에서 호출.
 def start_backtracking_shepherd_formation(
     observation: LocalObservation,
     formation_ids: set[int],
@@ -845,6 +890,8 @@ def start_backtracking_shepherd_formation(
 # PUSH 중인 Shepherd가 다음 한 step을 return direction으로 이동할 때
 # 벽에 충돌할 로봇을 실제 이동 전에 검사한다.
 # =========================================================
+# [UNVERIFIED] 기존 PUSH의 벽 검사: 속도×dt를 return yaw로 변환한 다음 위치가
+# walkable이 아닌 PUSH Shepherd ID 집합을 반환한다. detach 및 기존 mode가 호출.
 def backtracking_forward_wall_blockers(
     shepherd_ids: list[int],
     robots_by_id: dict[int, environment.Robot],
@@ -889,6 +936,9 @@ def backtracking_forward_wall_blockers(
 # LEFT 또는 RIGHT로 같은 거리만큼 이동시켜 topology를 유지한 채 벽에서 분리한다.
 # detach 방향은 episode 시작 시 한 번 선택하고 PUSH가 가능해질 때까지 유지한다.
 # =========================================================
+# [UNVERIFIED] 기존 rigid wall detach: forward blocker 및 LiDAR 양옆 여유를
+# 사용해 잠근 횡방향으로 그룹을 이동하고 (완료, 차단 ID, 방향)을 반환한다.
+# final_pdfs 기존 detach 단계에서 호출하며 개별 분산 Following은 사용하지 않는다.
 def detach_backtracking_shepherd_group_step(
     observation: LocalObservation,
     shepherd_ids: list[int],
@@ -1026,6 +1076,8 @@ def detach_backtracking_shepherd_group_step(
 # Backtracking Shepherd formation 전체를 Junction return direction으로 함께 이동시키고,
 # 접촉한 NORMAL에 물리적 PUSH를 전달하여 reverse flow를 유도한다.
 # =========================================================
+# [UNVERIFIED] 기존 RIGID PUSH: 대상·복귀 yaw·dt로 그룹 이동과 NORMAL 접촉
+# 가속도를 계산해 ID별 벡터 dict를 반환한다. 저장소 Python 호출 지점 미확인.
 def update_pressure_push(
     observation: LocalObservation,
     shepherd_ids: list[int],
@@ -1215,6 +1267,8 @@ def update_pressure_push(
 # 남아 있는 swarm을 최종적으로 Base 쪽으로 밀어낸다.
 
 
+# [UNVERIFIED] 기존 개별 PUSH 보조: Shepherd ID와 Robot 사전으로 반경 h 내
+# spiky kernel 기여를 합산한 ID별 밀도 dict를 반환한다. update_individual이 호출.
 def compute_shepherd_local_densities(
     shepherd_ids,
     robots_by_id,
@@ -1254,6 +1308,8 @@ def compute_shepherd_local_densities(
 # Shepherd SPH: 동일한 상호작용 반경을 밀도/압력 계산에 사용
 # NORMAL의 smoothing length는 변경하지 않음
 # =========================================================
+# [UNVERIFIED] 기존 Shepherd SPH 지지 반경: min(일반 smoothing length,
+# 설정 비율×max(직경, 대형 간격)). 밀도·압력·개별 PUSH 계산에서 사용한다.
 def shepherd_sph_h() -> float:
     spacing = max(
         2.0 * environment.ROBOT_RADIUS,
@@ -1268,6 +1324,8 @@ def shepherd_sph_h() -> float:
 # =========================================================
 # 기존 Shepherd 전용 압력 계산 (공통 SPH 재사용 이후 호출되지 않음)
 # =========================================================
+# [UNVERIFIED] 이전 Shepherd 전용 압력 가속도 계산. ID·밀도·기준 밀도에서
+# 압력과 이웃 간 힘을 계산한다. 저장소 Python 호출 지점은 확인되지 않았다.
 def compute_shepherd_pressure_accelerations(
     shepherd_ids,
     robots_by_id,
@@ -1359,6 +1417,9 @@ def compute_shepherd_pressure_accelerations(
 
 
 
+# [UNVERIFIED] 기존 개별 PUSH: 대상 ID, Robot 사전, 복귀 yaw, dt로 밀도와
+# 간격 보정을 계산하고 벽/로봇 검사 하에 움직인다. 접촉 가속도 dict, 이동 수,
+# 차단 수를 반환한다. final_pdfs의 기존 PUSH·복귀 mode에 호출이 남아 있다.
 def update_individual_shepherd_push(
     shepherd_ids: list[int],
     robots_by_id: dict[int, environment.Robot],
@@ -1772,6 +1833,9 @@ def update_individual_shepherd_push(
     return contacts, moved, blocked
 
 
+# [UNVERIFIED] FINAL_BASE_PUSH 분기에서 호출: 대상 SHEPHERD를 기준 yaw의
+# local -x로 0.35×안전 최대속도만큼 이동시키며 다음 위치 벽 검사를 한다.
+# 반환값은 없다. 현재 실험 미실행이 향후 Base 복귀 경로의 삭제 근거는 아니다.
 def update_final_base_push(
     final_push_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
@@ -1814,6 +1878,9 @@ def update_final_base_push(
 # Shepherd의 물리적 Pressure Push로 인해 앞쪽 NORMAL swarm에
 # 실제 Junction 방향 reverse flow가 형성되었는지 observed velocity로 판정한다.
 # NORMAL에 별도의 backtracking/goal motion을 부여하지 않는다.
+# [UNVERIFIED] 기존 PRESSURE_PUSH의 흐름 평가: 관측 속도와 Shepherd 위치,
+# 통로 폭으로 NORMAL 역류 비율·속도를 측정해 완료 여부와 통계를 반환한다.
+# 별도의 목표 힘을 NORMAL에 부여하지 않는다. Main Loop의 해당 분기에서 호출.
 def evaluate_normal_reverse_flow(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -1917,6 +1984,8 @@ def evaluate_normal_reverse_flow(
 # Backtracking Shepherd - Prepare Pressure Push
 # 이미 형성이 끝난 Backtracking Shepherd 전체에게 PUSH 명령을 relay하고, 
 # 모두 PUSH 명령을 받은 경우에만 Pressure Push를 시작하도록 허용하는 함수
+# [UNVERIFIED] 기존 PUSH 준비: chain 전체에 PUSH relay 후 역할·mode·제어
+# 상태까지 확인하여 bool 반환. 저장소 Python 호출 지점은 확인되지 않았다.
 def prepare_backtracking_shepherd_push(
     observation: LocalObservation,
     chain_order: list[int],
@@ -1972,6 +2041,11 @@ def prepare_backtracking_shepherd_push(
 # Shepherd - Release to Normal
 # 역할을 마친 Shepherd를 NORMAL로 복귀시키고,
 # 기존 Shepherd 역할 및 motion state를 모두 초기화한다.
+# [SHARED] Robot을 NORMAL로 전환하고 기존 Shepherd·고정·운동 상태를 초기화;
+# 반환값은 None이다. release_shepherd_group, 기존 명령/timeout, corridor trim,
+# final_pdfs의 최종 Marker/Shepherd 해제에서 호출한다. FSM의 동적 해제는
+# Robot.update_state()에서 역할을 바꾸고 Parent를 지우며 이 함수를 호출하지
+# 않으므로 여기의 전체 상태·속도 초기화와 동일하지 않다.
 def release_robot_to_normal(
     robot: environment.Robot,
 ) -> None:
@@ -2022,6 +2096,9 @@ def release_robot_to_normal(
 # Shepherd Group - Release to Normal
 # 지정된 Shepherd 그룹 전체를 NORMAL로 복귀시키고,
 # Shepherd 동작을 제거하여 이후 다시 SPH에 따라 움직이도록 한다.
+# [SHARED] ID 집합과 Robot 사전에서 실제 SHEPHERD인 대상만 개별 해제한다.
+# dfs_logic.open_selected_branch() 및 final_pdfs의 FINALIZE_BRANCH_RETURN에서
+# 호출한다. 개별 FSM의 매 갱신 동적 해제와 달리 지정 집합에 일괄 적용한다.
 def release_shepherd_group(
     robot_ids: set[int],
     robots_by_id: dict[int, environment.Robot],
@@ -2032,6 +2109,10 @@ def release_shepherd_group(
             release_robot_to_normal(robot)
 
 
+# [UNVERIFIED] Branch 입구 기준 축·횡축 투영으로 내부 잔류 NORMAL과 지정
+# Backtracking ID를 계산해 (완료, NORMAL 목록, 대상 목록)을 반환한다. 완료는
+# 대상 목록이 비었는지만 검사한다. WAIT_SWARM_RETURN 및 side merge에서 호출;
+# 실험 미실행은 Junction 복귀 단계가 불필요하다는 뜻이 아니다.
 def branch_swarm_return_complete(
     observation: LocalObservation,
     branch: dict,
@@ -2099,6 +2180,9 @@ def branch_swarm_return_complete(
 
 # Swarm - Final Base Return Completion Check
 # Root center 기준 Anchor-local 좌표에서 모든 swarm robot이 Base corridor의 최종 회수 영역까지 복귀했는지 판정한다.
+# [UNVERIFIED] 관측 로봇이 Base 깊이·통로 폭 조건을 모두 만족하는지 bool로
+# 반환한다. FINAL_BASE_PUSH에 호출이 남아 있으며 향후 Base 복귀에서 쓰일 수
+# 있으나 현재 실행 도달성은 확인되지 않았다.
 def swarm_base_return_complete(
     observation: LocalObservation,
 ) -> bool:
@@ -2137,6 +2221,10 @@ def swarm_base_return_complete(
     return True
 
 
+# [UNVERIFIED] 기존 Anchor-rooted 모집: 후방 NORMAL의 직접 연결 밀도와 통로
+# 폭 기준 인원으로 k를 FIXED/INVERSE/PROPORTIONAL 정책에 따라 선택하고
+# COMM_RANGE BFS를 수행한다. (ID 집합, 층, k, 밀도)를 반환한다. final_pdfs의
+# BACKTRACK_WAIT_SHEPHERD 호출은 남아 있으나 현재 분산 Hop 경로는 아니다.
 def collect_backtracking_anchor_adaptive_hop(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -2209,6 +2297,9 @@ def collect_backtracking_anchor_adaptive_hop(
 
 
 
+# [UNVERIFIED] 기존 중앙집중식 관측 그래프 BFS: Anchor 직접 연결을 1로 하고
+# 거리 <= COMM_RANGE인 관측 로봇 전체로 확장해 ID별 최소 Hop dict를 반환한다.
+# 기존 dynamic 역할 전환과 Main Loop에 호출이 있다. 개별 메시지 계산과 다르다.
 def compute_runtime_anchor_hops(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -2285,6 +2376,8 @@ def compute_runtime_anchor_hops(
 # Local Anchor Hop Calculation
 # =========================================================
 
+# [UNVERIFIED] Anchor 관측 이웃 전체를 한 곳에서 거리 BFS한다. 입력은 Anchor
+# 관측과 comm_range, 반환은 Anchor=0을 포함한 ID별 Hop dict. 호출 지점 미확인.
 def compute_local_anchor_hops(
     observation,
     comm_range,
@@ -2348,6 +2441,17 @@ def compute_local_anchor_hops(
 # Distributed Individual Anchor Hop Calculation
 # =========================================================
 
+# [CURRENT] Robot.update_distributed_hop()이 현재 session/sequence와 timeout을
+# 통과한 이웃 메시지를 전달한다. 반환 (자신의 Hop, Hop Parent ID 또는 None).
+# Anchor 자체는 논리적 root Hop 0이며 이 함수가 Anchor의 상태를 설정하지는
+# 않는다. 직접 통신 연결이면 관측 가시성과 무관하게 (1, None)을 반환한다.
+# 그렇지 않으면 유한하고 1 이상인 정수 Hop의 이웃만 후보로 삼는다. 메시지
+# 시간·세션 검사는 호출 측 책임이다. 최소 (hop, sender_id)를 택해 그 이웃을
+# Hop Parent로 저장하고 자신은 hop+1; 후보가 없으면 (inf, None)으로 연결 없음.
+# 예: 이웃 Hop이 2, 3이면 자신의 Hop은 3이다. 같은 최소 Hop이면 작은 ID 우선.
+# Hop Parent는 통신 경로용이며 Following Parent는 감지 이웃과 이전 Parent 유지
+# 조건으로 별도 선택된다. Hop과 이웃 pose는 Robot의 상대 자세 합성 및 FSM
+# 모집/해제에 전달되고, 이웃 Hop은 Following Parent 선택에도 사용된다.
 def compute_individual_anchor_hop(
     valid_neighbor_messages,
     anchor_directly_connected=False,
@@ -2389,6 +2493,9 @@ def compute_individual_anchor_hop(
 
 
 
+# [UNVERIFIED] 기존 중앙집중식 dynamic 판단: Anchor 관측의 BFS Hop과 역할을
+# 기준으로 모집·해제·유지 ID 집합을 계산한다. 역할은 직접 바꾸지 않는다.
+# apply_dynamic_shepherd_role_switching이 호출; 현재 개별 FSM과 별도이다.
 def compute_dynamic_shepherd_role_changes(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -2472,6 +2579,9 @@ def compute_dynamic_shepherd_role_changes(
 
 
 
+# [UNVERIFIED] 기존 중앙 판단의 결과를 FORM/RELEASE relay와 0.5초 lease
+# timeout에 적용하고 모집·해제 등 집합을 dict로 반환한다. Main Loop는
+# distributed_backtracking_phase가 None인 조건에서만 이 함수를 호출한다.
 def apply_dynamic_shepherd_role_switching(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -2615,6 +2725,9 @@ def apply_dynamic_shepherd_role_switching(
 
 
 
+# [UNVERIFIED] 기존 collective 방향: 대상별 최소 15개 이동 이력을 합산·정규화,
+# 합의도=합 벡터 길이/유효 수가 0.5 이상이면 반대 단위벡터와 합의도를 반환.
+# 기존 Main Loop 분기에서 호출하며 관측 부족/낮은 합의는 None을 반환한다.
 def compute_collective_return_direction(
     
     captured_ids,
@@ -2649,6 +2762,8 @@ def compute_collective_return_direction(
 
 
 
+# [UNVERIFIED] 평균 복귀 방향과 통로 축의 내적으로 축의 부호를 선택한다.
+# 입력 부재·축 길이 부족 또는 |내적| < min_alignment면 None; 기존 분기에서 호출.
 def select_corridor_return_direction(
     average_return_direction,
     corridor_axis,
@@ -2679,6 +2794,8 @@ def select_corridor_return_direction(
     return -axis
 
 
+# [UNVERIFIED] 기존 직접 후방 NORMAL 중 활성 Shepherd와 COMM_RANGE 이내인
+# ID를 정렬해 반환한다. 저장소 Python 호출 지점 미확인; 개별 FSM과 별도이다.
 def find_dynamic_recruitment_candidates(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -2735,6 +2852,10 @@ def find_dynamic_recruitment_candidates(
 # 모터/SPH가 제안한 이동량을 계산한 뒤, 실제 적용 전에 충돌 검사
 # 역할에 따른 물리 크기 차별 없음: robot.radius만 사용
 # ============================================================
+# [UNVERIFIED] 제안 위치를 시작 위치로 되돌린 뒤 작은 단계로 벽·원판 충돌을
+# 검사하고 이동/연쇄 밀기를 확정한다. 실패 시 rollback 및 부분 이동을 시도한다.
+# (정체 수, 잔여 겹침 수, 최대 깊이)를 반환하며 초기 겹침을 고치지는 않는다.
+# 저장소 Python 호출 지점은 확인되지 않아 현재 물리 경로에 적용된다고 단정할 수 없다.
 def commit_nonpenetrating_robot_motion(
     robots: list,
     anchor,

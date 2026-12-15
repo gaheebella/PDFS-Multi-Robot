@@ -1,3 +1,38 @@
+# [CURRENT] 현재 Root Junction의 Branch 선택·상태 기록과 물리 Marker/Guard
+# 관리를 돕는다. 일반 DFS가 그래프 상태만 방문하는 것과 달리 여기서는 Anchor가
+# 실제 Branch로 이동하고 입구 Guard와 Marker 로봇을 역할·위치에 고정한다.
+# 다만 이 파일과 final_pdfs Main Loop에서 Child Junction 등록, Parent context,
+# Junction stack push/pop 또는 ACTIVE_CHILD 전환은 확인되지 않는다. 완성된 임의
+# multi-junction 재귀 DFS나 Marker만으로 복귀하는 navigation을 뜻하지 않는다.
+#
+# 현재 확인된 흐름: Root Junction LiDAR 검출·중심 추정 → Branch 등록 및
+# initial_shepherd.py의 Guard 형성 → 이 파일의 Marker 생성 → 역순 branch_order →
+# UNVISITED 선택·ACTIVE 전환·선택 Guard 해제 → Branch 탐색 → Marker 또는
+# 연속 Free Gap 부재 시 Distributed Backtracking INITIAL_RECRUITMENT 시작.
+# 이후 REPOSITIONING → HOP_REINITIALIZATION → ACTIVE_BACKTRACKING으로
+# 이어진다. 이 active 분기에서 RETURN_COMPLETE 또는 아래 기존 Junction 복귀
+# motion mode로 전환하는 코드는 확인되지 않는다. FSM의 동적 해제는 역할 조건에
+# 따르며, 전체 복귀 완료/DFS 갱신을 의미하지 않는다.
+#
+# 기존 별도 복귀 분기에는 Junction 재검출·중심 복귀·잔류 검사 → VISITED →
+# 재봉쇄 → 다음 선택 → Root 완료·Base 복귀 코드가 있으나 위 분산 active에서
+# 그 분기로의 연결은 확인되지 않았다. 재봉쇄 호출은 formation 함수의 필수
+# junction_message_received_ids 인자를 누락해 도달 시 TypeError가 발생한다.
+# 해당 분기의 도달 여부는 별도이며 이 모듈에서 수정하지 않는다.
+#
+# 별도 클래스/Enum/dataclass나 Junction stack은 이 파일에 없다. Main Loop가
+# confirmed_branches, branch_states, branch_order 및 active_branch_id를 중앙에서
+# 보관한다. Branch ID는 perception이 B0 등으로 부여한다. branch descriptor는
+# Anchor-local 각도(도), mouth·입구 좌표(시뮬레이터 거리), axis/tangent를 담고,
+# 별도 junction_reference_yaw_deg는 world 기준 도 단위 heading이다. branch_states
+# 의 ID별 dict에는 initial_shepherd_ids, backtrack_shepherd_ids, initial_sealed,
+# marker_id, marker_state, visit_state가 초기화되며 opened는 입구 개방 시 추가된다.
+# Junction ID/Parent Branch 저장은 이 경로에서 확인되지 않는다.
+# Anchor-local 위치는 world 시뮬레이터 상태에서 생성된 관측이며, 중심/복귀 이동은
+# local odometry와 등록된 local geometry를 사용한다. DFS dict를 각 로봇에
+# broadcast하는 구현은 확인되지 않는다. 출력되는 AnchorBroadcast 문구 자체는
+# 패킷 송신이 아니다. [SHARED] 역할 고정·해제는 별도 모듈에서 재사용한다.
+
 from __future__ import annotations
 
 import math
@@ -36,6 +71,11 @@ from pygame_simulator.modules.backtracking_shepherd import (
 # Branch를 탐색하다가 앞에 실제로 접근 가능한 Marker가 보이는지 확인하는 함수 (옆 Branch의 Marker나 벽 너머 Marker를 잘못 인식하지 않도록 걸러냄)
 # Anchor 전방에서 실제로 보이는 Marker를 탐색하고, 조건을 만족하는 Marker 중 가장 가까운 Marker ID를 반환한다.
 # 현재 Branch 진입 시 통과하는 자기 Branch Marker는 제외하고, 현재 corridor 안·전방 시야각·탐지 거리·LiDAR line-of-sight를 모두 만족하는 Marker만 인정한다.
+# [CURRENT] BRANCH_EXPLORE에서 활성화 거리 이후 호출한다. Anchor-local 관측,
+# ID별 Robot, LiDAR와 무시할 자기 Marker ID를 받아 가장 가까운 ID 또는 None.
+# MARKER, x>0, |y|<=0.45×통로 폭, 거리<=min(탐지거리, scan 최대거리),
+# |atan2(y,x)|<=시야각 및 거리<=해당 방향 벽 거리+LOS margin을 모두 요구한다.
+# Marker 감지는 다른 Branch의 VISITED 기록 및 분산 Backtracking 시작에 쓰인다.
 def detect_visible_marker_ahead(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
@@ -100,6 +140,8 @@ def detect_visible_marker_ahead(
 
 
 # Marker ID를 이용해 해당 Marker가 어느 Branch에 속해 있는지 찾는 함수
+# [CURRENT] BRANCH_EXPLORE에서 현재 branch_states의 marker_id를 선형 검색해
+# 최초 Branch ID 또는 None을 반환한다. 다른 Junction context 검색은 없다.
 def find_branch_id_by_marker(
     marker_id: int,
     branch_states: dict,
@@ -120,6 +162,10 @@ def find_branch_id_by_marker(
 
 # Branch 탐색이 완료되었을 때 해당 Branch의 상태를 VISITED로 변경하고,
 # 그 Branch에 Marker가 존재하면 Marker 상태도 함께 VISITED로 변경한다. (이미 탐색한 곳을 다시 선택하지 않도록 기록)
+# [CURRENT/SHARED] Branch ID·상태 dict·사유 문자열을 받아 visit_state를
+# 무조건 VISITED로 바꾸고 marker_id가 있으면 marker_state도 VISITED로 설정한다.
+# Main Loop는 다른 Branch Marker 감지 시 호출한다. 기존 복귀 완료 분기에도
+# 호출이 남아 있으나 현재 분산 ACTIVE에서 그 분기로의 연결은 미확인이다.
 def mark_branch_visited(
     branch_id: str,
     branch_states: dict,
@@ -143,6 +189,9 @@ def mark_branch_visited(
 # 현재 Junction에 정의된 DFS 탐색 순서(branch_order)를 따라
 # 아직 탐색하지 않은 UNVISITED Branch 중 가장 먼저 나오는 Branch를 선택한다.
 # Branch의 실제 LEFT/RIGHT/UP 방향은 사용하지 않고 DFS에 저장된 순서만 사용한다.
+# [CURRENT] SELECT_NEXT_BRANCH에서 branch_order 순서상 첫 UNVISITED ID를
+# 반환하고 없으면 None이다. ACTIVE 등 다른 상태는 선택하지 않으므로 None은
+# 엄밀히 모든 Branch가 VISITED임을 별도로 검사한 결과는 아니다.
 def find_next_unvisited_branch(
     branch_order: list[str],
     branch_states: dict,
@@ -164,6 +213,9 @@ def find_next_unvisited_branch(
 # Branch geometry를 등록할 때 저장한 junction_reference_yaw_deg로 복원된다.
 # 따라서 그 기준에서 center_angle이 0°에 가장 가까운 Branch를 선택하고,
 # 이후 해당 Branch의 Initial Shepherd들을 FINAL_PUSH Shepherd로 사용한다.
+# [UNVERIFIED] 기존 FINAL_RETURN_PREP에서 중심각 절댓값이 최소인 Branch를
+# 반환한다. 빈 목록이면 min 예외; 기존 Coverage 본문 미실행이며 현재 분산
+# 복귀에서 이 단계까지의 연결은 확인되지 않았다.
 def find_final_push_branch(branches: list[dict]) -> dict:
 
     # Junction 기준 정면 0°와 중심각 차이가 가장 작은 Branch 선택
@@ -176,6 +228,11 @@ def find_final_push_branch(branches: list[dict]) -> dict:
 
 # Initial Branch Marker Creation
 # 모든 Initial Shepherd boundary가 완성된 뒤, 각 Branch마다 가장 안쪽에 있으면서 중심선에 가까운 Shepherd 1대를 Marker로 남긴다.
+# [CURRENT] 모든 초기 Guard READY 후 Main Loop에서 호출. Branch마다 현재 관측된
+# 초기 Shepherd 중 최대 depth에서 GRID_SPACING 이내이면서 |lateral|이 최소인
+# 한 대를 고정 MARKER로 전환한다. initial_shepherd_ids에서 제거하고 marker_id,
+# marker_state=UNVISITED를 저장한다. 후보가 없으면 RuntimeError; 반환은 None.
+# 완료/복귀용으로 서로 다른 Marker 타입을 만드는 코드는 이 경로에 없다.
 def create_initial_branch_markers(
     observation: LocalObservation,
     branches: list[dict],
@@ -274,6 +331,8 @@ def create_initial_branch_markers(
 
 # Runtime Branch Selection
 # DFS가 선택한 UNVISITED Branch를 ACTIVE로 전환하고, 해당 Branch 탐색 시작 명령을 출력한다.
+# [CURRENT] Main Loop의 선택 단계에서 ID와 중앙 상태 dict를 받는다. UNVISITED만
+# ACTIVE로 바꾸고 나머지는 유지한다. 출력은 명령 로그이며 메시지 전달은 아니다.
 def select_runtime_branch(
     branch_id: str,
     branch_states: dict,
@@ -306,6 +365,9 @@ def select_runtime_branch(
 
 # Selected Branch Opening
 # 선택된 Branch를 막고 있던 Initial Shepherd들을 NORMAL로 해제하여 입구를 열고, Marker는 그대로 남겨 Branch의 물리적 표시를 유지한다.
+# [CURRENT] 선택 Branch의 initial_shepherd_ids만 release_shepherd_group()으로
+# NORMAL 해제하고 opened=True를 저장한다. Marker는 남기고 다른 Branch 상태는
+# 건드리지 않는다. 로그의 RELEASE 문구와 별도로 실제 역할 변경은 직접 함수 호출이다.
 def open_selected_branch(
     branch_id: str,
     branch_states: dict,

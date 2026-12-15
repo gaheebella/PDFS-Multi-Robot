@@ -1,3 +1,23 @@
+# [CURRENT] 단일 Root Junction 중심의 물리 DFS 시뮬레이터 진입점 및 Main Loop.
+# Anchor LiDAR 탐색, 초기 Guard·Marker, Branch 선택, 분산 Backtracking, SPH
+# 물리와 출력의 호출 순서를 관리한다. config/map_geometry는 설정·맵, perception은
+# LiDAR/관측, anchor_control은 Anchor 이동, communication/robot_fsm/relative_pose/
+# following_control은 개별 분산 제어, swarm_control은 SPH, dfs_logic은 Branch
+# 상태를 제공한다. 와일드카드 import 자체는 해당 함수의 실제 실행을 뜻하지 않는다.
+#
+# [CURRENT] Root 입구 감지 → 정지 scan Opening 지속성 → local 중심 추정·이동 →
+# Branch 등록 → 초기 Guard 고정·Marker 생성 → UNVISITED 선택 및 Guard 해제 →
+# Branch 진입/Free Gap 탐색 → Marker 또는 확정 Dead-end → 분산 초기 모집 →
+# 재배치 → Hop 재초기화 → ACTIVE_BACKTRACKING. 현재 active 분기에서 반환 완료,
+# Junction 재검출, FAILED 또는 기존 Junction 복귀 mode로의 전환은 확인되지 않는다.
+# 따라서 아래에 남은 이전 복귀·방문 확정·Base 귀환 코드는 존재 자체만으로 현재
+# 분산 경로에서 도달한다고 보장할 수 없다 [UNVERIFIED]. Child Junction context,
+# ACTIVE_CHILD 또는 Junction stack push/pop도 이 Main Loop에서 확인되지 않는다.
+#
+# [SHARED] 모듈별 공통 기하·관측·이동 함수는 여러 단계가 재사용한다.
+# 기존 Coverage는 이 파일 일부 분기의 실행만 보여 주며, 함수/상태 전체의 모든
+# 조건을 검증하지 않는다. 확인되지 않은 이전 분기를 삭제 가능하다고 단정하지 않는다.
+
 from __future__ import annotations
 from collections import defaultdict, deque
 
@@ -25,6 +45,8 @@ import pygame
 
 # Import the original simulator as a library.  Its own Robot class and SPH
 # update functions remain the single implementation of robot behavior.
+# [CURRENT] environment를 라이브러리로 import해 해당 모듈의 독립 실행 루프를
+# 실행하지 않도록 지정한다. import 시 초기화 부작용까지 없어진다는 뜻은 아니다.
 os.environ["SPH_DFS_LIBRARY_MODE"] = "1"
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
@@ -390,6 +412,11 @@ from pygame_simulator.modules.swarm_control import (
 
 
 
+# [UNVERIFIED: 기존 heading alignment] 현재 관측과 대상 ID의 모의 보고를 수집해
+# 목표 world yaw와의 각도 차이를 ALIGN_HEADING으로 relay한다. 순번이 일치하고
+# 완료 보고·각도 오차가 허용치 이내인 로봇만 ready에 넣는다. 입력 집합/dict를
+# 갱신하고 다음 명령 순번을 반환한다. 기존 mode에서 호출되며 해당 Coverage의
+# 본문은 미실행이다. 실제 RF 전송이나 센서 오차는 이 함수에서 모사하지 않는다.
 def update_heading_alignment_session(
     observation,
     robots_by_id,
@@ -473,6 +500,10 @@ def update_heading_alignment_session(
     return next_command_seq
 
 
+# [UNVERIFIED: 기존 PUSH 복구] 모의 telemetry에서 명령 대비 관측속도 5% 미만이
+# 2초 지속되면 LOCAL_SPH_RECOVERY를 relay한다. 복구 3초 이상이면 FAULT,
+# 속도 회복이면 RESUME_PUSH를 보낸다. 상태를 직접 갱신하고 반환값은 없다.
+# 기존 PUSH/corner 분기에서 호출되며 현재 분산 Following의 Local SPH와 별개다.
 def update_local_recovery_from_simulated_reports(
     observation, robots_by_id, shepherd_ids, branch_id, dt, timestamp,
 ):
@@ -537,6 +568,11 @@ def update_local_recovery_from_simulated_reports(
 # Distributed Backtracking State Update
 # =====================================================
 
+# [CURRENT] DISTRIBUTED_BACKTRACKING의 매 physics substep에서 phase별 이동보다
+# 먼저 호출한다. Anchor·swarm 인스턴스, phase, session/sequence, 최대 Hop,
+# simulation 시간과 timeout(초)을 입력받아 (Anchor 로봇 관측, 완료 플래그)를 반환.
+# 중앙 Main Loop가 모든 Robot의 위치·round와 전달을 조정하는 시뮬레이션이며,
+# 실제 네트워크의 지연·손실이나 비동기 수렴을 보장하는 구현은 아니다.
 def update_distributed_backtracking_states(
     anchor,
     swarm_robots,
@@ -548,6 +584,8 @@ def update_distributed_backtracking_states(
     timeout,
 ):
 
+    # ① Anchor 기준 반경 내 이웃의 world 위치 차이를 local로 바꾼 관측을 만든다.
+    # 이 관측은 재배치·진단용이며 개별 분산 Hop 계산의 입력이 아니다.
     # Anchor-local observation remains available for repositioning and
     # diagnostics; it is not used to compute distributed recruitment Hops.
     anchor_observation = build_anchor_robot_observation(
@@ -556,6 +594,8 @@ def update_distributed_backtracking_states(
         sensing_range=ANCHOR_ROBOT_SENSING_RANGE,
     )
 
+    # ② Anchor 공통 메시지에는 session, sequence, timestamp, mode, phase,
+    # max_hop만 넣는다. 로봇별 Hop/위치 목록은 전달하지 않는다.
     # 1. Anchor broadcasts only the common task state.
     message = build_anchor_broadcast(
         observation=anchor_observation,
@@ -568,6 +608,8 @@ def update_distributed_backtracking_states(
         max_hop=max_hop,
     )
 
+    # ③ 거리 기반 공통 메시지 relay를 최대 swarm 수 round 반복하고 신규 수신이
+    # 없으면 종료한다. relay 대상은 여기서 전체 swarm이며 뒤의 FSM 참여 목록과 다르다.
     # 2. Relay the common Anchor state independently from local Hop messages.
     for _ in range(len(swarm_robots)):
 
@@ -587,6 +629,9 @@ def update_distributed_backtracking_states(
     # 3. Individual sensing includes the Anchor.
     all_robots = [anchor, *swarm_robots]
 
+    # ④ NORMAL/SHEPHERD 중 role_frozen이 아닌 Robot만 분산 Hop·FSM에 참여한다.
+    # MARKER 등은 제외된다. 시뮬레이터의 world 위치로 거리 이내 관측과 직접
+    # 통신 여부를 모사하며 개별 센싱은 벽 LOS를 검사하지 않는다.
     # Every role-switching participant senses locally and records whether it
     # can directly communicate with the Anchor. Roles are not changed here.
     participants = [
@@ -611,6 +656,9 @@ def update_distributed_backtracking_states(
             <= environment.COMM_RANGE
         )
 
+        # ⑤ 이전 sequence의 이웃 메시지·Hop·상대 자세를 비우고 유효 Anchor
+        # 메시지가 있으면 Robot.update_communication()으로 직접 연결 Hop/자세를
+        # 초기화한다. 역할·following·물리 상태는 여기서 바꾸지 않는다.
         # A new Anchor sequence must not inherit a prior Hop or pose estimate.
         # Following state and physical state intentionally remain unchanged.
         robot.neighbor_messages.clear()
@@ -629,6 +677,12 @@ def update_distributed_backtracking_states(
             sequence=sequence,
         )
 
+    # ⑥ 최대 max(1,max_hop)회: 모든 발신 메시지를 먼저 스냅샷으로 만든 뒤
+    # 거리·session·sequence·timeout 조건으로 delivery를 계산한다. 수신 집합을
+    # 교체한 다음 모든 Robot을 갱신하므로 같은 round 내 순서 의존을 줄인다.
+    # Robot은 직접 통신이면 Hop 1, 아니면 유효 이웃 최소 Hop+1을 계산하고,
+    # Anchor 직접 관측 우선 또는 관측된 lower-hop 이웃 메시지의 상대 자세를
+    # 합성한다. 자세로 Anchor 후방 여부를 판단해 RecruitmentInformation을 만든다.
     # 4. Synchronous local communication rounds propagate Hop information.
     # A fresh per-round receive set permits state refinement within the same
     # Anchor sequence without retaining an obsolete path from a prior round.
@@ -693,8 +747,14 @@ def update_distributed_backtracking_states(
             f"invalid_pose_ids={invalid_pose_ids}"
         )
 
+    # ⑦ 이 값은 고정 round를 마친 뒤 무조건 True다. 전원 도달, 유효 자세,
+    # 최단 Hop 확정 또는 전체 통신 그래프 수렴을 검사하는 완료 신호가 아니다.
     distributed_calculation_complete = True
 
+    # ⑧ 각 참여 Robot.update_state() → check_state_transition(). 초기 모집은
+    # 유효 정보·자세·Anchor 후방·1<=Hop<=max_hop인 NORMAL을 모집하고,
+    # 재배치는 역할 유지, Hop 재초기화는 전원 재평가, ACTIVE에서는 조건 변화에
+    # 따라 동적 모집/해제한다. 고정 Guard/Marker는 참여 목록 밖이다.
     # 5. Individual FSM updates protect fixed roles and use only local state.
     for robot in participants:
         previous_role = robot.role
@@ -740,6 +800,9 @@ def update_distributed_backtracking_states(
 
 
 
+# [CURRENT] Pygame·맵·Robot/SPH·Anchor와 중앙 DFS 상태를 초기화한 뒤 frame
+# 및 physics substep을 수행한다. 아래 상태 이름은 중앙 anchor_motion_mode,
+# BacktrackingPhase는 개별 메시지에 전파되는 별도 진행 단계다.
 def main() -> None:
 
 
@@ -765,11 +828,13 @@ def main() -> None:
 
 
     # =====================================================
-    # Environment / Map Setup
+    # Environment / Map Setup [CURRENT]
     # 시뮬레이션에서 사용할 십자가형 Junction 환경의 크기와 물리 영역을 설정한다.
     # 실제 탐색 알고리즘이 환경의 절대 위치를 사용하는 것이 아니라, 시뮬레이션 map 자체를 구성하기 위한 설정이다.
     # =====================================================
 
+    # map_geometry의 MAP_SCALE/폴리곤/장애물로 world map 및 walkable mask를
+    # 구성한다. LiDAR는 별도의 정적 벽 선분과 교차하며 mask는 이동 검사에 쓴다.
     environment.MAP_SCALE = MAP_SCALE
 
     # Base corridor를 기준으로 map 중심, 통로 폭, 길이 계산
@@ -819,11 +884,15 @@ def main() -> None:
     
     
     # =====================================================
-    # Robot / SPH Parameters
+    # Robot / SPH Parameters [CURRENT]
     # 로봇의 물리 크기와 초기 배치, SPH 상호작용, 이동 제한 및 통신 범위를 설정하고 swarm을 생성한다.
     # =====================================================
 
     # 로봇 수와 물리 크기 및 초기 staggered-grid 배치 간격
+    # config에서 import한 값과 별도로 Main Loop가 environment 값을 덮어쓴다.
+    # 현재 S=0.576일 때 반경 0.4608, smoothing h=10.368, 통신 범위 13.824,
+    # reference_density=0.025; 위치/속도는 시뮬레이터 단위이며 SI 변환은 미확인.
+    # 초기 배치 create_staggered_grid_robots()가 초기 Anchor ID를 고른다.
     environment.ROBOT_COUNT = 300
     environment.ROBOT_RADIUS = 0.8 * SIMULATION_LENGTH_SCALE
     environment.GRID_SPACING = 2.4 * SIMULATION_LENGTH_SCALE
@@ -880,7 +949,7 @@ def main() -> None:
 
     
     # =====================================================
-    # Anchor Initialization
+    # Anchor Initialization [CURRENT]
     # 초기 Anchor를 확인하고 전체 robot swarm에서 Anchor와 일반 swarm을 분리한 뒤 LiDAR를 생성한다.
     # =====================================================
 
@@ -907,6 +976,9 @@ def main() -> None:
     junction_detected = False
     junction_entrance_stopped = False
 
+    # 중앙 DFS context: confirmed_branches의 local geometry, branch_states의
+    # Guard/Marker/visit 상태, branch_order, active_branch_id와 기준 yaw를 보관한다.
+    # Child Junction stack/parent context는 이 코드에서 확인되지 않는다.
     # Anchor의 Junction center 도달 및 안정화 상태
     anchor_locally_centered = False
     anchor_center_stable_count = 0
@@ -1011,10 +1083,13 @@ def main() -> None:
     dead_end_stable_count = 0
 
     # =====================================================
-    # Distributed Backtracking Runtime State
+    # Distributed Backtracking Runtime State [CURRENT]
     # =====================================================
 
     # 새로운 Backtracking 진행 단계
+    # session/sequence는 공통 메시지의 세션·갱신 구분이며 최대 Hop과 timeout은
+    # 뒤에서 각각 BACKTRACK_FIXED_HOPS, 0.5초로 설정한다. phase=None은 아직
+    # 분산 복귀가 시작되지 않은 상태이지 복귀 성공을 나타내지 않는다.
     distributed_backtracking_phase = None
 
     # Backtracking 세션 및 Broadcast 메시지 관리
@@ -1158,6 +1233,10 @@ def main() -> None:
     # Main loop
     # =====================================================
 
+    # [CURRENT] frame마다 event→dt→최대 8 physics substep→이력/렌더용 scan→
+    # 기존 Base 통신 갱신→상태 진단→렌더링 순서다. pause면 substep과 기존
+    # 통신 갱신을 생략한다. 종료 상태 SYSTEM_COMPLETE 자체는 Anchor를 정지할 뿐
+    # while을 종료하지 않으며 창 종료/ESC 등이 running을 바꾼다.
     while running:
 
         # =====================================================
@@ -1227,6 +1306,14 @@ def main() -> None:
         # 각 frame을 8개의 physics substep으로 나누어 SPH, sensing, communication 및 물리 상호작용을 갱신한다.
         # Pause 상태에서는 substep을 실행하지 않는다.
         # =====================================================
+        # [CURRENT] substep 순서: simulation 시간/기존 heading 정렬 → LiDAR scan과
+        # local 관측 → 기존 동적 역할 분기 → Junction/DFS 및 Anchor 이동 →
+        # 분산 mode에서는 메시지 round와 Robot FSM → SPH grid/밀도/압력/가속도 →
+        # 역할별 물리 이동 → 역류/초기 Guard·Marker/DFS 준비. 실제로 Anchor 제어와
+        # 분산 FSM은 SPH 계산보다 앞서며, LiDAR와 분산 통신은 각 substep에 수행된다.
+        # 모든 SPH 가속도는 위치 적분 전에 계산하지만, 로봇의 실제 이동 적용은
+        # swarm_robots 순서로 수행된다. 특정 초기/이전 mode의 직접 이동 및 다음
+        # 고정 처리 등은 별도 경로이므로 모든 역할의 물리 갱신이 동시라고 보장하지 않는다.
         for substep_index in range(0 if paused else 8):
 
             # 이번 substep에서 Backtracking Shepherd가 NORMAL과 접촉하여 전달한 물리적 가속도를 저장
@@ -1433,7 +1520,7 @@ def main() -> None:
                         print(f"[DynamicHeadingJoined] branch={active_branch_id} ids={sorted(accepted)}")
 
             # =====================================================
-            # Junction Message Broadcast
+            # Junction Message Broadcast [CURRENT]
             # Junction 확정 후 Initial Shepherd formation이 끝날 때까지
             # Anchor의 Junction message를 수신한 robot들을 계속 누적한다.
             # =====================================================
@@ -1454,10 +1541,13 @@ def main() -> None:
 
 
             # =================================================
-            # 1. Anchor Approaches Junction
+            # 1. Anchor Approaches Junction [CURRENT]
             # Anchor가 통로를 따라 이동하면서 LiDAR의 좌·우 wall range 변화를 이용해 Junction entrance 도달 여부를 판단한다.
             # =================================================
 
+            # ROOT_SETUP: follow_corridor_locally()는 좌우 LiDAR 거리차로 횡속도를
+            # 계산한다. frame 첫 substep에서 입구 detector의 양측 jump를 검사해
+            # 도달하면 stop_anchor() 및 freeze_stationary_threshold()를 수행한다.
             if not junction_entrance_stopped:
 
                 entrance_reached = False
@@ -1506,6 +1596,7 @@ def main() -> None:
             # Junction entrance에서 Anchor를 정지시킨 상태로 LiDAR opening이 지속적으로 관측되는지 확인하여 실제 Junction인지 검증한다.
             # =================================================
 
+            # 정지 중 frame 첫 substep의 Opening track 지속성이 충분하면 확정한다.
             elif not junction_detected:
 
                 # Stationary confirmation 동안 Anchor 정지 유지
@@ -1531,6 +1622,8 @@ def main() -> None:
             # 여러 scan에서 안정적으로 같은 center가 관측되면 평균값을 최종 이동 target으로 고정한다.
             # =================================================
 
+            # 입구 baseline으로 만든 Base corner와 scan의 front corner를 대각선
+            # 교차시켜 local 중심을 반복 추정하고 안정 표본 평균을 목표로 잠근다.
             elif not anchor_locally_centered and locked_center_target_local is None:
 
                 # Junction center 추정 동안 Anchor 정지 유지
@@ -1628,6 +1721,8 @@ def main() -> None:
             # Anchor가 Junction center에 도달한 뒤 최신 LiDAR opening으로 outgoing Branch들을 등록하고,
             # 현재 Anchor heading을 Branch angle의 기준 heading으로 고정한 뒤 각 Branch의 DFS 상태를 초기화한다.
             # =================================================
+            # [CURRENT] 중심 도착 후 현재 scan에서 Branch geometry와 초기
+            # UNVISITED/Marker/Guard dict를 등록한다. 등록된 Root context 하나를 쓴다.
             if anchor_locally_centered and not confirmed_branches:
 
                 # Junction center에서 관측된 LiDAR opening으로 outgoing Branch geometry 등록
@@ -1674,6 +1769,8 @@ def main() -> None:
             # DFS에서 선택된 Branch 방향으로 Anchor가 Junction을 빠져나가 Branch corridor 내부로 진입한다.
             # Junction 내부에서는 corridor wall이 아직 안정적으로 관측되지 않으므로 wall-following 없이 선택 Branch heading으로 직진한다.
             # =================================================
+            # [CURRENT] 선택 Branch 방향으로 local 전진하고 실제 odometry가 목표
+            # 입구 거리 이상이면 BRANCH_EXPLORE. 벽 검사 이후 이동량을 누적한다.
             if anchor_motion_mode == "BRANCH_ENTRY":
 
                 # 선택 Branch heading 기준으로 Anchor를 직진
@@ -1710,6 +1807,12 @@ def main() -> None:
             # Anchor가 LiDAR free gap을 따라 Branch를 탐색한다.
             # Marker 또는 Dead-end 발견 시 탐색을 종료하고 Backtracking 단계로 전환한다.
             # =================================================
+            # [CURRENT] 자기 Marker를 일시 무시하고 활성 거리 이후 전방 Marker를
+            # 거리·각도·LOS로 검사한다. 다른 등록 Branch Marker면 그 Branch를
+            # VISITED로 표시한다. Marker 감지 또는 gap 없음이 연속 확인되면
+            # 새 session/sequence의 INITIAL_RECRUITMENT로 전환한다. 새 Junction을
+            # Child context로 등록하는 분기는 이 탐색 경로에 없다.
+            # 그 외에는 find_branch_free_gap()과 NORMAL 선두 속도 상한을 사용한다.
             elif anchor_motion_mode == "BRANCH_EXPLORE":
 
                 # 6-2-1. 현재 ACTIVE Branch 상태 확인
@@ -1875,6 +1978,9 @@ def main() -> None:
             # =================================================
 
             
+            # [CURRENT] 공통 메시지/개별 Hop·자세/FSM을 먼저 갱신한 뒤 아래 phase
+            # 하나를 실행한다. update_distributed_backtracking_states의 고정 round
+            # 완료 플래그는 그래프 수렴 또는 모든 로봇의 자세 유효성을 뜻하지 않는다.
             elif anchor_motion_mode == "DISTRIBUTED_BACKTRACKING":
 
                 # Anchor Heading 동기화
@@ -1921,7 +2027,7 @@ def main() -> None:
                 )
 
                 # =============================================
-                # Phase 1. Initial Recruitment
+                # Phase 1. Initial Recruitment [CURRENT]
                 # =============================================
 
                 if (
@@ -1949,6 +2055,9 @@ def main() -> None:
                         )
                     }
 
+                    # 유효 FSM 결과로 BACKTRACKING/현재 phase인 비고정 Shepherd가
+                    # 한 대 이상이고 계산 플래그가 True면 모집 완료로 취급한다.
+                    # 플래그는 무조건 True이므로 추가 수렴 검사는 없다.
                     # Shepherd 모집 완료
                     if (
                         initial_backtracking_shepherd_ids
@@ -1979,7 +2088,7 @@ def main() -> None:
                         )
 
                 # =============================================
-                # Phase 2. Repositioning
+                # Phase 2. Repositioning [CURRENT]
                 # =============================================
 
                 elif (
@@ -2037,6 +2146,9 @@ def main() -> None:
                             f"{repositioning_status.completed}"
                         )
 
+                    # 초기 ID 전원 관측 및 각 local x < -rear_clearance, 전방
+                    # NORMAL 존재 및 최근접 중심 거리 <= 접근 거리일 때만 완료.
+                    # 정지는 이동 전 상태 평가 시점이며 다음 substep에서 Hop을 다시 계산한다.
                     # Repositioning 완료 시 Hop 재계산 단계로 전환
                     if repositioning_status.completed:
 
@@ -2051,7 +2163,7 @@ def main() -> None:
                             "REPOSITIONING -> HOP_REINITIALIZATION"
                         )
                 # =============================================
-                # Phase 3. Hop Reinitialization
+                # Phase 3. Hop Reinitialization [CURRENT]
                 # =============================================
 
                 elif (
@@ -2078,6 +2190,9 @@ def main() -> None:
                         )
                     }
 
+                    # 위 공통 갱신에서 현재 관측/메시지로 Hop·자세와 역할을 재평가.
+                    # 현 phase의 비고정 Shepherd가 한 대 이상이고 고정 round 플래그가
+                    # True일 때 ACTIVE로 진행하며 연결성의 전역 수렴은 검증하지 않는다.
                     if (
                         active_shepherd_ids
                         and distributed_calculation_complete
@@ -2099,7 +2214,7 @@ def main() -> None:
                         )
 
                 # =============================================
-                # Phase 4. Active Backtracking
+                # Phase 4. Active Backtracking [CURRENT]
                 # =============================================
 
                 
@@ -2108,6 +2223,11 @@ def main() -> None:
                     == BacktrackingPhase.ACTIVE_BACKTRACKING
                 ):
 
+                    # Anchor는 free gap을 따라 제한 속도로 이동하고 gap이 없으면 정지.
+                    # 좌우 거리차는 위 진단 출력에만 쓰이며 corridor-centering 횡속도는
+                    # 이 이동기에 더하지 않는다. 벽 mask는 검사하지만 robot 충돌·연결
+                    # guard는 이 Anchor 경로에서 호출하지 않는다. 이 분기에는 Junction
+                    # 도착/RETURN_COMPLETE/FAILED 또는 다른 motion mode 전환이 없다.
                     # 1. 현재 LiDAR 관측 정보
                     scan = observation.lidar_scan
 
@@ -2159,6 +2279,13 @@ def main() -> None:
             #
             # Anchor-rooted Adaptive BFS → FORM relay → PUSH relay
             # =================================================
+            # [UNVERIFIED: 이전 중앙 모집] 현재 Marker/Dead-end trigger는 직접
+            # DISTRIBUTED_BACKTRACKING으로 가며 이 mode로의 현재 진입 할당은
+            # 확인되지 않는다. 유효 이벤트 없으면 BRANCH_EXPLORE; 있으면 Anchor
+            # 기준 adaptive/fixed Hop BFS와 FORM relay로 cohort를 만들고 기존
+            # 방향/대형 준비 성공 시 BACKTRACK_HEADING_ALIGN으로 전환한다.
+            # Coverage의 이 분기 본문은 미기록이다. Seed 기반 보조 함수가 존재해도
+            # 이 분기의 실제 모집 호출은 collect_backtracking_anchor_adaptive_hop이다.
             elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":
 
                 # 6-3-1. Shepherd 모집 동안 Anchor 정지
@@ -2582,6 +2709,8 @@ def main() -> None:
 
 
 
+            # [UNVERIFIED: 이전 정렬] Anchor 정지, 모의 heading 보고/명령 handshake;
+            # 전원 ready 및 PUSH 수락 시 PRESSURE_PUSH. 분기 본문 Coverage 미기록.
             elif anchor_motion_mode == "BACKTRACK_HEADING_ALIGN":
                 stop_anchor(anchor)
                 if active_branch_id is None or backtrack_push_yaw_deg is None:
@@ -2624,6 +2753,8 @@ def main() -> None:
             # Backtracking Shepherd가 Junction 방향으로 PUSH하기 전에 wall과 충돌하는지 확인하고,
             # 충돌 시 formation 전체를 좌/우로 이동시켜 전진 가능한 위치로 복구한다.
             # =================================================
+            # [UNVERIFIED: 이전 rigid wall detach] 그룹 횡이동으로 벽 이탈 후
+            # 저장된 resume mode로 전환한다. 현재 이 mode 진입 할당은 미확인이다.
             elif anchor_motion_mode == "BACKTRACK_WALL_DETACH":
 
                 # Junction 복귀 방향이 설정되지 않은 경우 실행 불가
@@ -2673,6 +2804,9 @@ def main() -> None:
             # Backtracking Shepherd formation이 Junction 복귀 방향으로 이동하며 NORMAL을 물리적으로 밀어낸다.
             # NORMAL에는 별도 Backtracking force를 주지 않고 기존 SPH만 적용한다.
             # =================================================
+            # [UNVERIFIED: 이전 PUSH] 개별 Shepherd PUSH·접촉 및 Anchor의 기존
+            # 연결 보호 추종을 수행한다. 코너면 GATHER, 역류 조건이 연속 충족되면
+            # 후반 평가에서 FLOW_BACKTRACK. 현재 분산 Following과 다른 제어다.
             elif anchor_motion_mode == "PRESSURE_PUSH":
 
                 # Junction 복귀 방향이 설정되지 않은 경우 실행 불가
@@ -2766,6 +2900,9 @@ def main() -> None:
             # 역방향 흐름이 형성된 뒤 기존 Backtracking Shepherd cohort를 유지한 채
             # NORMAL swarm을 밀면서 Parent Junction 방향으로 실제 복귀한다.
             # =================================================
+            # [UNVERIFIED: 이전 복귀] 입구 detector가 Parent Junction을 감지하면
+            # RETURN_JUNCTION_ENTRANCE, 코너면 GATHER, 아니면 PUSH·연결 보호 추종.
+            # 현재 ACTIVE_BACKTRACKING에서 이 mode로 연결하는 전환은 확인되지 않았다.
             elif anchor_motion_mode == "FLOW_BACKTRACK":
 
                 # Junction 복귀 방향이 설정되지 않은 경우 실행 불가
@@ -2900,6 +3037,9 @@ def main() -> None:
             # Backtracking 중 corner를 만나면 기존 Shepherd cohort를 그대로 유지한 채
             # Anchor의 LiDAR free-gap 코너링을 Shepherd들이 함께 따라가며 새로운 return corridor에 정렬한다.
             # =================================================
+            # [UNVERIFIED: 이전 corner gathering] Anchor 기준 gate와 Shepherd 도착/
+            # HOLD를 관리하며 clear_anchor_corner_entry_locally()로 공간 확보를 시도.
+            # 전원 도착·HOLD면 CORNER_HEADING_ALIGN. 분기 본문 Coverage 미기록.
             elif anchor_motion_mode == "BACKTRACK_CORNER_GATHER":
                 if backtrack_corner_plan is None or active_branch_id is None:
                     raise RuntimeError("CORNER_GATHER requires a plan and active branch")
@@ -3004,6 +3144,8 @@ def main() -> None:
                     anchor_motion_mode = "BACKTRACK_CORNER_HEADING_ALIGN"
                     print(f"[CornerGatherComplete] ids={sorted(corner_cohort_ids)}")
 
+            # [UNVERIFIED: 이전 corner heading] 전원 heading 보고와 방향/재개 명령
+            # 수락이 완료되면 새 return yaw를 저장하고 FLOW_BACKTRACK으로 전환한다.
             elif anchor_motion_mode == "BACKTRACK_CORNER_HEADING_ALIGN":
                 if backtrack_corner_plan is None or active_branch_id is None:
                     raise RuntimeError("CORNER_HEADING_ALIGN requires plan and active branch")
@@ -3060,6 +3202,8 @@ def main() -> None:
             # Parent Junction 입구에 도착한 Anchor를 정지시키고 LiDAR로 Junction을 stationary verification한다.
             # 확인 중에도 기존 Shepherd의 Pressure Push는 유지하여 swarm의 reverse flow를 계속시킨다.
             # =================================================
+            # [UNVERIFIED: 기존 Junction 복귀] 정지 scan의 지속 Opening 확인 후
+            # RETURN_CENTER_ESTIMATE로 간다. 분산 active 경로에서 직접 호출되지 않는다.
             elif anchor_motion_mode == "RETURN_JUNCTION_ENTRANCE":
 
                 # 6-8-1. Junction 입구에서 Anchor 정지
@@ -3095,6 +3239,8 @@ def main() -> None:
             # stationary LiDAR에서 진입 Branch와 반대편 Branch의 mouth corner를 이용해
             # Parent Junction center를 Anchor-local 좌표로 반복 추정하고 안정된 평균 위치를 고정한다.
             # =================================================
+            # [UNVERIFIED] 입구/front corner로 중심 후보를 누적해 안정 목표를 잠그면
+            # RETURN_CENTER_TRANSIT. Junction stack의 Parent 위치 복원이 아니다.
             elif anchor_motion_mode == "RETURN_CENTER_ESTIMATE":
 
                 # 6-9-1. Center 추정 동안 Anchor는 정지
@@ -3176,6 +3322,8 @@ def main() -> None:
             # 고정된 Anchor-local Junction center target까지 Anchor를 이동시키고,
             # 이동 중에도 기존 Shepherd의 Pressure Push를 유지한다.
             # =================================================
+            # [UNVERIFIED] move_anchor_to_locked_center()의 실제 local odometry를
+            # 누적하고 도착이 정해진 횟수만큼 지속되면 RETURN_JUNCTION_CENTERED.
             elif anchor_motion_mode == "RETURN_CENTER_TRANSIT":
 
                 # 고정된 Junction center target이 없으면 실행 불가
@@ -3232,6 +3380,7 @@ def main() -> None:
             # 처음 Branch geometry를 등록했던 Junction-local 기준 heading으로 복원한 뒤
             # Backtracking swarm의 실제 Junction 복귀 완료를 기다리는 단계로 전환한다.
             # =================================================
+            # [UNVERIFIED] 기준 yaw를 복원하고 WAIT_SWARM_RETURN으로 전환한다.
             elif anchor_motion_mode == "RETURN_JUNCTION_CENTERED":
 
                 # 6-11-1. Parent Junction center에서 Anchor 정지
@@ -3263,6 +3412,10 @@ def main() -> None:
             # Anchor는 Parent Junction center에서 정지한 채 기다리고,
             # 기존 Backtracking Shepherd가 남은 NORMAL을 계속 밀어 Branch 내부 swarm의 실제 복귀를 완료시킨다.
             # =================================================
+            # [UNVERIFIED] 기존 Shepherd PUSH를 유지하며 Branch 잔류를 검사한다.
+            # branch_swarm_return_complete()의 bool은 지정 Backtracking ID 잔류가
+            # 없는지에 기반한다. NORMAL 잔류 목록도 반환하지만 bool의 직접 조건은
+            # 아니다. 안정 frame 조건이 되면 FINALIZE_BRANCH_RETURN으로 이동한다.
             elif anchor_motion_mode == "WAIT_SWARM_RETURN":
 
                 # 6-12-1. Swarm 복귀를 기다리는 동안 Anchor는 Junction center에서 정지
@@ -3329,6 +3482,8 @@ def main() -> None:
             # Branch 내부 swarm의 물리적 복귀가 완료되면 Backtracking Shepherd를 해제하고,
             # 현재 Branch를 VISITED로 확정한 뒤 입구 Shepherd를 다시 형성할 수 있도록 상태를 초기화한다.
             # =================================================
+            # [UNVERIFIED] 지정 Shepherd 집단 해제 및 Branch/Marker VISITED 기록 후
+            # REFORM_VISITED_BRANCH_SHEPHERD로 간다. 개별 FSM의 동적 해제와 다르다.
             elif anchor_motion_mode == "FINALIZE_BRANCH_RETURN":
 
                 # 6-13-1. Parent Junction center에서 Anchor 정지
@@ -3408,6 +3563,9 @@ def main() -> None:
                 )
 
                 # 6-14-2. 해당 Branch 입구에 Initial Shepherd formation을 다시 형성
+                # [UNVERIFIED/구현 한계] 이 호출은 필수 junction_message_received_ids
+                # 인자를 생략한다. 이 분기에 실제 도달하면 TypeError가 발생하며,
+                # 아래 resealed 전환이 성공한다고 가정할 수 없다. 기존 코드는 보존한다.
                 resealed = form_initial_junction_shepherd_boundaries(
                     observation, robots_by_id,
                     [active_branch], branch_states,
@@ -3428,6 +3586,9 @@ def main() -> None:
             # 현재 Branch의 탐색·복귀·재봉쇄가 끝나면 DFS branch_order에서
             # 다음 UNVISITED Branch를 선택하고 새로운 Branch exploration을 준비한다.
             # =================================================
+            # [CURRENT] branch_order에서 첫 UNVISITED를 골라 ACTIVE로 바꾸고 해당
+            # Guard만 release, Marker 유지 후 BRANCH_ENTRY. 없으면 ROOT_COMPLETE.
+            # UNVISITED가 없다는 사실만으로 모든 상태가 VISITED라고 검증하지 않는다.
             elif anchor_motion_mode == "SELECT_NEXT_BRANCH":
 
                 # 6-15-1. 다음 Branch를 선택하는 동안 Anchor는 Junction center에서 정지
@@ -3526,6 +3687,7 @@ def main() -> None:
             # Root Junction의 모든 Branch 탐색이 완료되면 Anchor를 정지시키고,
             # Junction-local 기준 heading으로 복원한 뒤 최종 Base 복귀 준비 단계로 전환한다.
             # =================================================
+            # [UNVERIFIED: 기존 완료 경로] 기준 yaw 복원 후 FINAL_RETURN_PREP.
             elif anchor_motion_mode == "ROOT_COMPLETE":
 
                 # 6-16-1. Root Junction DFS가 완료된 상태에서 Anchor 정지
@@ -3548,6 +3710,8 @@ def main() -> None:
             # Root DFS 완료 후 Base 최종 복귀에 사용할 Shepherd group을 선택하고,
             # 나머지 Branch의 Shepherd/Marker를 NORMAL로 해제하여 전체 swarm의 합류를 준비한다.
             # =================================================
+            # [UNVERIFIED] 기존 최종 PUSH Branch를 고르고 다른 Guard/Marker를 해제해
+            # FINAL_WAIT_SIDE_MERGE로 간다. 분산 active에서 도달 경로 미확인.
             elif anchor_motion_mode == "FINAL_RETURN_PREP":
 
                 # 6-17-1. 최종 복귀 준비 동안 Anchor는 Root Junction center에서 정지
@@ -3611,6 +3775,7 @@ def main() -> None:
             # Final Push를 시작하기 전에 side Branch에서 해제된 NORMAL들이
             # Branch 내부를 빠져나와 Junction swarm에 합류했는지 확인한다.
             # =================================================
+            # [UNVERIFIED] side Branch의 잔류 NORMAL 없음이 안정화되면 FINAL_BASE_PUSH.
             elif anchor_motion_mode == "FINAL_WAIT_SIDE_MERGE":
 
                 # 6-18-1. Side swarm 합류를 기다리는 동안 Anchor는 Root Junction center에서 정지
@@ -3654,6 +3819,8 @@ def main() -> None:
             # Side swarm 합류가 완료되면 Final Push Shepherd들이 swarm을 Base 방향으로 밀어 보내고,
             # swarm의 Base 복귀가 확인되면 Shepherd를 해제한 뒤 Anchor의 최종 복귀를 준비한다.
             # =================================================
+            # [UNVERIFIED] 기존 Shepherd의 Base PUSH와 swarm_base_return_complete()
+            # 안정화 후 Shepherd 해제 및 FINAL_ANCHOR_RETURN. 본문 Coverage 미기록.
             elif anchor_motion_mode == "FINAL_BASE_PUSH":
 
                 # 6-19-1. Final Push 동안 Anchor는 Root Junction center에서 정지
@@ -3700,6 +3867,8 @@ def main() -> None:
             # Swarm의 Base 복귀가 완료된 뒤 Anchor가 마지막으로 corridor를 따라 Base로 복귀하고,
             # 목표 복귀 거리에 도달하면 전체 Physical DFS exploration을 종료한다.
             # =================================================
+            # [UNVERIFIED] corridor centering으로 실제 전진 odometry를 누적해
+            # ROOT_CENTER_TO_BASE_DISTANCE 이상이면 SYSTEM_COMPLETE.
             elif anchor_motion_mode == "FINAL_ANCHOR_RETURN":
 
                 # 6-20-1. LiDAR/local observation을 이용해 Base 방향 corridor를 따라 Anchor 이동
@@ -3725,6 +3894,7 @@ def main() -> None:
             # 모든 Branch의 Physical DFS 탐색과 swarm 및 Anchor의 Base 복귀가 완료된 최종 상태.
             # 이후 Anchor를 정지 상태로 유지하며 전체 exploration을 종료한다.
             # =================================================
+            # [UNVERIFIED] 최종 정지 상태. 프로그램 종료 이벤트와는 별개다.
             elif anchor_motion_mode == "SYSTEM_COMPLETE":
 
                 # 전체 탐색 완료 → Anchor를 계속 정지 상태로 유지
@@ -3735,12 +3905,15 @@ def main() -> None:
 
 
             # =================================================
-            # 7. SPH Swarm Motion
+            # 7. SPH Swarm Motion [CURRENT]
             # 각 physics substep에서 swarm의 밀도와 압력을 계산하고
             # NORMAL 로봇에 f_SPH = f_press + f_vis를 적용하여 실제 위치를 갱신한다.
             # Backtracking 중 Shepherd와의 물리적 접촉이 발생한 경우에만 contact acceleration을 추가한다.
             # =================================================
 
+            # Anchor는 swarm에서 제외. 고정 Marker/Guard와 Shepherd도 swarm grid와
+            # 압력/점성 가속도 계산에는 포함되나 그 가속도가 모두 이동에 쓰이는 것은
+            # 아니다. 개별 관측의 local density는 일반 grid 밀도와 이웃 집합이 다르다.
             # 7-1. 주변 로봇 탐색을 위한 physics spatial grid 생성
             physics_grid = environment.build_physics_grid(swarm_robots)
 
@@ -3822,6 +3995,11 @@ def main() -> None:
                     )
 
                     continue
+                # [CURRENT] ACTIVE Shepherd: world SPH 가속도를 복사하여 개별
+                # Following의 DIRECT/PARENT 명령 및 밀집 시 Local SPH 보정에 사용.
+                # 유효 메시지/대상 없으면 controller가 STOP한다. local 보정/명령을
+                # heading으로 world 회전 후 축별 벽 검사로 이동하고 실제 변위/dt를
+                # 저장한다. 이 호출은 robot 간 충돌 callback을 넘기지 않는다.
                 # Distributed Active Backtracking Shepherd
                 if (
                     anchor_motion_mode == "DISTRIBUTED_BACKTRACKING"
@@ -3962,6 +4140,9 @@ def main() -> None:
                     robot.acceleration.update(0.0, 0.0)
                     continue
 
+                # 앞의 고정·특수 Shepherd 분기를 통과한 나머지를 순서대로 적분한다.
+                # 반암시적 Euler 속도 제한 및 축별 벽 검사를 하지만 기본 경로는
+                # 다른 로봇과의 비관통 검사를 수행하지 않는다.
                 # 7-5. 나머지 NORMAL 로봇은 SPH 가속도를 실제 속도와 위치에 적분
                 integrate_sph_only_robot(robot, substep_dt)
 
@@ -4026,12 +4207,15 @@ def main() -> None:
 
 
             # =================================================
-            # 8. Initial Shepherd Formation
+            # 8. Initial Shepherd Formation [CURRENT]
             # Root Junction center에서 Branch geometry 등록이 완료된 뒤,
             # 각 Branch 입구의 NORMAL 로봇들을 통신 기반으로 모집하여
             # Initial Shepherd boundary를 형성한다.
             # 모든 Branch의 Shepherd boundary가 완성되면 Junction broadcast를 종료한다.
             # =================================================
+            # 이동 후 Anchor-local 전체 관측으로 중앙에서 각 Branch 후보를 고르고
+            # 투영 최대 gap이 허용 직경 이하면 현재 위치에서 고정한다. 개별 슬롯
+            # 선택/실제 분산 메시지로 Guard를 형성하는 알고리즘은 여기서 보이지 않는다.
             if anchor_locally_centered and confirmed_branches and not initial_shepherds_ready:
 
                 # 8-1. SPH 이동 이후의 최신 로봇 상대 위치를 반영하기 위해 local observation 갱신
@@ -4143,9 +4327,13 @@ def main() -> None:
 
 
         # =====================================================
-        # 13. Communication Update
+        # 13. Communication Update [SHARED: 기존 Base 통신]
         # 현재 로봇 배치를 기준으로 robot-to-robot communication 상태를 갱신한다.
         # =====================================================
+        # frame당 한 번 Base-rooted 이웃/LOS 및 Pebble 방문 지식·연결/표시 정보를
+        # 갱신한다. 이 함수는 comm_neighbors, comm_hop, comm_parent, received_*
+        # 등 별도 필드를 덮어쓰지만, 확인한 구현은 분산 FSM의 role, anchor_hop,
+        # latest_anchor_message, neighbor_messages를 직접 갱신하지 않는다.
         if not paused:
             environment.update_communication_system(
                 robots, environment.build_spatial_grid(robots),

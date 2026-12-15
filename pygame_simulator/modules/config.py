@@ -1,3 +1,128 @@
+# 설정값은 import 시 평가된다. 아래 [CURRENT]는 현재 Main Loop 경로의 정적
+# 참조, [SHARED]는 현재 및 다른 단계의 공통 참조, [UNVERIFIED]는 기존 분기
+# 또는 현재 사용 연결이 확인되지 않은 설정이다. 정의 실행/Import는 소비 증거가
+# 아니며 Coverage 100%는 모든 설정의 실행 경로 사용을 뜻하지 않는다.
+#
+# 길이 배율 S=map_geometry.SIMULATION_LENGTH_SCALE=0.576, MAP_SCALE=0.288,
+# 기준 통로 폭 W=27.072. 길이·속도는 별도 명시가 없으면 시뮬레이터 거리 및
+# 거리/초, 각도는 도, 시간은 초이며 실제 SI 환산은 코드에서 확인되지 않는다.
+# 매개변수가 커질 때의 영향은 조건을 통과하는 범위 또는 계산 상한의 변화이며
+# 전체 시뮬레이션 결과의 단조 증가를 보장하지 않는다. dt는 속도·위치 적분과
+# 회전 상한에 곱해진다. 이 파일에 없는 로봇 수·반경·SPH 상수와 timeout은
+# final_pdfs.main이 설정한다: count=300, radius=0.8S=0.4608, h=18S=10.368,
+# COMM_RANGE=24S=13.824, 기준 밀도=0.025, timeout=0.5초. Sensing range와
+# COMM_RANGE는 별개 설정이다. 고정 timestep은 HEADLESS에서 1/FPS 후 8분할된다.
+#
+# 아래 DEAD_END 관련 다섯 값은 environment의 import 시점 ROBOT_RADIUS와
+# GRID_SPACING으로 한 번 계산된다. final_pdfs의 이후 반경·간격 재할당이 이 값들을
+# 재계산하지 않는다. 현재 Main Loop에서 해당 값의 직접 참조는 확인되지 않았다.
+#
+# 참조 약어: P=perception, A=anchor_control, F=following_control,
+# B=backtracking_shepherd, I=initial_shepherd, M=final_pdfs.main,
+# R=single_junction_sph_dfs_environment.Robot, D=dfs_logic, G=geometry.
+#
+# [CURRENT] LIDAR_RAYS: 360개, P.AnchorLidar의 균등 각도 ray 수; 증가 시 각해상도 증가.
+# [SHARED] LIDAR_MAX_RANGE: 150S=86.4, P.scan 거리 상한·T 상한·D Marker 범위.
+# [CURRENT] ANCHOR_ROBOT_SENSING_RANGE: 150S=86.4, M의 Anchor 주변 관측 반경.
+# [CURRENT] ROBOT_SENSING_RANGE: 24S=13.824, M의 개별 관측 반경; 통신 반경과 별개.
+# [SHARED] FOLLOWING_GAIN: 2 1/s, F에서 v=K(d-d_target)방향의 비례 이득.
+# [SHARED] FOLLOWING_TARGET_DISTANCE: 4S=2.304, F의 목표 중심 간 거리.
+# [SHARED] FOLLOWING_MAX_SPEED: 11S=6.336 거리/초, F 추종/결합 상한 및 보정 기준.
+# [CURRENT] BACKTRACK_ANCHOR_SPEED_RATIO: 0.5, 다음 Anchor 속도 상한에 곱함.
+# [CURRENT] BACKTRACK_ANCHOR_FORWARD_SPEED: 3.168 거리/초, M의 활성 복귀 속도 상한.
+# [SHARED] FOLLOWING_EPSILON: 1e-6 거리, F의 영거리 방향 정규화 회피 임계값.
+# [CURRENT] SHEPHERD_LOCAL_SPH_DENSITY_RATIO: 1.2, R.update_local_sph에서
+# local_density/reference_density가 이 값보다 클 때 보정 활성화.
+#
+# [SHARED] W_TAU_NOISE_FRACTION: 0.05, P threshold 상한과 TAU 계산에 사용.
+# [CURRENT] W_TAU_ALPHA: 0.30, P의 T=lower+alpha(upper-lower) 보간 비율.
+# [CURRENT] ADAPTIVE_W_MARGIN_RATIO: 0.05, P의 lower=W(1+margin) 여유 비율.
+# [SHARED] W_TAU_MERGE_GAP_DEG: 3도, STATIONARY_ASSOCIATION_TOLERANCE의 입력.
+# [SHARED] W_TAU_MIN_OPENING_WIDTH_DEG: 5도, 동일 association 허용각의 입력.
+# 위 두 상수는 현재 P의 Opening grouping 자체에서 직접 참조되지 않는다.
+# [UNVERIFIED] W_TAU_BOUNDARY_SEARCH_DEG=6도, W_TAU_GRADIENT_MAD_SCALE=4,
+# W_TAU_MIN_GRADIENT_THRESHOLD=0.05: 현재 modules Python의 직접 읽기 미확인.
+# P의 현재 경계 탐색은 상수가 아닌 ±6 index를 사용한다.
+# [CURRENT] ANCHOR_YAW_DEG=-90도, M의 초기 heading.
+# [SHARED] ANCHOR_FORWARD_SPEED=24S=13.824 거리/초, A의 통로/탐색 전진 기준.
+# [CURRENT] ANCHOR_CENTERING_SPEED=48S=27.648 거리/초, A의 중심 전후 속도 상한.
+# [CURRENT] ANCHOR_BRANCH_ENTRY_MARGIN=5S=2.88, M의 Branch 진입 거리 여유.
+# [SHARED] ANCHOR_LATERAL_GAIN=0.8 1/s, A의 좌우 거리차→횡속도 이득.
+# [SHARED] ANCHOR_MAX_LATERAL_SPEED=6S=3.456 거리/초, A의 통로 횡속도 상한.
+# [CURRENT] ANCHOR_CENTER_MAX_LATERAL_SPEED=10S=5.76 거리/초, 중심 이동 횡상한.
+# [CURRENT] ANCHOR_LOCAL_CENTER_GAIN=7 1/s, A의 목표 중심 오차→속도 이득.
+# [CURRENT] ANCHOR_LOCAL_CENTER_TOLERANCE=1S=0.576, 중심 도착 거리 허용치.
+# [CURRENT] ANCHOR_CENTER_STABLE_SCANS=3, M의 중심 도착 연속 확인 횟수.
+# [CURRENT] ANCHOR_ENTRANCE_STATIONARY_SCANS=5, M의 중심 목표 표본 수 기준.
+# [CURRENT] LATERAL_BASELINE_SAMPLES=10, P의 좌우 baseline 중앙값 표본 수.
+# [SHARED] TAU=86.4×0.05=4.32 거리, 입구 jump 임계값 계산에 사용.
+# [CURRENT] LATERAL_RANGE_JUMP_THRESHOLD=2×TAU=8.64 거리, P 양쪽 변화 임계값.
+# [CURRENT] STATIONARY_MIN_PERSISTENT_OBSERVATIONS=24회, P track 최소 관측 수.
+# [CURRENT] STATIONARY_PERSISTENCE_RATIO=0.60, P track 관측 횟수/전체 sample 하한.
+# [CURRENT] STATIONARY_ASSOCIATION_TOLERANCE_DEG=max(2×3,5)=6도, P track 매칭.
+# [CURRENT] ANCHOR_TARGET_SAMPLE_TOLERANCE=2S=1.152 거리, M의 중심 표본 안정성.
+# [UNVERIFIED] FRONT_OPENING_MAX_ABS_ANGLE=45도, 현재 modules 직접 읽기 미확인.
+# [UNVERIFIED] FINAL_SIDE_MERGE_STABLE_SCANS=8, FINAL_BASE_RETURN_STABLE_SCANS=8:
+# M의 기존 최종 복귀 연속 frame 기준; 현재 분산 active에서 연결은 미확인.
+#
+# [CURRENT] ANCHOR_EXPLORE_HALF_FOV_DEG=90도, P free-gap 탐색 반각.
+# [SHARED] ANCHOR_TRAVERSABLE_RANGE=0.6W=16.2432, P gap 및 A 전진 판정 거리.
+# [CURRENT] ANCHOR_MIN_FREE_GAP_WIDTH_DEG=12도, P의 유효 gap 최소 각폭.
+# [SHARED] ANCHOR_MAX_TURN_RATE_DEG=140도/초, A의 회전량 상한=값×dt.
+# [CURRENT] ANCHOR_MIN_EXPLORE_SPEED=3S=1.728 거리/초, A gap 속도 보간 하한.
+# [CURRENT] DEAD_END_CONFIRM_FRAMES=3, M의 gap 부재 연속 frame 기준.
+# [CURRENT] ANCHOR_FRONT_TARGET_GAP_ROWS=2, A의 목표 선두 간격 배수.
+# [CURRENT] ANCHOR_FRONT_GAP_GAIN=1.5 1/s, A의 선두 간격 오차 속도 보정.
+# [CURRENT] ANCHOR_FRONT_LATERAL_MARGIN_ROWS=1, A의 후보 횡폭 여유 배수.
+# [CURRENT] ANCHOR_FRONT_OBSERVATION_HOPS=2, A의 후보 깊이=값×COMM_RANGE.
+# [CURRENT] MARKER_DETECTION_RANGE=LIDAR_MAX_RANGE=86.4 거리, D Marker 거리 상한.
+# [CURRENT] MARKER_HALF_ANGLE_DEG=20도, D의 Marker 전방 반시야각.
+# [CURRENT] MARKER_LINE_OF_SIGHT_MARGIN=2S=1.152 거리, D의 벽 가시성 여유.
+# [CURRENT] MARKER_ACTIVATION_DISTANCE=W=27.072 거리, M의 Marker 탐지 활성 odometry.
+#
+# [UNVERIFIED] BACKTRACK_SHEPHERD_SPACING_RATIO=1, B의 이전 대형 간격 배수.
+# [UNVERIFIED] SHEPHERD_CONTROL_FORM/ALIGNING/PUSH/CORNER_HOLD/LOCAL_SPH/FAULT:
+# 해당 문자열 상수는 modules에서 직접 읽는 곳이 확인되지 않았다. 동일 문자열을
+# 리터럴로 비교하는 다른 코드는 존재하므로 문자열 상태 자체가 미사용이라는 뜻은 아니다.
+# [UNVERIFIED] ENABLE_DYNAMIC_RECRUITMENT=True: M의 이전 중앙 동적 모집 분기 조건.
+# [UNVERIFIED] BACKTRACK_INITIAL_HOPS=2: 직접 읽기 미확인; 현재 최대 Hop과 다르다.
+# [UNVERIFIED] BACKTRACK_CORNER_MIN_TURN_DEG=30, EXIT_ANGLE_DEG=12도: A의 이전
+# 코너 감지/재획득 임계값. EXIT_STABLE_SCANS=3은 직접 읽기 미확인.
+# [UNVERIFIED] BACKTRACK_PUSH_SPEED_RATIO=0.65, WALL_DETACH_SPEED_RATIO=0.35,
+# CONTACT_ACCEL_RATIO=2.5: B의 기존 PUSH·벽 이탈·접촉 가속도 배수.
+# [UNVERIFIED] SHEPHERD_SPH_EQUILIBRIUM_NEIGHBORS=2 및 SUPPORT_RADIUS_RATIO=3:
+# B의 이전 Shepherd 전용 기준 밀도 및 smoothing 반경 계산에 사용.
+# [SHARED] SHEPHERD_SPH_GAIN=1, SHEPHERD_SPH_DAMPING=4 1/s,
+# SHEPHERD_SPH_MAX_CORRECTION_RATIO=0.35: R.update_local_sph와 B의 기존 복구가
+# 사용. 현재 보정 속도 상한은 0.35×FOLLOWING_MAX_SPEED=2.2176 거리/초.
+#
+# [UNVERIFIED] BACKTRACK_DEAD_END_ONE_HOP_DEPTH, BACKTRACK_DEAD_END_GAP_TOLERANCE,
+# BACKTRACK_DEAD_END_WALL_HOPS=1, BACKTRACK_WALL_SEED_GAP, BACKTRACK_WALL_HOP_RADIUS:
+# 아래 수식대로 import 시 정의되지만 현재 modules 직접 읽기는 확인되지 않았다.
+# [UNVERIFIED] BACKTRACK_REVERSE_SPEED_THRESHOLD=0.5S=0.288 거리/초,
+# BACKTRACK_REVERSE_RATIO_THRESHOLD=0.60, BACKTRACK_REVERSE_MIN_ROBOTS=8,
+# BACKTRACK_REVERSE_STABLE_SCANS=3, SWARM_RETURN_STABLE_SCANS=3,
+# BACKTRACK_FLOW_EVAL_HOPS=3: B/M의 이전 역류·복귀 조건과 깊이 배수다.
+# [SHARED] ENTRANCE_CAPTURE_MARGIN=2S=1.152 거리, I 후보 횡범위 및 B 복귀 margin.
+# [CURRENT] ENTRANCE_DEPTH_CAPTURE_MARGIN=5S=2.88 거리, I 후보 입구 깊이 여유.
+# [CURRENT] INITIAL_SHEPHERD_HOPS=3, I의 seed 기준 최대 확장 Hop 수; 최종 봉쇄
+# 판정은 별도의 투영 최대 gap이며 required_hop_ready는 그 조건에 사용되지 않는다.
+# [UNVERIFIED] INITIAL_SHEPHERD_FRONT_BAND_ROWS=1.5,
+# INITIAL_SHEPHERD_HOP_DEPTH_TOLERANCE_RATIO=0.5, FRONT_EDGE_SEARCH_DEG=60도,
+# FRONT_MOUTH_WIDTH_MIN_RATIO=0.65, FRONT_MOUTH_WIDTH_MAX_RATIO=1.35,
+# FRONT_MOUTH_LATERAL_TOLERANCE=0.35W=9.4752: modules 직접 읽기 미확인.
+# [SHARED] ROBOT_DRAW_RADIUS=2 및 WALL_DRAW_WIDTH=2 pixel, rendering과 다음 값 사용.
+# [SHARED] WALL_CONTACT_RADIUS=3 pixel, G의 벽 검사 및 I의 Guard 투영 반경 등에 사용;
+# runtime ROBOT_RADIUS=0.4608과 별개이며 두 값의 최댓값을 쓰는 곳이 있다.
+# [CURRENT] MOTION_HISTORY_FRAMES=15 frame, M의 이동 이력 deque 길이.
+# [UNVERIFIED] MOTION_MIN_DISPLACEMENT=1e-4 거리, modules 직접 읽기 미확인.
+# [UNVERIFIED] BACKTRACK_HOP_POLICY='FIXED', BACKTRACK_MAX_HOPS=4: M의 이전
+# adaptive 모집 분기; 현재 분산 FSM과는 별개다.
+# [SHARED] BACKTRACK_FIXED_HOPS=4: M의 distributed_max_hop과 이전 모집에 재사용.
+# [UNVERIFIED] SHEPHERD_MAX_TURN_RATE_DEG=140도/초와
+# HEADING_ALIGN_TOLERANCE_DEG=2도: M의 이전 heading alignment 분기.
+# Parent 선택 순위·상대 자세 계산에는 이 파일의 별도 임계값이 없고 코드 조건을 쓴다.
+
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from .map_geometry import (

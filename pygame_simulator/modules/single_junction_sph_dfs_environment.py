@@ -1,5 +1,24 @@
 
 
+# 이 파일은 Robot/BaseStation, map·렌더링 상태, SPH 커널·물리, 기존 Base 통신,
+# 이전 독립 DFS/Shepherd 제어와 독립 실행 루프를 함께 정의한다. [CURRENT]는
+# final_pdfs.py의 실제 연결 경로, [SHARED]는 여러 경로의 공통 구현,
+# [UNVERIFIED]는 이전 구현 또는 현재 도달성이 확인되지 않은 경로를 뜻한다.
+# Coverage 24%는 미실행된 분기의 삭제 가능성을 의미하지 않는다.
+#
+# final_pdfs.py는 import 전에 SPH_DFS_LIBRARY_MODE=1을 설정한다. 이 값은
+# 아래 독립 while 루프와 독립 종료 로그/pygame.quit을 건너뛰고 합성 검증을
+# 생략하지만 import 자체를 순수하게 만들지는 않는다. pygame.init(), display/
+# font·map/mask·전역 객체 생성과 하단 initialize_simulation()은 import 중에도
+# 실행된다. final_pdfs.main()은 이후 환경 상수·mask·생성 함수를 다시 설정하고
+# initialize_simulation()을 다시 호출한다. 전역 환경값과 각 Robot 인스턴스는
+# 구분되며 생성 시 읽은 radius 등은 이후 전역값 변경에 자동 동기화되지 않는다.
+#
+# Main Loop는 공통 Anchor broadcast를 range 기반으로 relay한 뒤 각 참여 Robot의
+# 관측 및 동기 이웃 교환을 조정한다. Robot은 수신된 메시지로 Hop·상대 자세·
+# FSM을 계산한다. 이는 중앙 시뮬레이터가 전달을 모사하는 구조이며 실제 RF 지연,
+# 센서 잡음, 비동기 수렴을 검증하는 구현이라고 단정할 수 없다.
+
 from __future__ import annotations
 
 import csv
@@ -1412,6 +1431,9 @@ def limit_vector(vector: pygame.Vector2, maximum_length: float) -> pygame.Vector
     return vector
 
 # Spiky_kernel : w(r,h) -> 가까운 로봇은 밀도에 많이 기여하고, 먼 로봇은 적게 기여한다
+# [SHARED] Main Loop 일반 밀도와 perception의 개별 local 밀도에서 사용하는
+# 2D kernel. 0<=r<=h면 W=10/(πh²)(1-r/h)³, 범위 밖은 0; 거리와 h는
+# 시뮬레이터 거리 단위이고 반환은 거리^-2 척도다. 별도 질량 계수는 없다.
 def spiky_kernel(distance: float, h: float) -> float:
     if distance < 0.0 or distance > h:
         return 0.0
@@ -1419,6 +1441,8 @@ def spiky_kernel(distance: float, h: float) -> float:
     return 10.0 / (math.pi * h * h) * q**3
 
 # Spiky_kernel_gradient : Gradient(w(r,h)) -> 커널이 어느 방향으로 얼마나 변하는지 계산 /r_ij : 두 로봇 사이의 위치 차이 벡터 / (r_ij / distance) : 단위벡터
+# [SHARED] swarm_control의 압력·점성 계산에 사용. 0<r<=h에서
+# ∇W=-30/(πh³)(1-r/h)²(r_ij/r), 영거리/범위 밖은 영벡터다.
 def spiky_gradient(r_ij: pygame.Vector2, h: float) -> pygame.Vector2:
     distance = r_ij.length()
     if distance <= EPSILON or distance > h:
@@ -1904,8 +1928,23 @@ class BaseStation:
         self.received_sequence = -1
 
 
+# [CURRENT/SHARED] 인스턴스는 world 물리 상태와 개별 분산 제어 상태를 함께
+# 보관한다. final_pdfs는 각 substep 통신/FSM 후 별도 swarm_control 또는 Shepherd
+# controller로 이동한다. 독립 시뮬레이터의 update()는 다른 motion 경로다.
+# 물리 위치는 world 좌표, heading은 도, 속도는 거리/초, 가속도는 거리/초²다.
+# 별도의 self.mass 초기화는 확인되지 않는다. 밀도/압력은 SPH 모델 값이다.
+# RobotState Enum은 별도 self.state가 아니라 check_state_transition()에서
+# 문자열과 비교하고 문자열을 반환한다. role과 독립적으로 동기화할 state 속성은 없다.
+# role_branch/role_frozen/role_frozen_position은 이 생성자에 없으며 initial_shepherd
+# 및 해제 함수가 동적으로 설정한다. 호출 측은 일부 위치에서 getattr 기본값을 쓴다.
 class Robot:
     def __init__(self, x: float, y: float, robot_id: int):
+        # ID 및 world 물리: position=(x,y), previous_position=복사, ingress_lane_x=x,
+        # velocity/acceleration/filtered_acceleration/명령·관측속도는 영벡터,
+        # heading_deg=0도, radius=생성 시 ROBOT_RADIUS. density=0, ratio=1,
+        # pressure=0, SPH/goal 진단 크기=0; role은 문자열 NORMAL로 시작한다.
+        # tracking_error_integral=0, contact_detected=False, contact 시각=-inf,
+        # latest_contact_point=None은 기존 물리/진단 상태다.
         self.robot_id = robot_id
         self.position = pygame.Vector2(x, y)
         self.previous_position = self.position.copy()
@@ -1978,6 +2017,16 @@ class Robot:
         # =================================================
 
         # 현재 작업 모드
+        # mode=EXPLORATION, phase=None; 유효 공통 메시지가 둘을 갱신한다.
+        # anchor_hop=inf 및 hop_parent_id=None은 분산 Hop 경로, parent_id=None은
+        # 별도 Following 대상이다. anchor_directly_connected=False는 Main Loop가
+        # 실제 world 거리로 설정한다. local_observation=None은 감지 범위 내 상대
+        # 위치·거리·heading 관측이며 Anchor/이웃 구분은 perception이 수행한다.
+        # latest_anchor_message=None, neighbor_messages={}는 세션/순번/시각 검사된
+        # 분산 메시지이고 recruitment_info는 기본 무효 RecruitmentInformation이다.
+        # 상대 Anchor position/heading=None, valid/behind=False, max_hop=0으로 시작.
+        # following 및 최종 명령은 local 영속도, type=STOP; local density/ratio=0,
+        # pressure_active=False, spacing_velocity=world 영속도로 시작한다.
         self.mode = RobotMode.EXPLORATION
 
         # 현재 Backtracking 진행 단계
@@ -2042,6 +2091,10 @@ class Robot:
         self.shepherd_spacing_velocity = pygame.Vector2()
 
 
+        # [UNVERIFIED: 이전 독립 제어] 아래 shepherd_anchor/origin/branch/return,
+        # final_return*, frontier_local_lateral, junction_guard*, relay*는 기존 대형·
+        # Guard·복귀 제어 상태다. 값은 None/-1/False로 시작하며 현재 분산 Following
+        # 역할 전환이 이 전체 필드를 갱신한다고 가정하지 않는다.
         self.shepherd_anchor: Optional[pygame.Vector2] = None
         self.shepherd_origin: Optional[pygame.Vector2] = None
         self.shepherd_branch: Optional[str] = None
@@ -2066,6 +2119,11 @@ class Robot:
         self.is_branch_leader = False
         self.relay_anchor: Optional[pygame.Vector2] = None
         self.relay_index = -1
+        # [SHARED/이전] local_branch_states는 전역 branch_states 복사본이며
+        # known_visited*, local_*_by_uid, ingress/return 및 pebble_*는 독립 DFS의
+        # 로컬 지식·Marker 이력이다. dict/set은 빈 상태, 관련 대상은 None,
+        # completion_epoch=0, metric 플래그=False로 시작한다. 현재 Main Loop의
+        # branch_states dict와 같은 객체가 아니며 Base 통신이 일부 지식을 갱신한다.
         self.local_branch_states = branch_states.copy()
         self.known_visited_branches: set[str] = set()
         self.known_visited_branch_uids: set[str] = set()
@@ -2092,6 +2150,9 @@ class Robot:
         self.metric_pebble_guidance_active = False
         self.metric_inside_visited_uids: set[str] = set()
         self.metric_pebble_recovery_seen_uids: set[str] = set()
+        # [UNVERIFIED/이전] branch_vote/결정·transfer/base_reserve·bridge 목표는
+        # 이전 분산 투표/연결 제어 상태다. 기본 None/False, confidence=0,
+        # parent_branch='BOTTOM', bridge_index=-1, known_junction_states={}이다.
         self.branch_vote: Optional[str] = None
         self.branch_vote_confidence = 0.0
         self.distributed_branch_decision: Optional[str] = None
@@ -2104,6 +2165,10 @@ class Robot:
         self.comm_bridge_index = -1
         self.comm_bridge_branch: Optional[str] = None
 
+        # [SHARED: 기존 Base 통신] comm_neighbors=[], connected_to_base=False,
+        # comm_hop=-1, comm_parent=None, comm_path_margin=-inf; received_*는
+        # None 또는 sequence=-1로 초기화한다. 이 값은 Anchor 기반 anchor_hop,
+        # hop_parent_id, neighbor_messages와 별도다. frame 통신 갱신이 덮어쓴다.
         self.comm_neighbors: list[object] = []
         self.connected_to_base = False
         self.comm_hop = -1
@@ -2125,6 +2190,8 @@ class Robot:
             "SHEPHERD": 0.0,
         }
 
+    # [UNVERIFIED] 독립 Robot.update()가 실제 변위 길이를 전체/역할별로 누적한다.
+    # final_pdfs의 분산 이동 경로가 이 메서드를 호출한다고는 확인되지 않았다.
     def _record_motion(self):
         distance = self.position.distance_to(self.previous_position)
         self.total_distance += distance
@@ -2137,6 +2204,10 @@ class Robot:
     # Anchor Broadcast Reception
     # =====================================================
 
+    # [CURRENT] 중앙 relay가 각 round에 호출. 메시지 timestamp가 현재 시각 기준
+    # 0<=경과<=timeout인지 검사하고 (session_id,sequence)가 저장된 것보다 클 때만
+    # latest_anchor_message에 저장해 True 반환한다. timestamp가 더 새도 같은
+    # session/sequence면 교체하지 않는다. session 일치 검사는 이후 갱신에서 한다.
     def receive_anchor_broadcast(
         self,
         message,
@@ -2168,6 +2239,10 @@ class Robot:
     # Neighbor Distributed-state Reception
     # =====================================================
 
+    # [CURRENT] 중앙 delivery 이후 호출. NeighborBroadcastMessage 형식과 유효한
+    # Anchor 메시지, 동일 session/sequence, timeout을 검사하고 sender별 이전
+    # 메시지보다 새 경우에만 neighbor_messages에 보관해 True를 반환한다.
+    # Main Loop가 매 동기 round마다 수신 dict를 비워 같은 sequence의 다음 snapshot도 받는다.
     def receive_neighbor_broadcast(
         self,
         message,
@@ -2202,6 +2277,8 @@ class Robot:
         self.neighbor_messages[message.sender_id] = message
         return True
 
+    # [CURRENT] 현재 Anchor sequence와 지정 session·시간에 맞는 보관 메시지 tuple.
+    # Hop/자세/Following 계산에 사용하며 통신 거리 검사는 전달 단계가 수행한다.
     def _valid_neighbor_messages(
         self,
         current_time,
@@ -2225,6 +2302,10 @@ class Robot:
             )
         )
 
+    # [CURRENT] update_communication()이 유효 이웃을 전달한다. 직접 Anchor 통신이면
+    # (1,None), 아니면 유한 정수 Hop>=1 중 (Hop, sender_id) 최솟값+1과 그 ID를
+    # 저장하고 후보가 없으면 (inf,None). 계산은 backtracking_shepherd.py에 위임한다.
+    # hop_parent_id는 통신 경로, parent_id는 Following 대상이므로 서로 다를 수 있다.
     def update_distributed_hop(
         self,
         current_time,
@@ -2246,6 +2327,14 @@ class Robot:
             anchor_directly_connected=self.anchor_directly_connected,
         )
 
+    # [CURRENT] Robot-local Anchor 위치·heading 및 유효/후방 플래그를 먼저 초기화.
+    # 직접 관측 위치와 heading이 모두 있으면 이를 우선한다. 없으면 관측된 이웃의
+    # 유효 session/sequence 메시지 중 pose_valid 및 neighbor.hop<own_hop을 만족하는
+    # 최소 (hop,ID)를 고른다. Hop Parent와 반드시 같지 않다.
+    # p_RA=p_RN+R(θ_RN)p_NA, θ_RA=normalize(θ_RN+θ_NA)로 합성한다.
+    # Anchor frame의 Robot 위치 -R(-θ_RA)p_RA의 x<0이면 후방이다. 관측 부재,
+    # 메시지 부재 또는 합성 실패면 None/False 유지. heading의 유한성은 합성기가
+    # 검사하지만 벡터 성분과 직접 관측 heading의 유한성을 이 메서드가 별도 검사하지 않는다.
     def update_relative_pose(
         self,
         current_time,
@@ -2352,6 +2441,10 @@ class Robot:
             self.anchor_relative_heading,
         )
 
+    # [CURRENT] update_communication() 끝에서 RecruitmentInformation 생성.
+    # hop=anchor_hop, visible=직접 관측, pose_valid 및 behind=자세 결과,
+    # is_valid=Anchor 메시지 유효 AND 자세 유효 AND 1<=hop<inf. max_hop 상한과
+    # 후방 판정은 robot_fsm이 별도 검사하며 직접 가시성은 모집 필수가 아니다.
     def update_recruitment_info(
         self,
         anchor_message_valid,
@@ -2373,6 +2466,10 @@ class Robot:
             ),
         )
 
+    # [CURRENT] Main Loop가 round 시작 시 호출. 현재 Anchor 메시지가 없거나
+    # sequence가 다르면 None; 아니면 sender/session/sequence/time, Hop, local
+    # Anchor 위치(x,y), 상대 heading과 유효 flag를 담는다. 자세가 없으면 수치
+    # 0을 넣지만 pose_valid=False로 구분한다. 실제 직렬화·무선 송신은 이 경로에 없다.
     def build_neighbor_broadcast(
         self,
         current_time,
@@ -2406,6 +2503,11 @@ class Robot:
     # Individual Communication Update
     # =====================================================
 
+    # [CURRENT] 각 통신 snapshot 수신 후 호출. Anchor 메시지의 시간·선택된
+    # session/sequence가 유효하면 mode/phase/max_hop을 복사하고 Hop → 상대 자세
+    # → 모집 정보 순으로 갱신한다. 무효면 Hop=inf, Hop/Following Parent와 자세를
+    # 초기화하고 무효 모집 정보를 만든다. mode/phase 자체는 이 무효 분기에서
+    # 초기화하지 않는다. 현재 timeout은 final_pdfs의 0.5초이며 입력 단위는 초다.
     def update_communication(
         self,
         current_time,
@@ -2455,6 +2557,14 @@ class Robot:
     # Individual FSM State Update
     # =====================================================
 
+    # [CURRENT] 통신 round 후 check_state_transition(role,mode,phase,정보,max_hop).
+    # 초기 모집은 적격 NORMAL→SHEPHERD, REPOSITIONING은 유지, HOP_REINITIALIZATION은
+    # 적격 여부로 재분류, ACTIVE는 적격 시 모집/부적격 시 해제한다. 적격 조건은
+    # 유효 정보·상대 자세·Anchor 후방·1<=hop<=max_hop이다. RETURN_COMPLETE는
+    # NORMAL 복귀 분기가 있으나 Main Loop에서 이 phase 전달 경로는 확인되지 않았다.
+    # SHEPHERD→NORMAL이면 parent_id만 여기서 초기화하며 velocity·role_branch 등은
+    # release_robot_to_normal()처럼 일괄 초기화하지 않는다. frozen/MARKER 제외는
+    # 주로 Main Loop 참여자 필터에서 수행한다. 반환값은 갱신 role이다.
     def update_state(self, max_hop):
 
         # 기존 역할 저장
@@ -2482,6 +2592,16 @@ class Robot:
     # Individual Following Update
     # =====================================================
 
+    # [CURRENT] update_shepherd_controller()에서 호출. SHEPHERD, BACKTRACKING,
+    # ACTIVE phase, local 관측, 유효 모집/상대 자세, 미만료 Anchor 메시지가 모두
+    # 필요하다. 아니면 Parent를 지우고 STOP/영 local 속도 반환.
+    # 현재 session/sequence의 이웃 Hop으로 compute_shepherd_following()을 호출한다.
+    # Anchor 직접 관측이 있으면 DIRECT, 없으면 관측 이웃 중 1<=hop<own_hop 후보.
+    # 유효한 이전 Parent를 유지하고 없으면 (거리,ID) 최소를 선택한다. 이웃 역할
+    # 제한이 없어 NORMAL도 Parent가 될 수 있다. 없으면 STOP; Hop Parent와 별개다.
+    # 거리 d, 목표 d0, 상대 단위방향 u에 v=clip_length(gain×(d-d0)u,max_speed).
+    # 조건은 감소 Hop을 강제하지만 현재 관측·메시지 단절 및 STOP이 가능하므로
+    # 모든 참여 로봇을 연결한 spanning tree를 항상 보장하지 않는다.
     def update_following(
         self,
         anchor_id,
@@ -2581,6 +2701,16 @@ class Robot:
     # Individual Shepherd Local SPH
     # =====================================================
 
+    # [CURRENT] controller가 먼저 계산한 유효 DIRECT/PARENT Following과 유효
+    # 모집/관측 및 ACTIVE BACKTRACKING일 때만 판단한다. 자신의 센싱 범위 내
+    # observation.neighbors 중 h 이내로 kernel 밀도를 구해 reference_density와
+    # 비교하고 ratio>설정 임계값이면 보정한다. 관측은 Anchor를 neighbors에서 분리한다.
+    # 입력 sph_acceleration_world는 Main Loop가 Anchor를 제외한 전체 swarm grid에서
+    # pressure+viscosity로 미리 계산한 이 Robot의 가속도다. 따라서 밀집 판정의
+    # 관측 이웃과 가속도 계산 이웃이 다를 수 있고 완전히 국소 분산 SPH는 아니다.
+    # w←max(0,1-damping·dt)w + gain·a_world·dt; 길이를 ratio×FOLLOWING_MAX_SPEED로
+    # 제한하고 -heading만큼 회전한 Robot-local 속도(거리/초)를 반환한다. 조건 불충족
+    # 또는 과밀하지 않으면 spacing_velocity를 0으로 초기화한다.
     def update_local_sph(
         self,
         reference_density,
@@ -2693,6 +2823,12 @@ class Robot:
     # Integrated Shepherd Motion Controller
     # =====================================================
 
+    # [CURRENT] Main Loop의 비고정 ACTIVE Shepherd 분기에서 매 physics substep 호출.
+    # update_following → update_local_sph 순으로 계산한다. 유효 추종이 아니면
+    # 최종 local 명령 0; 아니면 v_local=clip_length(v_follow+v_sph,FOLLOWING_MAX_SPEED).
+    # Main Loop는 +heading 회전으로 world 속도로 바꾸고 move_sph_by_axes()에
+    # 속도×dt를 전달한다. 기본 호출은 벽만 검사하고 NORMAL처럼 일반 SPH 속도
+    # 적분을 다시 하지 않는다. 출력은 Robot-local 속도(거리/초)다.
     def update_shepherd_controller(
         self,
         anchor_id,
@@ -2772,6 +2908,9 @@ class Robot:
 
 
 
+    # [UNVERIFIED: 이전 독립 Robot controller] PEBBLE/RELAY 고정, 기존 Guard·
+    # Shepherd·SPH 이동과 충돌 처리를 포함한다. final_pdfs의 현재 분산 물리는
+    # 별도 swarm_control/Main Loop를 사용하며 본 메서드의 기존 Coverage 본문은 미기록.
     def update(self, dt: float):
         old_position = self.position.copy()
 
@@ -3156,6 +3295,8 @@ class Robot:
         self.previous_position = old_position
         self._record_motion()
 
+    # [UNVERIFIED: 독립 렌더러] 현재 final_pdfs는 rendering.draw_robots를 사용한다.
+    # 이 메서드의 이전 Coverage 본문은 미기록이며 독립 실행의 사용 가능성은 별개다.
     def draw(self, surface, color_reference_density, show_density_color):
         x, y = round(self.position.x), round(self.position.y)
         if self.role == "PEBBLE":
@@ -5693,6 +5834,8 @@ def physics_cell_key(position):
     )
 
 
+# [SHARED] 각 world 위치를 SPH_CELL_SIZE 격자에 넣은 dict를 반환한다.
+# final_pdfs는 Anchor 제외 swarm으로 구성하고 각 substep 밀도/힘 계산에 사용한다.
 def build_physics_grid(robots):
     grid = {}
     for robot in robots:
@@ -5703,6 +5846,8 @@ def build_physics_grid(robots):
     return grid
 
 
+# [SHARED] 해당 cell 및 주변 3×3 cell의 후보를 yield한다. 실제 h 이내 거리
+# 검사는 compute_densities/compute_sph_only_forces가 따로 한다.
 def iter_physics_neighbor_candidates(robot, grid):
     cx, cy = physics_cell_key(robot.position)
     for dx in (-1, 0, 1):
@@ -6086,6 +6231,8 @@ def get_backtrack_bridge_stats(robots) -> dict[str, object]:
     }
 
 
+# [SHARED: 기존 Base 통신] world 거리·LOS와 이웃 수 제한으로 comm_neighbors를
+# 재구성한다. 이는 현재 분산 Anchor broadcast의 거리 기반 relay와 별개다.
 def update_communication_neighbors(robots, grid):
     """Build a sparse local mesh and explicit Base links with LOS checks."""
     range_sq = COMM_RANGE**2
@@ -6169,6 +6316,9 @@ def pebble_flow_state_from_marker(
     )
 
 
+# [SHARED: 기존 Base 통신] 이전 Pebble 정보를 한 frame에 한 이웃 hop씩 복사하여
+# known_pebble_flow_states/known_visited*/local_branch_states 등을 갱신한다.
+# final_pdfs의 중앙 branch_states 및 분산 모집 정보와는 다른 저장소다.
 def propagate_local_visited_knowledge(robots) -> None:
     """Exchange complete Pebble facts one local communication hop per frame."""
     global pebble_rx_logged
@@ -6219,6 +6369,10 @@ def propagate_local_visited_knowledge(robots) -> None:
                 )
 
 
+# [SHARED: 기존 Base 통신] Base-rooted 연결을 graph로 계산해 connected_to_base,
+# comm_parent, comm_hop, comm_path_margin 및 received_*를 다시 쓴다. 경로 선택은
+# 최소 edge 여유의 최대화이며 Anchor 기반 최단 hop과 같지 않을 수 있다. Base가
+# 없으면 즉시 반환한다. known_junction_states 등 이전 지식 필드도 갱신한다.
 def propagate_base_message(robots):
     """Compute Base-rooted paths and observe the peer-consensus state.
 
@@ -6332,6 +6486,12 @@ def propagate_base_message(robots):
             }
 
 
+# [SHARED] final_pdfs는 pause가 아닐 때 frame당 한 번 이웃 graph→Pebble 지식→
+# Base 연결/메시지 순으로 호출하며 통신 링크 렌더링에도 사용한다. 이 세 함수는
+# role, anchor_hop, hop_parent_id, parent_id, latest_anchor_message 및 분산
+# neighbor_messages를 직접 덮어쓰지 않는다. 다른 공통 Robot 필드는 갱신되므로
+# 이전 독립 제어에 간접 영향이 가능하다. 확인한 현재 분산 Hop/FSM/Following은
+# 이 Base 통신 필드가 아니라 별도 Anchor 메시지·관측을 사용한다.
 def update_communication_system(robots, grid):
     update_communication_neighbors(robots, grid)
     propagate_local_visited_knowledge(robots)
@@ -11911,6 +12071,10 @@ def release_shepherd_line_at_junction(
 # =========================================================
 
 
+# [SHARED] 자신 W(0,h)와 유효 grid 이웃의 W(r,h)를 합해 density>=EPSILON을
+# 저장한다. 자신, PEBBLE 및 is_lidar_robot 이웃은 제외하며 LiDAR 로봇 자신은
+# 자기 기여만 가진다. final_pdfs의 swarm에는 Anchor가 제외되고 고정 Guard·
+# Marker/Shepherd는 포함될 수 있다. 개별 센싱 기반 local density와는 다르다.
 def compute_densities(robots, grid):
     self_contribution = spiky_kernel(0.0, SMOOTHING_LENGTH)
     h_sq = SMOOTHING_LENGTH**2
@@ -12178,6 +12342,9 @@ def compute_initial_junction_soft_wall_force(
 # Individual SPH Pressure
 # =========================================================
 
+# [SHARED] ρ, 기준 ρ0에 대해 P=PRESSURE_GAIN×ρ×((ρ/max(ρ0,ε))^
+# STIFFNESS_EXPONENT-1). positive_only면 음압을 0으로 자른다. 현재
+# compute_pressures는 False를 전달한다. 값은 시뮬레이터 모델 단위다.
 def compute_individual_pressure(
     density: float,
     reference_density: float,
@@ -12210,6 +12377,8 @@ def compute_individual_pressure(
     return pressure
 
 
+# [SHARED] 각 Robot의 density_ratio와 pressure를 설정한다. LiDAR 로봇은
+# ratio=1, pressure=0; final_pdfs는 reference_density=0.025를 사용한다.
 def compute_pressures(robots, reference_density):
 
     for robot in robots:
@@ -14389,6 +14558,11 @@ def reset_dfs_state():
     metrics = ExperimentMetrics()
 
 
+# [SHARED] DFS 전역 상태 reset→선택된 생성 함수로 Robot 생성→초기 grid 밀도,
+# 간격 기반 기준 밀도 및 표시 기준 밀도 계산→기존 Base 통신 갱신→tuple 반환.
+# library mode는 합성 검증만 생략하며 이 함수 자체의 import 시 실행은 막지 않는다.
+# final_pdfs는 자신의 파라미터와 생성 함수를 설정한 뒤 이 함수를 다시 호출하고
+# 반환된 spacing 기준 밀도 대신 0.025를 실제 SPH 기준으로 사용한다.
 def initialize_simulation():
     reset_dfs_state()
 
@@ -14420,6 +14594,8 @@ def initialize_simulation():
     return robots, reference_density, color_reference_density
 
 
+# [SHARED] 조건문 밖이므로 library import에서도 최초 Robot 생성과 전역 초기화가
+# 실행된다. 이 전역 robots와 final_pdfs.main()의 후속 robots는 구분해야 한다.
 robots, reference_density, color_reference_density = initialize_simulation()
 
 # =========================================================
@@ -14429,6 +14605,10 @@ robots, reference_density, color_reference_density = initialize_simulation()
 # ``final_pdfs.py`` imports this module to reuse the original Robot/SPH
 # implementation.  Keep the simulation loop disabled only for that library
 # use; direct execution retains the existing behavior.
+# [UNVERIFIED: 독립 실행] library mode=1이면 아래 독립 루프는 건너뛴다.
+# 이전 중앙 모집·rigid formation·heading alignment·Base tree/connectivity·
+# pressure push·독립 DFS/Robot.update()는 이 파일에 남아 있다. 일부 helper는
+# final_pdfs가 재사용하지만 독립 루프 전체가 현재 Main Loop라는 뜻은 아니다.
 running = os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1"
 paused = False
 headless_fast = os.environ.get("SPH_DFS_HEADLESS_FAST", "0") == "1"
@@ -14511,6 +14691,8 @@ show_comm_links = SHOW_COMM_LINKS_DEFAULT
 communication_frame_counter = 0
 
 
+# [UNVERIFIED: 독립 시뮬레이션] library mode에서는 본문에 진입하지 않는다.
+# 별도 실행에서의 phase/경로는 final_pdfs의 분산 Phase와 동일하다고 가정하지 않는다.
 while running:
     raw_dt = (
         headless_frame_dt

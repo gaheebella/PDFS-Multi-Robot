@@ -1,3 +1,38 @@
+# [CURRENT] 시뮬레이터 swarm의 초기 배치, SPH 압력·인공 점성 가속도와
+# 축별 이동을 담당한다. SPH는 주변 로봇의 커널 밀도와 상대 운동으로 군집의
+# 간격 및 운동을 조절하는 모델이며, 원판 비관통 충돌 보장과는 다르다.
+# geometry.physical_is_walkable은 벽 검사, environment는 Robot·물리 상수,
+# spatial grid·커널·밀도·압력 계산을 제공한다.
+#
+# final_pdfs의 각 physics substep: Anchor를 제외한 swarm으로 grid 구성 →
+# compute_densities → compute_pressures → compute_sph_only_forces → 기존
+# Backtracking contact 가속도 추가(있을 때 NORMAL만) → 역할별 이동 처리.
+# 물리 grid cell 크기는 현재 h이며 위치를 cell로 나누고 주변 3×3 cell을
+# 후보로 찾은 뒤 실제 거리로 h 이내를 거른다. h는 상호작용 반경이다.
+#
+# Exploration과 분산 Backtracking의 INITIAL_RECRUITMENT, REPOSITIONING,
+# HOP_REINITIALIZATION, ACTIVE_BACKTRACKING 모두 위 공통 계산을 거친다.
+# Anchor는 swarm에서 제외되어 이 계산/일반 적분에 참여하지 않고 별도 제어된다.
+# 고정 Marker/Shepherd도 swarm에 있으면 밀도·힘 계산에 참여한 뒤 위치와
+# 속도가 고정된다. 준비 단계의 해당 BACKTRACKING Shepherd도 이후 정지한다.
+# ACTIVE_BACKTRACKING Shepherd는 계산된 world 가속도를 복사해 조건부 보정에
+# 쓰며 일반 SPH 적분은 건너뛴다. 나머지는 별도 역할 분기에 걸리지 않으면
+# integrate_sph_only_robot()으로 이동한다. Marker 고정 여부는 role 문자열이
+# 아니라 role_frozen 조건으로 결정된다.
+#
+# 일반 밀도는 자기 커널과 grid 이웃을 합산하되 PEBBLE·LiDAR 이웃을 제외한다.
+# 따라서 범위 안의 Shepherd/Marker는 NORMAL의 밀도에 기여한다. 힘 계산에는
+# 별도 역할 필터가 없어 grid에 든 로봇을 이웃으로 사용한다. 이웃으로 관측된
+# 로봇만 쓰는 Shepherd local density는 Anchor가 neighbors에서 분리되는 등
+# 일반 grid 밀도와 대상이 다를 수 있다. Anchor는 초기 배치 시 밀도 계산에는
+# 포함될 수 있지만 Main Loop swarm 물리 계산에서는 제외된다.
+#
+# [SHARED] 쌍 압력과 축 이동은 이전 Shepherd PUSH/복구에서도 재사용된다.
+# 기본 이동에는 goal force나 별도의 robot-to-robot 비관통 검사가 없다.
+# 이전 PUSH의 contact 가속도는 별도 경로에서 생성되어 조건부로 더해진다.
+# backtracking_shepherd의 비관통 함수는 정의되어 있으나 현재 Main Loop에서
+# 호출된 것은 확인되지 않았다. Coverage 미실행만으로 Legacy로 단정하지 않는다.
+
 from __future__ import annotations
 
 import math
@@ -16,6 +51,12 @@ INITIAL_ANCHOR_ID: int | None = None
 
 # Initial Robot Grid / Anchor Creation
 # Base 영역에 로봇들을 staggered grid 형태로 배치하고, 군집 중앙보다 앞쪽 row의 중앙 로봇을 초기 Anchor로 선택한다.
+# [CURRENT] final_pdfs가 environment.create_grid_robots에 연결하고 grid spawn
+# 시 initialize_simulation()이 호출한다. robot_count개 이하 Robot 목록을 반환하고
+# INITIAL_ANCHOR_ID를 설정한다. dx=GRID_SPACING, dy=√3/3×dx로 아래에서
+# 위쪽 row를 배치하며 홀수 row는 열 수를 하나 줄여 중앙 정렬한다. 영역을
+# 벗어나면 조기 종료한다. 사용 row 중 중앙 인덱스+16(마지막으로 제한)의
+# 중앙 열 ID가 Anchor다. 이는 runtime 위치 탐색이 아닌 초기 슬롯 선택이다.
 def create_staggered_grid_robots(
     robot_count: int,
 ) -> list[environment.Robot]:
@@ -175,7 +216,11 @@ def create_staggered_grid_robots(
 
 
 # =========================================================
-# Shared SPH Pairwise Pressure Force
+# Shared SPH Pairwise Pressure Force [SHARED]
+# 입력 r_ij=position_i-position_j는 world 거리 벡터, ρ_i/ρ_j는 커널 밀도,
+# P_i/P_j는 코드의 압력, h는 거리 단위다. 반환 벡터는 코드에서 가속도
+# 구성항으로 취급되며 별도의 질량 곱/나눗셈은 없다. SI 물리 단위로 보정된
+# 질량·힘이라는 근거는 코드에 없다.
 # =========================================================
 
 def compute_sph_pair_pressure_force(
@@ -187,6 +232,10 @@ def compute_sph_pair_pressure_force(
     smoothing_length: float,
 ) -> pygame.Vector2:
 
+    # compute_sph_only_forces()가 호출한다. r² <= EPSILON 또는 r > h면 0.
+    # 0 < r <= h에서 q=1-r/h, ∇W=-30/(πh³)q²(r_ij/r).
+    # f_ij=-(P_i/max(ρ_i²,ε)+P_j/max(ρ_j²,ε))∇W를 반환한다.
+    # 압력이 음수일 수 있으므로 항상 반발력만 뜻하지는 않는다.
     # 1. 두 로봇 사이의 거리
     distance_sq = relative_offset.length_squared()
 
@@ -220,7 +269,7 @@ def compute_sph_pair_pressure_force(
 
 
 # =========================================================
-# SPH Internal Force
+# SPH Internal Force [CURRENT]
 #
 # 각 로봇의 주변 이웃에 대해 압력력과 점성력을 계산하고,
 # f_SPH = f_press + f_vis 로 최종 SPH 가속도를 결정한다.
@@ -235,6 +284,18 @@ def compute_sph_only_forces(
     smoothing_length: float | None = None,
 ) -> None:
     """Shared NORMAL / Shepherd SPH pressure and viscosity forces."""
+    # Main Loop는 모든 swarm 로봇과 동일 시점 grid를 전달한다. 이전 개별
+    # Shepherd PUSH도 자체 대상·grid·h로 호출한다 [SHARED]. reference_density는
+    # 이 함수 본문에서 사용되지 않고, 앞선 compute_pressures()에서 사용된다.
+    # 반환값은 없고 각 로봇 acceleration 및 진단 필드를 갱신한다.
+    #
+    # 일반 밀도: W(r,h)=10/(πh²)(1-r/h)³ (0<=r<=h), 그 밖은 0;
+    # ρ_i=max(W(0,h)+ΣW(r_ij,h), ε). 2차원 단위 입자 합이므로 밀도는
+    # 시뮬레이터 거리^-2 척도다. 기준 ρ0는 이 밀도와 같은 척도의 설정값이며
+    # 현재 Main Loop는 spacing 기반 추정치 대신 0.025를 사용한다.
+    # P_i=PRESSURE_GAIN×ρ_i×((ρ_i/max(ρ0,ε))^STIFFNESS_EXPONENT-1).
+    # positive_only=False이므로 음압도 허용한다. PRESSURE_GAIN 등은 코드의
+    # 시뮬레이션 계수이며 SI 단위는 명시되어 있지 않다.
     h = environment.SMOOTHING_LENGTH if smoothing_length is None else smoothing_length
     # SPH 이웃 범위를 제곱거리 형태로 저장
     h_sq = h**2
@@ -272,20 +333,20 @@ def compute_sph_only_forces(
                 smoothing_length=h,
             )
 
-            # 두 로봇의 상대속도로 서로 접근 중인지 확인
+            # 상대속도 v_ij=v_i-v_j와 r_ij의 내적이 음수일 때만 접근 중이다.
             v_ij = robot_i.velocity - robot_j.velocity
             approach = v_ij.dot(r_ij)
 
             # 서로 접근하는 경우에만 artificial viscosity 적용
             if approach < 0.0:
 
-                # 상대 위치와 상대속도로 접근률 mu_ij 계산
+                # μ=h(v_ij·r_ij)/(r²+0.01h²); 분모 보정은 근거리 발산 완화.
                 mu_ij = (
                     h * approach
                     / (distance_sq + 0.01 * h**2)
                 )
 
-                # 각 로봇의 압력/밀도로 local sound-speed 항 계산
+                # c_i²=(P_i+PRESSURE_GAIN×ρ_i)/max(ρ_i,ε), j도 동일.
                 c_i_sq = (
                     robot_i.pressure + environment.PRESSURE_GAIN * robot_i.density
                 ) / max(robot_i.density, environment.EPSILON)
@@ -294,23 +355,26 @@ def compute_sph_only_forces(
                     robot_j.pressure + environment.PRESSURE_GAIN * robot_j.density
                 ) / max(robot_j.density, environment.EPSILON)
 
-                # 두 로봇의 평균 sound-speed와 평균 밀도 계산
+                # c_ij=(√max(c_i²,0)+√max(c_j²,0))/2,
+                # 평균 밀도=(ρ_i+ρ_j)/2. c는 모델 내부 속도 척도다.
                 c_ij = 0.5 * (
                     math.sqrt(max(c_i_sq, 0.0))
                     + math.sqrt(max(c_j_sq, 0.0))
                 )
                 mean_density = 0.5 * (robot_i.density + robot_j.density)
 
-                # Monaghan 형태의 artificial viscosity coefficient 계산
+                # π_ij=(-ξ1 c_ij μ+ξ2 μ²)/max(평균 밀도,ε).
                 pi_ij = (
                     -environment.VISCOSITY_XI1 * c_ij * mu_ij
                     + environment.VISCOSITY_XI2 * mu_ij**2
                 ) / max(mean_density, environment.EPSILON)
 
-                # 점성력 누적
+                # 점성 가속도 구성항 -π_ij∇W를 누적한다.
                 viscosity_force += -pi_ij * gradient
 
-        # 압력력과 점성력이 지나치게 커지지 않도록 각각 제한
+        # 압력·점성 합을 각각 크기 제한한 후 합산하고 MAX_ACCELERATION으로
+        # 다시 제한한다. 이 값은 world 가속도(거리/초²)로 저장되지만 실제
+        # 이동 적용 여부는 Main Loop의 역할/phase 조건이 결정한다.
         pressure_force = environment.limit_vector(
             pressure_force, environment.SPH_PRESSURE_FORCE_LIMIT
         )
@@ -340,6 +404,13 @@ def move_sph_by_axes(
     collision_step(robot, axis_delta) -> (actual_delta, fraction, causes)
     collision_step=None이면 기존 NORMAL처럼 벽만 검사하며, 막힌 축은 이동하지 않는다.
     """
+    # [SHARED] 입력 requested_delta는 world 변위(거리). X를 먼저 적용한 위치에서
+    # Y를 검사한다. 기본 경로는 각 축의 끝 위치와 반경으로 벽만 검사하고,
+    # 막힌 축은 위치를 유지한다. 반환은 (실제 변위, 축별 차단 dict, 사유 집합).
+    # 속도 반사는 이 함수가 아니라 일반 적분기가 처리한다. callback을 전달한
+    # 이전 Shepherd PUSH 경로는 callback 자체가 이동·로봇 충돌을 처리한다.
+    # 현재 NORMAL 및 분산 ACTIVE Shepherd 호출에는 callback이 없어 로봇 간
+    # 비관통을 보장하지 않는다. 순차 축 검사 또한 연속 경로 검사는 아니다.
     original = robot.position.copy()
     blocked = {"x": False, "y": False}
     reasons: set[str] = set()
@@ -377,6 +448,12 @@ def integrate_sph_only_robot(
     dt: float,
 ) -> None:
 
+    # [CURRENT] Main Loop에서 고정/특수 Shepherd 분기를 제외한 나머지 swarm에
+    # 호출한다. 입력 dt는 초이고 반환 없이 위치·속도 등을 갱신한다. 기본 역할
+    # 조건은 별도 NORMAL 검사 없이 앞선 분기를 통과한 로봇을 적분한다.
+    # v_new=clip(v_old+a·dt, 최대속도), Δx=v_new·dt: 갱신한 속도를 위치에
+    # 쓰는 semi-implicit Euler다. dt가 양수라는 검사는 여기서 별도로 하지 않는다.
+    # 압력에 의한 밀집 완화는 물리적 충돌 방지가 아니며 기본 축 이동은 벽만 본다.
     # 이동 전 위치 저장
     old_position = robot.position.copy()
 
