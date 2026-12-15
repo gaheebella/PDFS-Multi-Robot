@@ -224,6 +224,7 @@ def draw_robots(
 
             continue
 
+
         # 그 외 역할의 로봇은 기본 색상으로 표시
         pygame.draw.circle(
             surface,

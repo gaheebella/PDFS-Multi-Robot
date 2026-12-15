@@ -235,6 +235,7 @@ def integrate_anchor_local_command(
     )
 
 
+
 # Anchor가 통로를 전진하면서 좌·우 LiDAR 거리만 이용해 통로 중앙을 유지하도록 제어한다.
 # 좌우 벽 거리 차이를 lateral error로 계산하고, 그 차이에 비례해 좌우 보정 속도를 생성한다.
 # 최종적으로 일정한 전진 속도 + lateral 보정 속도를 Anchor-local 명령으로 전달한다.

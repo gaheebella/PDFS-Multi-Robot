@@ -2466,6 +2466,7 @@ class Robot:
             ),
         )
 
+
     # [CURRENT] Main Loop가 round 시작 시 호출. 현재 Anchor 메시지가 없거나
     # sequence가 다르면 None; 아니면 sender/session/sequence/time, Hop, local
     # Anchor 위치(x,y), 상대 heading과 유효 flag를 담는다. 자세가 없으면 수치

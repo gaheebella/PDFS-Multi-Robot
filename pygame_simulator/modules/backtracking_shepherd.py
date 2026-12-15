@@ -2421,6 +2421,7 @@ def compute_local_anchor_hops(
                     position - source_position
                 ).length()
 
+
                 # 통신 가능 범위 확인
                 if distance > comm_range:
                     continue

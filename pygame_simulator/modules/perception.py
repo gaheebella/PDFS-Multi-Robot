@@ -1954,6 +1954,7 @@ def register_outgoing_branches(
     # 현재 Junction에서 검출된 모든 opening 가져오기
     openings = list(lidar.opening_groups)
 
+
     # 검출된 opening의 중심각과 angular sector 출력
     print(
         "[CenterOpeningGroups] "

@@ -21,6 +21,7 @@ class RobotMode(str, Enum):
     BACKTRACKING = "BACKTRACKING"
 
 
+
 # =========================================================
 # Robot State [SHARED]: 개별 로봇의 역할. mode 및 phase와 별도로 유지된다.
 # 이 FSM은 NORMAL과 SHEPHERD만 전환하며 다른 역할은 그대로 반환한다.

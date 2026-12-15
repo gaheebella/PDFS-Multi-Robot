@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 
+
 import pygame
 
 from .geometry import normalize_angle

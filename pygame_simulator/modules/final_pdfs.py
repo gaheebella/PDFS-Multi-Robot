@@ -1800,6 +1800,7 @@ def main() -> None:
                         )
                     }
 
+
                     # 유효 FSM 결과로 BACKTRACKING/현재 phase인 비고정 Shepherd가
                     # 한 대 이상이고 계산 플래그가 True면 모집 완료로 취급한다.
                     # 플래그는 무조건 True이므로 추가 수렴 검사는 없다.

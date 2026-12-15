@@ -412,3 +412,4 @@ def open_selected_branch(
         f"branch={branch_id} "
         f"marker_retained={marker_id}"
     )
+    

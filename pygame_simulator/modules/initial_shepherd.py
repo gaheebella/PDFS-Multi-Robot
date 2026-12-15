@@ -653,6 +653,7 @@ def freeze_role_robot(
     branch_id: str,
 ) -> None:
 
+
     # 지정된 역할과 담당 Branch 부여
     robot.role = role
     robot.role_branch = branch_id

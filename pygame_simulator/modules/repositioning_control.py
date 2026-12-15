@@ -240,6 +240,7 @@ def update_anchor_repositioning(
     # 이 함수는 LiDAR free-gap navigation을 사용하며 별도의 좌우 벽 거리 기반
     # corridor-centering 제어 함수는 호출하지 않는다.
 
+
     # 1. 이동 전 관측으로 완료 여부를 평가한다. 이동 후 결과는 다음 호출에 반영된다.
     status = evaluate_repositioning_status(
         observation=observation,

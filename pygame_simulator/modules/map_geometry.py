@@ -28,6 +28,7 @@ MAP_ORIGIN = (
     * (BASE_MAP_SCALE - MAP_SCALE)
 )
 
+
 REFERENCE_OUTER_BOUNDARY = (
     (208, 39),
     (524, 39),

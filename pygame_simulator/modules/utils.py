@@ -10,3 +10,4 @@ def role_debug(key: str, message: str) -> None:
     if _ROLE_DEBUG_LAST.get(key) != message:
         _ROLE_DEBUG_LAST[key] = message
         print(message)
+        

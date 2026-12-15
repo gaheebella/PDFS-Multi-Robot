@@ -316,6 +316,7 @@ def combine_following_and_sph_velocity(
         + sph_velocity_local
     )
 
+
     # 3. 합산으로 상한을 넘을 수 있으므로 전체 명령에 다시 최대 속도 제한을 적용한다.
     if velocity.length() > max_speed:
 
