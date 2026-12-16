@@ -971,3 +971,226 @@ def relay_dmlst_handover_broadcast_round(
                 received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
     return deliveries
+
+
+# 별도 V2 형식: 기존 57바이트 메시지와 API는 보존하며 실제 FSM에는 미연결이다.
+# 외부 Child 송신자의 RELEASE가 전달하는 정보는 새 Parent가 생성했다고 주장되는
+# COMMIT_ACK 식별자다. 암호학적 인증, 단계 적법성 및 현재 Root 연결 증거가 아니다.
+# 정상 Robot이 알고리즘을 따른다는 신뢰 모델이며 Byzantine 안전성은 제공하지 않는다.
+@dataclass(frozen=True)
+class DMLSTCommitAckEvidence:
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    transaction_id: int
+    old_parent_id: int
+    new_parent_id: int
+    old_connection_transaction_id: int
+    original_sender_id: int
+    original_message_type: DMLSTHandoverType
+    original_sequence: int
+    original_timestamp: float
+
+
+@dataclass(frozen=True)
+class DMLSTHandoverV2Message:
+    message: DMLSTHandoverMessage
+    old_connection_transaction_id: int | None = None
+    commit_ack_evidence: DMLSTCommitAckEvidence | None = None
+
+
+# 기본 57바이트 + 기존 연결 세대 uint32 + ACK type uint8 + ACK 순번 uint32 +
+# ACK 시각 float64 = 74바이트. 기본 메시지의 동일 필드는 중복 전송하지 않는다.
+# ACK 부재는 type=0, sequence=0, timestamp=0.0으로 정규화한다.
+_DMLST_HANDOVER_V2_FORMAT = '!IIId16sIIBIIIIBId'
+DMLST_HANDOVER_V2_BROADCAST_SIZE = struct.calcsize(_DMLST_HANDOVER_V2_FORMAT)
+
+
+def _validate_dmlst_handover_v2(message):
+    if not isinstance(message, DMLSTHandoverV2Message):
+        raise ValueError('invalid DMLST handover V2 message')
+    base = message.message
+    _validate_dmlst_handover_message(base)
+    generation = message.old_connection_transaction_id
+    if base.old_parent_id is None:
+        if generation is not None:
+            raise ValueError('initial connection cannot have an old generation')
+    else:
+        _dmlst_uint(generation, 'old connection transaction ID')
+        if generation >= base.transaction_id:
+            raise ValueError('old connection generation must precede the transaction')
+    evidence = message.commit_ack_evidence
+    if base.message_type != DMLSTHandoverType.RELEASE:
+        if evidence is not None:
+            raise ValueError('COMMIT_ACK evidence is only valid on RELEASE')
+        return
+    if not isinstance(evidence, DMLSTCommitAckEvidence):
+        raise ValueError('RELEASE requires COMMIT_ACK evidence')
+    if (evidence.session_id, evidence.branch_id, evidence.root_id, evidence.child_id,
+            evidence.transaction_id, evidence.old_parent_id, evidence.new_parent_id,
+            evidence.old_connection_transaction_id) != (
+            base.session_id, base.branch_id, base.root_id, base.child_id,
+            base.transaction_id, base.old_parent_id, base.new_parent_id, generation):
+        raise ValueError('COMMIT_ACK evidence transaction mismatch')
+    if (type(evidence.original_sender_id) is not int or evidence.original_sender_id != base.new_parent_id
+            or evidence.original_message_type is not DMLSTHandoverType.COMMIT_ACK):
+        raise ValueError('invalid COMMIT_ACK evidence origin or type')
+    _dmlst_uint(evidence.original_sequence, 'COMMIT_ACK sequence', _DMLST_NONE)
+    _dmlst_timestamp(evidence.original_timestamp)
+    if evidence.original_timestamp > base.timestamp:
+        raise ValueError('COMMIT_ACK evidence is newer than RELEASE')
+
+
+def build_dmlst_handover_v2_broadcast(message, old_connection_transaction_id=None, commit_ack_evidence=None):
+    result = DMLSTHandoverV2Message(message, old_connection_transaction_id, commit_ack_evidence)
+    _validate_dmlst_handover_v2(result)
+    return result
+
+
+def build_dmlst_commit_ack_evidence(commit_ack):
+    """검증된 V2 COMMIT_ACK의 식별 정보를 추출한다. 인증이나 수신 사실은 증명하지 않는다."""
+    _validate_dmlst_handover_v2(commit_ack)
+    m = commit_ack.message
+    if m.message_type is not DMLSTHandoverType.COMMIT_ACK or m.old_parent_id is None:
+        raise ValueError('dynamic COMMIT_ACK required')
+    return DMLSTCommitAckEvidence(
+        m.session_id, m.branch_id, m.root_id, m.child_id, m.transaction_id,
+        m.old_parent_id, m.new_parent_id, commit_ack.old_connection_transaction_id,
+        m.sender_id, m.message_type, m.sequence, m.timestamp,
+    )
+
+
+def serialize_dmlst_handover_v2_broadcast(message) -> bytes:
+    _validate_dmlst_handover_v2(message)
+    m = message.message
+    evidence = message.commit_ack_evidence
+    return struct.pack(
+        _DMLST_HANDOVER_V2_FORMAT, m.sender_id, m.session_id, m.sequence, m.timestamp,
+        _dmlst_branch_encode(m.branch_id), m.root_id, m.transaction_id,
+        _DMLST_HANDOVER_TO_CODE[m.message_type], m.child_id,
+        _DMLST_NONE if m.old_parent_id is None else m.old_parent_id, m.new_parent_id,
+        _DMLST_NONE if message.old_connection_transaction_id is None else message.old_connection_transaction_id,
+        0 if evidence is None else _DMLST_HANDOVER_TO_CODE[evidence.original_message_type],
+        0 if evidence is None else evidence.original_sequence,
+        0.0 if evidence is None else evidence.original_timestamp,
+    )
+
+
+def deserialize_dmlst_handover_v2_broadcast(payload):
+    if len(payload) != DMLST_HANDOVER_V2_BROADCAST_SIZE:
+        raise ValueError('invalid DMLST handover V2 payload size')
+    (sender, session, sequence, timestamp, branch, root, transaction, kind,
+     child, old_parent, new_parent, generation, evidence_kind, evidence_seq,
+     evidence_time) = struct.unpack(_DMLST_HANDOVER_V2_FORMAT, payload)
+    if kind not in _DMLST_CODE_TO_HANDOVER:
+        raise ValueError('invalid handover type code')
+    base = DMLSTHandoverMessage(
+        sender, session, sequence, timestamp, _dmlst_branch_decode(branch), root,
+        transaction, _DMLST_CODE_TO_HANDOVER[kind], child,
+        None if old_parent == _DMLST_NONE else old_parent, new_parent,
+    )
+    generation = None if generation == _DMLST_NONE else generation
+    if evidence_kind == 0:
+        if evidence_seq != 0 or evidence_time != 0.0:
+            raise ValueError('invalid absent COMMIT_ACK encoding')
+        evidence = None
+    elif evidence_kind == _DMLST_HANDOVER_TO_CODE[DMLSTHandoverType.COMMIT_ACK]:
+        evidence = DMLSTCommitAckEvidence(
+            session, base.branch_id, root, child, transaction, base.old_parent_id,
+            new_parent, generation, new_parent, DMLSTHandoverType.COMMIT_ACK,
+            evidence_seq, evidence_time,
+        )
+    else:
+        raise ValueError('invalid COMMIT_ACK evidence type code')
+    return build_dmlst_handover_v2_broadcast(base, generation, evidence)
+
+
+def is_dmlst_handover_v2_message_valid(message, current_time, timeout, session_id=None, branch_id=None, root_id=None, *, evidence_timeout=None):
+    """외부 메시지와 RELEASE 증거의 시각을 검사한다. 진위나 연결성은 검증하지 않는다."""
+    try:
+        _validate_dmlst_handover_v2(message)
+        if not is_dmlst_handover_message_valid(message.message, current_time, timeout, session_id, branch_id, root_id):
+            return False
+        if message.commit_ack_evidence is not None:
+            if evidence_timeout is None:
+                evidence_timeout = timeout
+            _dmlst_timestamp(evidence_timeout)
+            if evidence_timeout < 0:
+                return False
+            return 0 <= current_time - message.commit_ack_evidence.original_timestamp <= evidence_timeout
+        if evidence_timeout is not None:
+            _dmlst_timestamp(evidence_timeout)
+            if evidence_timeout < 0:
+                return False
+        return True
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def get_dmlst_handover_v2_transaction_key(message):
+    _validate_dmlst_handover_v2(message)
+    return get_dmlst_handover_transaction_key(message.message)
+
+
+def is_same_dmlst_handover_v2_transaction(first, second):
+    try:
+        return (get_dmlst_handover_v2_transaction_key(first) == get_dmlst_handover_v2_transaction_key(second)
+                and first.message.old_parent_id == second.message.old_parent_id
+                and first.message.new_parent_id == second.message.new_parent_id
+                and first.old_connection_transaction_id == second.old_connection_transaction_id)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def is_new_dmlst_handover_v2_message(incoming, previous):
+    try:
+        _validate_dmlst_handover_v2(incoming)
+        if previous is None:
+            return True
+        _validate_dmlst_handover_v2(previous)
+        return is_new_dmlst_handover_message(incoming.message, previous.message)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def relay_dmlst_handover_v2_broadcast_round(
+    robots, outgoing_messages, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id,
+    *, evidence_timeout=None,
+):
+    """V2의 실제 외부 sender를 검사하고 범위 내 모든 참가자에게 broadcast한다."""
+    if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
+        raise ValueError('invalid communication range')
+    participants = []
+    for robot in robots:
+        if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
+            continue
+        if (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) != (session_id, branch_id, root_id):
+            continue
+        if robot.robot_id == root_id:
+            if robot.role != 'MARKER':
+                continue
+        elif robot.role not in ('NORMAL', 'SHEPHERD') or getattr(robot, 'role_frozen', False):
+            continue
+        participants.append(robot)
+    transmitters = []
+    for robot in participants:
+        outgoing = outgoing_messages.get(robot.robot_id, ())
+        if isinstance(outgoing, DMLSTHandoverV2Message):
+            outgoing = (outgoing,)
+        elif outgoing is None:
+            outgoing = ()
+        transmitters.extend((robot, message) for message in tuple(outgoing))
+    deliveries = {}
+    for receiver in participants:
+        received = []
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTHandoverV2Message):
+                continue
+            if message.message.sender_id != sender.robot_id or not is_dmlst_handover_v2_message_valid(
+                    message, current_time, timeout, session_id, branch_id, root_id, evidence_timeout=evidence_timeout):
+                continue
+            if (sender.position - receiver.position).length() <= comm_range:
+                received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
+    return deliveries
