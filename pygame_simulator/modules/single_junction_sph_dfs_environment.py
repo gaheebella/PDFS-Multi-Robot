@@ -1949,6 +1949,14 @@ class DMLSTOutgoingTransaction:
     old_parent_release_confirmed: bool = False
     # COMMIT 후 결과를 알 수 없는 실패는 단순 취소와 별도로 기록한다.
     commit_outcome_uncertain: bool = False
+    # V1은 기본 1; V2 세대와 확인 근거는 후속 처리에서 명시적으로 기록한다.
+    protocol_version: int = 1
+    old_connection_transaction_id: int | None = None
+    old_parent_confirmation: DMLSTParentConfirmation | None = None
+    new_parent_confirmation: DMLSTParentConfirmation | None = None
+    # 실제 수신한 V2 COMMIT_ACK와 별도로 만든 전달용 Evidence를 구분한다.
+    received_commit_ack_v2: object | None = None
+    commit_ack_evidence: object | None = None
 
 
 @dataclass(frozen=True)
@@ -1969,6 +1977,11 @@ class DMLSTIncomingTransaction:
     # 기존 Parent와 새 Parent 중 어떤 관점인지 보존한다.
     parent_role: str | None = None
     commit_outcome_uncertain: bool = False
+    protocol_version: int = 1
+    old_connection_transaction_id: int | None = None
+    # 요청·응답 원본은 저장 기반이며 자동 검증 또는 승인을 의미하지 않는다.
+    received_request_v2: object | None = None
+    sent_commit_ack_v2: object | None = None
 
 
 @dataclass(frozen=True)
@@ -1984,6 +1997,10 @@ class DMLSTChildDependencyRecord:
     new_parent_commit_confirmed: bool = False
     release_confirmed: bool = False
     unresolved: bool = True
+    # transaction_id가 이 연결의 생성 세대이고 아래 값은 별도의 해제 작업 ID다.
+    protocol_version: int = 1
+    release_transaction_id: int | None = None
+    release_confirmation_message: object | None = None
 
 
 @dataclass(frozen=True)
@@ -1996,6 +2013,25 @@ class DMLSTParentConfirmation:
     parent_id: int
     # 확인 메시지는 근거 저장용이며 자체로 Root 경로 안전성을 증명하지 않는다.
     confirmation_message: object | None = None
+    # transaction_id는 V1 최초 승인을 포함한 연결 생성 세대다.
+    protocol_version: int = 1
+    received_commit_ack_v2: object | None = None
+
+
+@dataclass(frozen=True)
+class DMLSTCompletedReleaseRecord:
+    # 동일 Child가 같은 Parent에 재연결하더라도 두 연결 세대는 별개다.
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    old_parent_id: int
+    old_connection_transaction_id: int
+    release_transaction_id: int
+    new_parent_id: int
+    protocol_version: int = 2
+    release_completed: bool = False
+    release_ack_message: object | None = None
 
 
 class BaseStation:
@@ -2205,6 +2241,9 @@ class Robot:
         # key=(session, branch, root, child, transaction); Parent 쌍은 record에 보존.
         self.dmlst_incoming_transactions = {}
         self.dmlst_completed_transactions = {}
+        # key=(session, branch, root, child, old_parent, old_generation,
+        # release_transaction); 자동 생성·해제 및 기록 정리는 아직 구현되지 않았다.
+        self.dmlst_completed_release_records = {}
         # 의존 record는 잠재 Child 점수와 별도다. 향후 권위 있는 지속 이력으로
         # 취급하고 confirmed/pending 집합과의 동기화 규칙은 별도 구현해야 한다.
         self.dmlst_child_dependency_records = {}
@@ -2214,6 +2253,10 @@ class Robot:
         # 세션 내 임의 timeout으로 삭제하지 않으며 안전한 정리 정책은 미구현이다.
         self.dmlst_handover_received_sequences = {}
         self.dmlst_handover_response_cache = {}
+        # 기존 V1 cache key는 보존한다. 향후 V2는 (2, transaction_key, type)
+        # 공간을 사용해 V1과 구분해야 한다. outbox는 두 메시지 객체를 저장할 수
+        # 있지만 실제 송신자는 버전별 Relay를 선택해야 한다. Handover sequence는
+        # 같은 인스턴스에서 V1/V2가 공유하며 재정렬·중복 처리는 후속 단계다.
         self.dmlst_parent_confirmation = None
         self.dmlst_child_relationships_verified = False
         self.dmlst_unresolved_child_dependency = True
@@ -2399,6 +2442,7 @@ class Robot:
         self.dmlst_outgoing_transaction = None
         self.dmlst_incoming_transactions.clear()
         self.dmlst_completed_transactions.clear()
+        self.dmlst_completed_release_records.clear()
         self.dmlst_child_dependency_records.clear()
         self.dmlst_handover_outbox.clear()
         self.dmlst_handover_received_sequences.clear()
