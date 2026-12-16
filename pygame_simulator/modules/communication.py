@@ -14,6 +14,7 @@
 # [SHARED] robot_fsm의 mode, phase 및 모집 정보 자료형을 사용한다.
 
 from dataclasses import dataclass
+from enum import Enum
 import math
 import struct
 
@@ -739,6 +740,231 @@ def relay_dmlst_neighbor_broadcast_round(
             if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTNeighborMessage):
                 continue
             if message.sender_id != sender.robot_id or not is_dmlst_message_valid(
+                    message, current_time, timeout, session_id, branch_id, root_id):
+                continue
+            if (sender.position - receiver.position).length() <= comm_range:
+                received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
+    return deliveries
+
+
+# =========================================================
+# DMLST Handover Broadcast [UNVERIFIED: 아직 실제 FSM에 연결되지 않음]
+# =========================================================
+# 향후 make-before-break 순서: REQUEST → ACK → COMMIT → COMMIT_ACK →
+# RELEASE → RELEASE_ACK. ACK만으로 이전 의존성을 해제하지 않는다.
+# COMMIT_ACK도 실제 정지나 Root 경로의 안전성을 증명하지 않는다. Timeout이나
+# 메시지 누락은 의존성 해제가 아니며 COMMIT 후 단순 CANCEL로 등록을 지우지 않는다.
+# 현재는 구조 검사와 broadcast 모사만 구현한다. 단계 검증, 정지 확인, 승인,
+# 의존 관계 등록/해제, 중복 응답과 재전송, 동시 작업 충돌 및 오래된 transaction
+# 방지, 동적 Hop 무효화, 충돌·통신 안전은 후속 단계에서 다루어야 한다.
+class DMLSTHandoverType(str, Enum):
+    REQUEST = "REQUEST"
+    ACK = "ACK"
+    COMMIT = "COMMIT"
+    COMMIT_ACK = "COMMIT_ACK"
+    RELEASE = "RELEASE"
+    RELEASE_ACK = "RELEASE_ACK"
+    REJECT = "REJECT"
+    CANCEL = "CANCEL"
+
+
+@dataclass(frozen=True)
+class DMLSTHandoverMessage:
+    sender_id: int
+    session_id: int
+    sequence: int
+    timestamp: float
+    branch_id: str
+    root_id: int
+    transaction_id: int
+    message_type: DMLSTHandoverType
+    child_id: int
+    old_parent_id: int | None
+    new_parent_id: int
+
+
+# 고정 Enum 코드는 선언 순서와 무관하다. ID/session/transaction은
+# 0~0xfffffffe, sequence는 0~0xffffffff이며 old Parent의 None은 0xffffffff다.
+_DMLST_HANDOVER_TO_CODE = {
+    DMLSTHandoverType.REQUEST: 1,
+    DMLSTHandoverType.ACK: 2,
+    DMLSTHandoverType.COMMIT: 3,
+    DMLSTHandoverType.COMMIT_ACK: 4,
+    DMLSTHandoverType.RELEASE: 5,
+    DMLSTHandoverType.RELEASE_ACK: 6,
+    DMLSTHandoverType.REJECT: 7,
+    DMLSTHandoverType.CANCEL: 8,
+}
+_DMLST_CODE_TO_HANDOVER = {code: kind for kind, code in _DMLST_HANDOVER_TO_CODE.items()}
+# Network byte order: uint32×3, float64, branch[16], uint32×2,
+# uint8 type, uint32×3 = 57바이트. 무선 헤더·재전송 비용은 포함하지 않는다.
+_DMLST_HANDOVER_BROADCAST_FORMAT = '!IIId16sIIBIII'
+DMLST_HANDOVER_BROADCAST_SIZE = struct.calcsize(_DMLST_HANDOVER_BROADCAST_FORMAT)
+
+
+def _validate_dmlst_handover_message(message):
+    """형식과 송신자 역할만 확인하며 transaction 단계의 적법성은 확인하지 않는다."""
+    if not isinstance(message, DMLSTHandoverMessage):
+        raise ValueError('invalid DMLST handover message type')
+    _dmlst_uint(message.sender_id, 'sender ID')
+    _dmlst_uint(message.session_id, 'session ID')
+    _dmlst_uint(message.sequence, 'sequence', _DMLST_NONE)
+    _dmlst_timestamp(message.timestamp)
+    _dmlst_branch_encode(message.branch_id)
+    _dmlst_uint(message.root_id, 'root ID')
+    _dmlst_uint(message.transaction_id, 'transaction ID')
+    _dmlst_uint(message.child_id, 'child ID')
+    _dmlst_uint(message.new_parent_id, 'new parent ID')
+    if message.old_parent_id is not None:
+        _dmlst_uint(message.old_parent_id, 'old parent ID')
+    if not isinstance(message.message_type, DMLSTHandoverType):
+        raise ValueError('invalid handover message type')
+    if (message.child_id == message.root_id or message.child_id == message.new_parent_id
+            or message.child_id == message.old_parent_id
+            or (message.old_parent_id is not None and message.old_parent_id == message.new_parent_id)):
+        raise ValueError('invalid child or parent IDs')
+    kind = message.message_type
+    if kind in (DMLSTHandoverType.RELEASE, DMLSTHandoverType.RELEASE_ACK) and message.old_parent_id is None:
+        raise ValueError('release requires an old parent')
+    if kind in (DMLSTHandoverType.REQUEST, DMLSTHandoverType.COMMIT,
+                DMLSTHandoverType.RELEASE, DMLSTHandoverType.CANCEL):
+        expected_sender = message.child_id
+    elif kind in (DMLSTHandoverType.ACK, DMLSTHandoverType.COMMIT_ACK, DMLSTHandoverType.REJECT):
+        expected_sender = message.new_parent_id
+    else:
+        expected_sender = message.old_parent_id
+    if message.sender_id != expected_sender:
+        raise ValueError('sender does not match handover message type')
+
+
+def serialize_dmlst_handover_broadcast(message) -> bytes:
+    _validate_dmlst_handover_message(message)
+    return struct.pack(
+        _DMLST_HANDOVER_BROADCAST_FORMAT,
+        message.sender_id, message.session_id, message.sequence, message.timestamp,
+        _dmlst_branch_encode(message.branch_id), message.root_id, message.transaction_id,
+        _DMLST_HANDOVER_TO_CODE[message.message_type], message.child_id,
+        _DMLST_NONE if message.old_parent_id is None else message.old_parent_id,
+        message.new_parent_id,
+    )
+
+
+def deserialize_dmlst_handover_broadcast(payload):
+    if len(payload) != DMLST_HANDOVER_BROADCAST_SIZE:
+        raise ValueError('invalid DMLST handover payload size')
+    (sender, session, sequence, timestamp, branch, root, transaction, kind,
+     child, old_parent, new_parent) = struct.unpack(_DMLST_HANDOVER_BROADCAST_FORMAT, payload)
+    if kind not in _DMLST_CODE_TO_HANDOVER:
+        raise ValueError('invalid handover type code')
+    message = DMLSTHandoverMessage(
+        sender, session, sequence, timestamp, _dmlst_branch_decode(branch), root,
+        transaction, _DMLST_CODE_TO_HANDOVER[kind], child,
+        None if old_parent == _DMLST_NONE else old_parent, new_parent,
+    )
+    _validate_dmlst_handover_message(message)
+    return message
+
+
+def is_dmlst_handover_message_valid(
+    message, current_time, timeout, session_id=None, branch_id=None, root_id=None,
+):
+    try:
+        _validate_dmlst_handover_message(message)
+        _dmlst_timestamp(current_time)
+        _dmlst_timestamp(timeout)
+        if timeout < 0:
+            return False
+        if session_id is not None and message.session_id != session_id:
+            return False
+        if branch_id is not None and message.branch_id != branch_id:
+            return False
+        if root_id is not None and message.root_id != root_id:
+            return False
+        return 0 <= current_time - message.timestamp <= timeout
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def get_dmlst_handover_transaction_key(message):
+    """유효 메시지의 세션·Branch·Root·Child·transaction 키를 반환한다."""
+    _validate_dmlst_handover_message(message)
+    return (message.session_id, message.branch_id, message.root_id, message.child_id, message.transaction_id)
+
+
+def is_same_dmlst_handover_transaction(first, second):
+    """키와 양쪽 Parent가 같은지 검사한다. 송신자와 type은 달라도 된다."""
+    try:
+        return (get_dmlst_handover_transaction_key(first) == get_dmlst_handover_transaction_key(second)
+                and first.old_parent_id == second.old_parent_id
+                and first.new_parent_id == second.new_parent_id)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def is_new_dmlst_handover_message(incoming_message, previous_message):
+    """같은 sender와 세션 범위의 순번만 비교한다. 시간·transaction 검사는 별도다.
+
+    중복 요청에 대한 멱등 처리와 응답 재전송은 향후 Handover FSM이 담당한다.
+    """
+    try:
+        _validate_dmlst_handover_message(incoming_message)
+        if previous_message is None:
+            return True
+        _validate_dmlst_handover_message(previous_message)
+        if (incoming_message.sender_id, incoming_message.session_id, incoming_message.branch_id, incoming_message.root_id) != (
+                previous_message.sender_id, previous_message.session_id, previous_message.branch_id, previous_message.root_id):
+            return False
+        return incoming_message.sequence > previous_message.sequence
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def build_dmlst_handover_broadcast(**fields):
+    message = DMLSTHandoverMessage(**fields)
+    _validate_dmlst_handover_message(message)
+    return message
+
+
+def relay_dmlst_handover_broadcast_round(
+    robots, outgoing_messages, comm_range, current_time, timeout,
+    session_id, branch_id, root_id, anchor_id,
+):
+    """참가자별 단일 메시지 또는 iterable snapshot을 범위 내 모든 이웃에게 전달한다.
+
+    메시지당 크기는 고정이나 round의 메시지 개수는 고정되지 않는다. 수신·순번
+    저장과 대상 판단은 Robot의 향후 FSM이 담당하며 여기서는 상태를 변경하지 않는다.
+    """
+    if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
+        raise ValueError('invalid communication range')
+    participants = []
+    for robot in robots:
+        if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
+            continue
+        if (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) != (session_id, branch_id, root_id):
+            continue
+        if robot.robot_id == root_id:
+            if robot.role != 'MARKER':
+                continue
+        elif robot.role not in ('NORMAL', 'SHEPHERD') or getattr(robot, 'role_frozen', False):
+            continue
+        participants.append(robot)
+    transmitters = []
+    for robot in participants:
+        outgoing = outgoing_messages.get(robot.robot_id, ())
+        if isinstance(outgoing, DMLSTHandoverMessage):
+            outgoing = (outgoing,)
+        elif outgoing is None:
+            outgoing = ()
+        for message in tuple(outgoing):
+            transmitters.append((robot, message))
+    deliveries = {}
+    for receiver in participants:
+        received = []
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTHandoverMessage):
+                continue
+            if message.sender_id != sender.robot_id or not is_dmlst_handover_message_valid(
                     message, current_time, timeout, session_id, branch_id, root_id):
                 continue
             if (sender.position - receiver.position).length() <= comm_range:
