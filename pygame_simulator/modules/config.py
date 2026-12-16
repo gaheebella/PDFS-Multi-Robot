@@ -495,3 +495,35 @@ BACKTRACK_MAX_HOPS = 4
 # Simulated Shepherd yaw servo; tune by experiment.
 SHEPHERD_MAX_TURN_RATE_DEG = ANCHOR_MAX_TURN_RATE_DEG
 HEADING_ALIGN_TOLERANCE_DEG = 2.0
+
+
+# =========================================================
+# DMLST Backtracking Configuration
+# =========================================================
+
+# 아래 설정은 아직 Main Loop나 다른 실행 경로에 연결되지 않았다.
+# 신규 알고리즘이 완성될 때까지 기존/신규 실행 경로 구분용 임시 Flag를 끈다.
+ENABLE_DMLST_BACKTRACKING = False
+
+# Recovery에 실제 참여 중인 NORMAL/SHEPHERD의 RGB 렌더링 색상이며
+# RobotState를 변경하는 용도로 사용하지 않는다.
+DMLST_ROBOT_COLOR = (147, 51, 234)
+
+# 최대 ChildrenCount를 가진 Parent 후보가 여러 대일 때 사용할 확률 기반 동률 처리값.
+DMLST_TIE_BREAK_PROBABILITY = 0.5
+
+# Recovery 이동 속도 상한: 기존 추종 속도와 같은 시뮬레이터 거리/초 단위.
+DMLST_MAX_SPEED = FOLLOWING_MAX_SPEED
+
+# 안전 통신 거리는 이후 실제 실행 시점의 environment.COMM_RANGE에 이 비율을
+# 곱해 계산한다. import 시점의 COMM_RANGE로 거리를 고정하지 않는다.
+DMLST_COMM_SAFETY_RATIO = 0.9
+
+# Recovery Broadcast 메시지의 유효시간(초).
+DMLST_MESSAGE_TIMEOUT = 0.5
+
+# 활성 DMLST Recovery 중 Leaf Node의 선택적 Local SPH 보조 제어; 초기에는 비활성.
+DMLST_ENABLE_LOCAL_SPH = False
+
+# Parent–Child 연결 관계를 시각화할지 여부.
+DMLST_DRAW_TREE_EDGES = True
