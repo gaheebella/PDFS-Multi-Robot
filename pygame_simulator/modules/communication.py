@@ -21,6 +21,7 @@ from .robot_fsm import (
     RobotMode,
     BacktrackingPhase,
     RecruitmentInformation,
+    TreeState,
 )
 
 
@@ -454,4 +455,293 @@ def relay_neighbor_broadcast_round(
                 received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
 
+    return deliveries
+
+
+# =========================================================
+# DMLST 고정 크기 메시지: 현재 Main Loop에는 연결되지 않음
+# =========================================================
+# Branch ID는 NUL이 없는 1~16바이트 UTF-8이며 남은 바이트는 NUL로 채운다.
+# 현재 B0 등의 식별자는 수용하지만 전역 Branch 고유성은 별도 관리가 필요하다.
+# ID/sequence는 uint32, 선택적 Parent와 Hop에는 0xffffffff를 미결정으로 예약한다.
+# 유효 ID는 0~0xfffffffe, sequence는 0~0xffffffff이며 wrap-around는 미지원이다.
+_DMLST_NONE = 0xffffffff
+_DMLST_BRANCH_BYTES = 16
+_DMLST_PHASE_TO_CODE = {
+    BacktrackingPhase.INITIAL_RECRUITMENT: 1,
+    BacktrackingPhase.REPOSITIONING: 2,
+    BacktrackingPhase.HOP_REINITIALIZATION: 3,
+    BacktrackingPhase.ACTIVE_BACKTRACKING: 4,
+    BacktrackingPhase.RETURN_COMPLETE: 5,
+    BacktrackingPhase.FAILED: 6,
+    BacktrackingPhase.DMLST_INITIALIZATION: 7,
+    BacktrackingPhase.DMLST_RECOVERY: 8,
+}
+_DMLST_TREE_TO_CODE = {
+    TreeState.INACTIVE: 0,
+    TreeState.ROOT: 1,
+    TreeState.UNDECIDED: 2,
+    TreeState.INTERNAL: 3,
+    TreeState.LEAF: 4,
+}
+_DMLST_CODE_TO_PHASE = {code: phase for phase, code in _DMLST_PHASE_TO_CODE.items()}
+_DMLST_CODE_TO_TREE = {code: state for state, code in _DMLST_TREE_TO_CODE.items()}
+# session: uint32×2, float64, branch[16], uint32, uint8 = 37 bytes.
+_DMLST_SESSION_FORMAT = '!IId16sIB'
+# neighbor: uint32×3, float64, branch[16], uint32×3, uint8,
+# uint32×2, uint8×4 = 61 bytes. 무선 헤더·재전송 비용은 미포함이다.
+_DMLST_NEIGHBOR_FORMAT = '!IIId16sIIIBIIBBBB'
+DMLST_SESSION_BROADCAST_SIZE = struct.calcsize(_DMLST_SESSION_FORMAT)
+DMLST_NEIGHBOR_BROADCAST_SIZE = struct.calcsize(_DMLST_NEIGHBOR_FORMAT)
+
+
+@dataclass(frozen=True)
+class DMLSTSessionMessage:
+    session_id: int
+    sequence: int
+    timestamp: float
+    branch_id: str
+    root_id: int
+    phase: BacktrackingPhase
+
+
+@dataclass(frozen=True)
+class DMLSTNeighborMessage:
+    sender_id: int
+    session_id: int
+    sequence: int
+    timestamp: float
+    branch_id: str
+    root_id: int
+    recovery_hop: float
+    hop_valid: bool
+    children_count: int
+    selected_parent_id: int | None
+    pending_parent_id: int | None
+    parent_valid: bool
+    stationary: bool
+    tree_state: TreeState
+    recovery_complete: bool
+
+
+def _dmlst_uint(value, name, maximum=_DMLST_NONE - 1):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError(f'invalid {name}')
+    return value
+
+
+def _dmlst_branch_encode(branch_id):
+    if not isinstance(branch_id, str) or '\0' in branch_id:
+        raise ValueError('invalid branch ID')
+    try:
+        data = branch_id.encode('utf-8')
+    except UnicodeEncodeError as exc:
+        raise ValueError('invalid branch ID encoding') from exc
+    if not 1 <= len(data) <= _DMLST_BRANCH_BYTES:
+        raise ValueError('branch ID must occupy 1 to 16 UTF-8 bytes')
+    return data.ljust(_DMLST_BRANCH_BYTES, b'\0')
+
+
+def _dmlst_branch_decode(data):
+    raw, separator, padding = data.partition(b'\0')
+    if separator and any(padding):
+        raise ValueError('invalid branch ID padding')
+    try:
+        branch_id = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError('invalid branch ID encoding') from exc
+    _dmlst_branch_encode(branch_id)
+    return branch_id
+
+
+def _dmlst_timestamp(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError('invalid timestamp')
+    try:
+        valid = math.isfinite(value)
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError('invalid timestamp')
+
+
+def _validate_dmlst_message(message):
+    if not isinstance(message, (DMLSTSessionMessage, DMLSTNeighborMessage)):
+        raise ValueError('invalid DMLST message type')
+    _dmlst_uint(message.session_id, 'session ID')
+    _dmlst_uint(message.sequence, 'sequence', _DMLST_NONE)
+    _dmlst_timestamp(message.timestamp)
+    _dmlst_branch_encode(message.branch_id)
+    _dmlst_uint(message.root_id, 'root ID')
+    if isinstance(message, DMLSTSessionMessage):
+        if not isinstance(message.phase, BacktrackingPhase) or message.phase not in _DMLST_PHASE_TO_CODE:
+            raise ValueError('invalid phase')
+        return
+
+    _dmlst_uint(message.sender_id, 'sender ID')
+    _dmlst_uint(message.children_count, 'children count', _DMLST_NONE)
+    for name in ('hop_valid', 'parent_valid', 'stationary', 'recovery_complete'):
+        if type(getattr(message, name)) is not bool:
+            raise ValueError(f'invalid {name}')
+    if not isinstance(message.tree_state, TreeState) or message.tree_state == TreeState.INACTIVE:
+        raise ValueError('invalid active tree state')
+    for parent in (message.selected_parent_id, message.pending_parent_id):
+        if parent is not None:
+            _dmlst_uint(parent, 'parent ID')
+            if parent == message.sender_id:
+                raise ValueError('sender cannot be its own parent')
+    if message.hop_valid:
+        hop = message.recovery_hop
+        if isinstance(hop, bool) or not isinstance(hop, (int, float)) or not math.isfinite(hop) or hop != int(hop) or not 0 <= hop < _DMLST_NONE:
+            raise ValueError('invalid recovery hop')
+    elif message.recovery_hop != float('inf'):
+        raise ValueError('unresolved hop must be positive infinity')
+    if message.sender_id == message.root_id:
+        if (message.tree_state != TreeState.ROOT or not message.hop_valid or message.recovery_hop != 0
+                or message.selected_parent_id is not None or message.pending_parent_id is not None or message.parent_valid):
+            raise ValueError('invalid root state')
+    elif message.tree_state == TreeState.ROOT or (message.hop_valid and message.recovery_hop < 1):
+        raise ValueError('invalid non-root state or hop')
+    if message.parent_valid and message.selected_parent_id is None:
+        raise ValueError('valid parent requires an ID')
+
+
+def serialize_dmlst_session_broadcast(message) -> bytes:
+    if not isinstance(message, DMLSTSessionMessage):
+        raise ValueError('expected DMLST session message')
+    _validate_dmlst_message(message)
+    return struct.pack(_DMLST_SESSION_FORMAT, message.session_id, message.sequence,
+                       message.timestamp, _dmlst_branch_encode(message.branch_id),
+                       message.root_id, _DMLST_PHASE_TO_CODE[message.phase])
+
+
+def deserialize_dmlst_session_broadcast(payload):
+    if len(payload) != DMLST_SESSION_BROADCAST_SIZE:
+        raise ValueError('invalid DMLST session payload size')
+    session, seq, timestamp, branch, root, phase = struct.unpack(_DMLST_SESSION_FORMAT, payload)
+    if phase not in _DMLST_CODE_TO_PHASE:
+        raise ValueError('invalid phase code')
+    message = DMLSTSessionMessage(session, seq, timestamp, _dmlst_branch_decode(branch), root, _DMLST_CODE_TO_PHASE[phase])
+    _validate_dmlst_message(message)
+    return message
+
+
+def serialize_dmlst_neighbor_broadcast(message) -> bytes:
+    if not isinstance(message, DMLSTNeighborMessage):
+        raise ValueError('expected DMLST neighbor message')
+    _validate_dmlst_message(message)
+    return struct.pack(
+        _DMLST_NEIGHBOR_FORMAT, message.sender_id, message.session_id, message.sequence,
+        message.timestamp, _dmlst_branch_encode(message.branch_id), message.root_id,
+        int(message.recovery_hop) if message.hop_valid else _DMLST_NONE,
+        message.children_count, int(message.hop_valid),
+        message.selected_parent_id if message.selected_parent_id is not None else _DMLST_NONE,
+        message.pending_parent_id if message.pending_parent_id is not None else _DMLST_NONE,
+        int(message.parent_valid), int(message.stationary), _DMLST_TREE_TO_CODE[message.tree_state],
+        int(message.recovery_complete),
+    )
+
+
+def deserialize_dmlst_neighbor_broadcast(payload):
+    if len(payload) != DMLST_NEIGHBOR_BROADCAST_SIZE:
+        raise ValueError('invalid DMLST neighbor payload size')
+    (sender, session, seq, timestamp, branch, root, hop, count, hop_valid,
+     parent, pending, parent_valid, stationary, state, complete) = struct.unpack(_DMLST_NEIGHBOR_FORMAT, payload)
+    if any(flag not in (0, 1) for flag in (hop_valid, parent_valid, stationary, complete)):
+        raise ValueError('invalid boolean code')
+    if state not in _DMLST_CODE_TO_TREE:
+        raise ValueError('invalid tree state code')
+    if bool(hop_valid) == (hop == _DMLST_NONE):
+        raise ValueError('invalid hop sentinel')
+    message = DMLSTNeighborMessage(
+        sender, session, seq, timestamp, _dmlst_branch_decode(branch), root,
+        hop if hop_valid else float('inf'), bool(hop_valid), count,
+        None if parent == _DMLST_NONE else parent, None if pending == _DMLST_NONE else pending,
+        bool(parent_valid), bool(stationary), _DMLST_CODE_TO_TREE[state], bool(complete),
+    )
+    _validate_dmlst_message(message)
+    return message
+
+
+def is_dmlst_message_valid(message, current_time, timeout, session_id=None, branch_id=None, root_id=None):
+    try:
+        _validate_dmlst_message(message)
+        _dmlst_timestamp(current_time)
+        _dmlst_timestamp(timeout)
+        if timeout < 0:
+            return False
+        if session_id is not None and message.session_id != session_id:
+            return False
+        if branch_id is not None and message.branch_id != branch_id:
+            return False
+        if root_id is not None and message.root_id != root_id:
+            return False
+        return 0 <= current_time - message.timestamp <= timeout
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def is_new_dmlst_message(incoming_message, previous_message):
+    try:
+        _validate_dmlst_message(incoming_message)
+        if previous_message is None:
+            return True
+        _validate_dmlst_message(previous_message)
+        if type(incoming_message) is not type(previous_message):
+            return False
+        if (incoming_message.session_id, incoming_message.branch_id, incoming_message.root_id) != (
+                previous_message.session_id, previous_message.branch_id, previous_message.root_id):
+            return False
+        if isinstance(incoming_message, DMLSTNeighborMessage) and incoming_message.sender_id != previous_message.sender_id:
+            return False
+        return incoming_message.sequence > previous_message.sequence
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def build_dmlst_session_broadcast(**fields):
+    message = DMLSTSessionMessage(**fields)
+    _validate_dmlst_message(message)
+    return message
+
+
+def build_dmlst_neighbor_broadcast(**fields):
+    message = DMLSTNeighborMessage(**fields)
+    _validate_dmlst_message(message)
+    return message
+
+
+def relay_dmlst_neighbor_broadcast_round(
+    robots, outgoing_messages, comm_range, current_time, timeout,
+    session_id, branch_id, root_id, anchor_id,
+):
+    # 인스턴스의 명시적 활성 세션과 역할을 확인한다. Branch 소속 판정은 별도다.
+    if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
+        raise ValueError('invalid communication range')
+    participants = []
+    for robot in robots:
+        if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
+            continue
+        if (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) != (session_id, branch_id, root_id):
+            continue
+        if robot.robot_id == root_id:
+            if robot.role != 'MARKER':
+                continue
+        elif robot.role not in ('NORMAL', 'SHEPHERD') or getattr(robot, 'role_frozen', False):
+            continue
+        participants.append(robot)
+    # 송신 스냅샷을 고정하고 수신·순번 갱신은 호출자에게 맡긴다.
+    transmitters = tuple((robot, outgoing_messages.get(robot.robot_id)) for robot in participants)
+    deliveries = {}
+    for receiver in participants:
+        received = []
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTNeighborMessage):
+                continue
+            if message.sender_id != sender.robot_id or not is_dmlst_message_valid(
+                    message, current_time, timeout, session_id, branch_id, root_id):
+                continue
+            if (sender.position - receiver.position).length() <= comm_range:
+                received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
     return deliveries
