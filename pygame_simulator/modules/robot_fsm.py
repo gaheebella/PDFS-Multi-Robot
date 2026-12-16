@@ -49,6 +49,29 @@ class BacktrackingPhase(str, Enum):
     RETURN_COMPLETE = "RETURN_COMPLETE"
     FAILED = "FAILED"
 
+    # 향후 기존 Shepherd Following과 DMLST Recovery 경로를 분리할 단계다.
+    # 아직 Main Loop나 상태 전환에 연결되지 않았다.
+    DMLST_INITIALIZATION = "DMLST_INITIALIZATION"
+    DMLST_RECOVERY = "DMLST_RECOVERY"
+
+
+# [UNVERIFIED] 향후 DMLST Tree 상태로, RobotState와 독립적으로 관리한다.
+# NORMAL과 SHEPHERD는 INTERNAL 또는 LEAF가 될 수 있고 Anchor는 참여하지 않는다.
+# 현재 복귀 대상 Branch의 MARKER만 ROOT이며, Main Loop에는 아직 연결되지 않았다.
+# 복귀 완료는 별도 변수로 관리할 예정이므로 COMPLETE 상태를 두지 않는다.
+class TreeState(str, Enum):
+
+    # 현재 DMLST에 참여하지 않는다.
+    INACTIVE = "INACTIVE"
+    # 현재 복귀 대상 Branch의 Marker가 고정 Root가 된다.
+    ROOT = "ROOT"
+    # 유효한 Hop 또는 Parent가 확정되지 않아 이동할 수 없다.
+    UNDECIDED = "UNDECIDED"
+    # 다른 로봇의 통신 연결을 유지하기 위해 정지해야 한다.
+    INTERNAL = "INTERNAL"
+    # Child 의존 관계가 없고 연결 유지 및 충돌 회피 검사를 통과하면 이동할 수 있다.
+    LEAF = "LEAF"
+
 
 
 # =========================================================
