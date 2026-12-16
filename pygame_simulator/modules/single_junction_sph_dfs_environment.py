@@ -43,6 +43,7 @@ from .robot_fsm import (
     BacktrackingPhase,
     RecruitmentInformation,
     check_state_transition,
+    TreeState,
 )
 
 from .communication import (
@@ -2074,6 +2075,42 @@ class Robot:
         # 최종 Shepherd 제어 속도
         self.shepherd_command_velocity_local = pygame.Vector2()
 
+        # =====================================================
+        # Individual DMLST Recovery State: 아직 Main Loop에 연결되지 않음
+        # =====================================================
+        # 활성 여부와 세션·Branch·Marker Root ID; None은 아직 지정되지 않음.
+        self.dmlst_active = False
+        self.dmlst_session_id = None
+        self.dmlst_branch_id = None
+        self.dmlst_root_id = None
+
+        # Marker 기준 Recovery Hop은 기존 Anchor 기준 anchor_hop과 별개다.
+        self.tree_state = TreeState.INACTIVE
+        self.recovery_hop = float("inf")
+        self.recovery_hop_valid = False
+
+        # Tree Parent는 기존 Following parent_id 및 hop_parent_id와 별개다.
+        self.dmlst_parent_id = None
+        self.dmlst_pending_parent_id = None
+        self.dmlst_parent_valid = False
+
+        # 확정 및 대기 Child와 수신 메시지는 인스턴스별 독립 자료다.
+        self.dmlst_children_count = 0
+        self.dmlst_confirmed_child_ids = set()
+        self.dmlst_pending_child_ids = set()
+        self.dmlst_neighbor_messages = {}
+        self.dmlst_sequence = 0
+
+        # 정지 여부는 향후 제어용 상태이며 이 값만으로 물리적 정지를 보장하지 않는다.
+        self.dmlst_stationary = False
+        self.dmlst_recovery_complete = False
+        self.dmlst_local_observation = None
+        self.dmlst_command_velocity_local = pygame.Vector2()
+
+        # 탐색 소속 정보는 정의만 하며 자율적인 Branch 판정은 아직 없다.
+        self.exploration_branch_id = None
+        self.exploration_session_id = None
+
         # =========================================================
         # Individual Shepherd Local SPH
         # =========================================================
@@ -2189,6 +2226,64 @@ class Robot:
             "TRUNK_RELAY": 0.0,
             "SHEPHERD": 0.0,
         }
+
+    # [UNVERIFIED] 호출자가 선정한 참여자의 세션만 초기화한다. Branch 소속과
+    # Marker가 실제 해당 Branch에 속하는지는 여기서 확인하지 않는다.
+    def initialize_dmlst_recovery(self, session_id, branch_id, root_id):
+        # 기존 세션을 변경하기 전에 식별자 및 역할을 검증한다.
+        if session_id is None or branch_id is None or root_id is None:
+            raise ValueError("DMLST session, branch and root IDs must be specified")
+
+        is_root = self.robot_id == root_id
+        if is_root:
+            if self.role != "MARKER":
+                raise ValueError("DMLST root must be a MARKER")
+        elif self.role not in ("NORMAL", "SHEPHERD"):
+            raise ValueError("DMLST participant must be NORMAL or SHEPHERD")
+        elif getattr(self, "role_frozen", False):
+            raise ValueError("Frozen robots cannot participate as DMLST non-root nodes")
+
+        # 동일 세션 재수신은 이미 계산된 Tree 상태를 보존한다.
+        if (
+            self.dmlst_active
+            and self.dmlst_session_id == session_id
+            and self.dmlst_branch_id == branch_id
+            and self.dmlst_root_id == root_id
+        ):
+            return
+
+        self.reset_dmlst_recovery()
+        self.dmlst_session_id = session_id
+        self.dmlst_branch_id = branch_id
+        self.dmlst_root_id = root_id
+        self.dmlst_active = True
+        self.tree_state = TreeState.UNDECIDED
+        if is_root:
+            self.tree_state = TreeState.ROOT
+            self.recovery_hop = 0
+            self.recovery_hop_valid = True
+
+    # [UNVERIFIED] 기존 역할, 물리 상태, 탐색 소속과 Anchor 기반 상태는 유지한다.
+    def reset_dmlst_recovery(self):
+        self.dmlst_active = False
+        self.dmlst_session_id = None
+        self.dmlst_branch_id = None
+        self.dmlst_root_id = None
+        self.tree_state = TreeState.INACTIVE
+        self.recovery_hop = float("inf")
+        self.recovery_hop_valid = False
+        self.dmlst_parent_id = None
+        self.dmlst_pending_parent_id = None
+        self.dmlst_parent_valid = False
+        self.dmlst_children_count = 0
+        self.dmlst_confirmed_child_ids.clear()
+        self.dmlst_pending_child_ids.clear()
+        self.dmlst_neighbor_messages.clear()
+        self.dmlst_sequence = 0
+        self.dmlst_stationary = False
+        self.dmlst_recovery_complete = False
+        self.dmlst_local_observation = None
+        self.dmlst_command_velocity_local.update(0, 0)
 
     # [UNVERIFIED] 독립 Robot.update()가 실제 변위 길이를 전체/역할별로 누적한다.
     # final_pdfs의 분산 이동 경로가 이 메서드를 호출한다고는 확인되지 않았다.
