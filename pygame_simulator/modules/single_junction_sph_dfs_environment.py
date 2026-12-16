@@ -1911,6 +1911,93 @@ def save_experiment_logs(robots: list["Robot"], reason: str) -> Path:
 # =========================================================
 
 
+# [UNVERIFIED] 저장용 상태만 정의한다. 승인·의존성 해제 FSM은 아직 없다.
+class DMLSTOutgoingHandoverPhase(str, Enum):
+    REQUEST_PENDING = "REQUEST_PENDING"
+    COMMIT_PENDING = "COMMIT_PENDING"
+    RELEASE_PENDING = "RELEASE_PENDING"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+
+
+class DMLSTIncomingHandoverPhase(str, Enum):
+    REQUEST_RECEIVED = "REQUEST_RECEIVED"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    COMMITTED = "COMMITTED"
+    RELEASED = "RELEASED"
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True)
+class DMLSTOutgoingTransaction:
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    transaction_id: int
+    old_parent_id: int | None
+    new_parent_id: int
+    phase: DMLSTOutgoingHandoverPhase
+    started_at: float | None = None
+    last_sent_at: float | None = None
+    last_updated_at: float | None = None
+    retry_count: int = 0
+    last_message_type: str | None = None
+    new_parent_commit_confirmed: bool = False
+    old_parent_release_confirmed: bool = False
+    # COMMIT 후 결과를 알 수 없는 실패는 단순 취소와 별도로 기록한다.
+    commit_outcome_uncertain: bool = False
+
+
+@dataclass(frozen=True)
+class DMLSTIncomingTransaction:
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    transaction_id: int
+    old_parent_id: int | None
+    new_parent_id: int
+    phase: DMLSTIncomingHandoverPhase
+    started_at: float | None = None
+    last_sent_at: float | None = None
+    last_updated_at: float | None = None
+    retry_count: int = 0
+    last_message_type: str | None = None
+    # 기존 Parent와 새 Parent 중 어떤 관점인지 보존한다.
+    parent_role: str | None = None
+    commit_outcome_uncertain: bool = False
+
+
+@dataclass(frozen=True)
+class DMLSTChildDependencyRecord:
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    transaction_id: int
+    old_parent_id: int | None
+    new_parent_id: int
+    connection_confirmed: bool = False
+    new_parent_commit_confirmed: bool = False
+    release_confirmed: bool = False
+    unresolved: bool = True
+
+
+@dataclass(frozen=True)
+class DMLSTParentConfirmation:
+    session_id: int
+    branch_id: str
+    root_id: int
+    child_id: int
+    transaction_id: int
+    parent_id: int
+    # 확인 메시지는 근거 저장용이며 자체로 Root 경로 안전성을 증명하지 않는다.
+    confirmation_message: object | None = None
+
+
 class BaseStation:
     """Virtual fixed communication node at the deployment entrance."""
 
@@ -2111,6 +2198,27 @@ class Robot:
         self.exploration_branch_id = None
         self.exploration_session_id = None
 
+        # [UNVERIFIED] 독립 Handover 저장소. 실제 송수신·승인·이동 제어 미연결.
+        self.dmlst_handover_sequence = 0
+        self.dmlst_next_transaction_id = 0
+        self.dmlst_outgoing_transaction = None
+        # key=(session, branch, root, child, transaction); Parent 쌍은 record에 보존.
+        self.dmlst_incoming_transactions = {}
+        self.dmlst_completed_transactions = {}
+        # 의존 record는 잠재 Child 점수와 별도다. 향후 권위 있는 지속 이력으로
+        # 취급하고 confirmed/pending 집합과의 동기화 규칙은 별도 구현해야 한다.
+        self.dmlst_child_dependency_records = {}
+        self.dmlst_handover_outbox = []
+        # 수신 순번, 완료 transaction, 재응답 cache는 독립 기록이다. 송신자별
+        # 단일 순번만으로 재정렬된 서로 다른 transaction을 처리할 수 없다.
+        # 세션 내 임의 timeout으로 삭제하지 않으며 안전한 정리 정책은 미구현이다.
+        self.dmlst_handover_received_sequences = {}
+        self.dmlst_handover_response_cache = {}
+        self.dmlst_parent_confirmation = None
+        self.dmlst_child_relationships_verified = False
+        self.dmlst_unresolved_child_dependency = True
+        self.dmlst_handover_motion_blocked = False
+
         # =========================================================
         # Individual Shepherd Local SPH
         # =========================================================
@@ -2284,6 +2392,43 @@ class Robot:
         self.dmlst_recovery_complete = False
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local.update(0, 0)
+        # 실제 활성 세션의 안전한 의존 관계 해제는 reset 자체가 보장하지 않는다.
+        # 안전 종료를 확인한 뒤에만 reset/새 세션을 호출하는 것은 향후 통합 책임이다.
+        self.dmlst_handover_sequence = 0
+        self.dmlst_next_transaction_id = 0
+        self.dmlst_outgoing_transaction = None
+        self.dmlst_incoming_transactions.clear()
+        self.dmlst_completed_transactions.clear()
+        self.dmlst_child_dependency_records.clear()
+        self.dmlst_handover_outbox.clear()
+        self.dmlst_handover_received_sequences.clear()
+        self.dmlst_handover_response_cache.clear()
+        self.dmlst_parent_confirmation = None
+        self.dmlst_child_relationships_verified = False
+        self.dmlst_unresolved_child_dependency = True
+        self.dmlst_handover_motion_blocked = False
+
+    def allocate_dmlst_handover_sequence(self):
+        # 할당은 송신 성공과 별개이므로 실제 송신이 없으면 번호가 건너뛸 수 있다.
+        if not self.dmlst_active:
+            raise ValueError("active DMLST session required")
+        value = self.dmlst_handover_sequence
+        if type(value) is not int or not 0 <= value <= 0xffffffff:
+            raise OverflowError("DMLST handover sequence exhausted or invalid")
+        self.dmlst_handover_sequence = value + 1
+        return value
+
+    def allocate_dmlst_transaction_id(self):
+        # Root는 다른 Child의 응답은 송신할 수 있지만 자기 Parent 변경은 하지 않는다.
+        if not self.dmlst_active:
+            raise ValueError("active DMLST session required")
+        if self.robot_id == self.dmlst_root_id or self.role == "MARKER":
+            raise ValueError("DMLST root or marker cannot initiate a parent change")
+        value = self.dmlst_next_transaction_id
+        if type(value) is not int or not 0 <= value <= 0xfffffffe:
+            raise OverflowError("DMLST transaction ID exhausted or invalid")
+        self.dmlst_next_transaction_id = value + 1
+        return value
 
     # [UNVERIFIED] 독립 Robot.update()가 실제 변위 길이를 전체/역할별로 누적한다.
     # final_pdfs의 분산 이동 경로가 이 메서드를 호출한다고는 확인되지 않았다.
