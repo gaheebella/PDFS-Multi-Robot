@@ -7,6 +7,8 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    DMLST_DRAW_TREE_EDGES,
+    DMLST_ROBOT_COLOR,
     LIDAR_MAX_RANGE,
     ROBOT_DRAW_RADIUS,
     WALL_DRAW_WIDTH,
@@ -19,6 +21,7 @@ from pygame_simulator.modules.map_geometry import (
 )
 
 from pygame_simulator.modules.perception import AnchorLidar
+from pygame_simulator.modules.robot_fsm import TreeState
 
 
 COLORS = {
@@ -41,8 +44,66 @@ COLORS = {
     "marker_border": (255, 245, 120),
 }
 
+DMLST_LEAF_COLOR = (147, 51, 234)
+DMLST_INTERNAL_COLOR = (22, 163, 74)
+DMLST_UNDECIDED_COLOR = (156, 163, 175)
+
 WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
+
+
+def _dmlst_display_participant(robot, anchor):
+    """DMLST 색상 및 비Root 간선의 대상만 판단하며 Robot 상태는 변경하지 않는다."""
+    return (robot is not anchor and robot.robot_id != anchor.robot_id
+            and getattr(robot, 'dmlst_active', False) is True
+            and robot.role in ('NORMAL', 'SHEPHERD')
+            and not getattr(robot, 'role_frozen', False)
+            and robot.robot_id != getattr(robot, 'dmlst_root_id', None))
+
+
+def get_dmlst_robot_color(robot):
+    """현재 TreeState만 읽어 표시 색상을 결정한다."""
+    state = getattr(robot, "tree_state", None)
+    if state == TreeState.LEAF:
+        return DMLST_LEAF_COLOR
+    if state == TreeState.INTERNAL:
+        return DMLST_INTERNAL_COLOR
+    return DMLST_UNDECIDED_COLOR
+
+
+def draw_dmlst_confirmed_tree(surface, robots, anchor):
+    """현재 승인 기록에 근거한 논리 간선만 그린다. 실제 무선 연결 확인은 아니다."""
+    if not DMLST_DRAW_TREE_EDGES:
+        return
+    by_id = {}
+    duplicates = set()
+    for robot in robots:
+        if robot.robot_id in by_id:
+            duplicates.add(robot.robot_id)
+        by_id[robot.robot_id] = robot
+    for child in robots:
+        if not _dmlst_display_participant(child, anchor) or child.robot_id in duplicates:
+            continue
+        parent_id = getattr(child, 'dmlst_parent_id', None)
+        confirmation = getattr(child, 'dmlst_parent_confirmation', None)
+        if (parent_id is None or parent_id == child.robot_id or parent_id == anchor.robot_id
+                or parent_id in duplicates or getattr(child, 'dmlst_parent_valid', False) is not True
+                or confirmation is None):
+            continue
+        parent = by_id.get(parent_id)
+        session = (child.dmlst_session_id, child.dmlst_branch_id, child.dmlst_root_id)
+        if (None in session or parent is None or parent is anchor
+                or getattr(parent, 'dmlst_active', False) is not True
+                or (parent.dmlst_session_id, parent.dmlst_branch_id, parent.dmlst_root_id) != session
+                or (confirmation.session_id, confirmation.branch_id, confirmation.root_id,
+                    confirmation.child_id, confirmation.parent_id) != (*session, child.robot_id, parent_id)):
+            continue
+        if parent_id == child.dmlst_root_id:
+            if parent.role != 'MARKER':
+                continue
+        elif not _dmlst_display_participant(parent, anchor):
+            continue
+        pygame.draw.line(surface, DMLST_ROBOT_COLOR, child.position, parent.position, width=1)
 
 
 # Map Drawing
@@ -159,6 +220,9 @@ def draw_robots(
             width=1,
         )
 
+    # 승인된 현재 Parent만 표시하며 실제 통신 거리·가시성의 증명은 아니다.
+    draw_dmlst_confirmed_tree(surface, robots, anchor)
+
     # Anchor를 제외한 모든 로봇을 역할에 따라 표시
     for robot in robots:
         if robot is anchor:
@@ -197,7 +261,7 @@ def draw_robots(
             )
             pygame.draw.circle(
                 surface,
-                robot_color,
+                get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor) else robot_color,
                 center,
                 ROBOT_DRAW_RADIUS,
             )
@@ -217,7 +281,7 @@ def draw_robots(
             # Shepherd 색상으로 내부 표시
             pygame.draw.circle(
                 surface,
-                COLORS["shepherd"],
+                get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor) else COLORS["shepherd"],
                 center,
                 ROBOT_DRAW_RADIUS,
             )

@@ -236,3 +236,74 @@ def check_state_transition(
 
     # 8. 전환 조건이 없으면 기존 역할 유지
     return current_state
+
+
+# [UNVERIFIED] 아직 Robot이나 Main Loop에 연결되지 않은 Tree FSM 입력이다.
+# 실제 승인·Child 의존 관계 확인은 향후 별도 프로토콜이 제공해야 한다.
+@dataclass(frozen=True)
+class TreeTransitionInformation:
+    # DMLST 참여 여부. 비활성은 세션이 안전하게 종료된 입력이라고 가정한다.
+    dmlst_active: bool = False
+    # 올바른 세션의 Root Marker인지 여부; 역할과 Root ID는 호출자가 확인한다.
+    is_root: bool = False
+    # Recovery Hop의 유효성. 이 값만으로 Root 경로 연결이 증명되지는 않는다.
+    recovery_hop_valid: bool = False
+    # 선택한 Parent의 로컬 후보 유효성. 연결 승인을 의미하지 않는다.
+    # Root의 로컬 검사 결과 None은 향후 연결 시 bool로 변환·구분해야 한다.
+    selected_parent_locally_valid: bool = False
+    # 별도 절차로 자신의 Parent 연결이 승인되었는지 여부; 현재 미구현이다.
+    parent_connection_confirmed: bool = False
+    # Child 의존 관계 확인 절차 완료 여부. 메시지 부재만으로 참이 되지 않는다.
+    child_relationships_verified: bool = False
+    # 자신을 선택한 유효 이웃 수; 기존 잠재적 Child 포함 점수와 다르다.
+    selected_child_count: int = 0
+    # 향후 연결 확인이 완료된 Child 수.
+    confirmed_child_count: int = 0
+    # 향후 연결 승인 또는 Parent 전환을 기다리는 Child 수.
+    pending_child_count: int = 0
+    # 수신 메시지가 없어도 남을 수 있는 미해제 Child 의존 관계.
+    unresolved_child_dependency: bool = False
+
+
+def check_tree_state_transition(
+    current_state: TreeState,
+    information: TreeTransitionInformation,
+) -> TreeState:
+    """검증된 입력으로 TreeState만 판단한다. 실제 승인이나 이동은 수행하지 않는다.
+
+    현재 상태는 유효성만 확인한다. 의존 관계의 이력과 안전한 해제 여부는
+    호출자가 입력으로 제공하므로 동일한 정보에는 동일한 상태를 반환한다.
+    입력 오류 시 향후 호출자는 이동을 허용하지 않는 처리가 필요하다.
+    """
+    if not isinstance(current_state, TreeState):
+        raise TypeError("current_state must be a TreeState")
+    if not isinstance(information, TreeTransitionInformation):
+        raise TypeError("information must be TreeTransitionInformation")
+    for name in (
+        "dmlst_active", "is_root", "recovery_hop_valid",
+        "selected_parent_locally_valid", "parent_connection_confirmed",
+        "child_relationships_verified", "unresolved_child_dependency",
+    ):
+        if type(getattr(information, name)) is not bool:
+            raise TypeError(f"{name} must be bool")
+    for name in ("selected_child_count", "confirmed_child_count", "pending_child_count"):
+        value = getattr(information, name)
+        if type(value) is not int:
+            raise TypeError(f"{name} must be int")
+        if value < 0:
+            raise ValueError(f"{name} must be nonnegative")
+
+    # 정상적인 세션 종료·비활성화에 대한 사전 안전 검증은 호출자가 담당한다.
+    if not information.dmlst_active:
+        return TreeState.INACTIVE
+    if information.is_root:
+        return TreeState.ROOT
+    # Child 의존 관계는 자신의 Hop 또는 Parent가 무효해도 정지 정책을 우선한다.
+    if (information.selected_child_count > 0 or information.confirmed_child_count > 0
+            or information.pending_child_count > 0 or information.unresolved_child_dependency):
+        return TreeState.INTERNAL
+    if (not information.recovery_hop_valid or not information.selected_parent_locally_valid
+            or not information.parent_connection_confirmed or not information.child_relationships_verified):
+        return TreeState.UNDECIDED
+    # LEAF는 향후 이동 후보일 뿐 실제 연결 유지·충돌 회피의 안전 승인이 아니다.
+    return TreeState.LEAF

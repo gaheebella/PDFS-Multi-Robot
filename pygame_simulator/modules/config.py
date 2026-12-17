@@ -501,9 +501,9 @@ HEADING_ALIGN_TOLERANCE_DEG = 2.0
 # DMLST Backtracking Configuration
 # =========================================================
 
-# 아래 설정은 아직 Main Loop나 다른 실행 경로에 연결되지 않았다.
-# 신규 알고리즘이 완성될 때까지 기존/신규 실행 경로 구분용 임시 Flag를 끈다.
-ENABLE_DMLST_BACKTRACKING = False
+# 선택적 초기화 경로는 Main Loop에 연결되어 있으나 실제 Recovery 이동은 미구현이다.
+# 전체 실행 및 Branch 소속 검증이 끝날 때까지 경로 선택용 Flag를 끈다.
+ENABLE_DMLST_BACKTRACKING = True
 
 # Recovery에 실제 참여 중인 NORMAL/SHEPHERD의 RGB 렌더링 색상이며
 # RobotState를 변경하는 용도로 사용하지 않는다.

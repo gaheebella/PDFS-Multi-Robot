@@ -1957,6 +1957,12 @@ class DMLSTOutgoingTransaction:
     # 실제 수신한 V2 COMMIT_ACK와 별도로 만든 전달용 Evidence를 구분한다.
     received_commit_ack_v2: object | None = None
     commit_ack_evidence: object | None = None
+    # retry_count는 전체 재전송, 아래 값은 현재 단계 재전송과 실제 ACK 갱신 수다.
+    stage_retry_count: int = 0
+    evidence_renewal_count: int = 0
+    # 실패는 연결 해제가 아니라 복구 정책이 필요한 미확정 상태다.
+    failure_reason: str | None = None
+    failed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -2260,6 +2266,8 @@ class Robot:
         self.dmlst_parent_confirmation = None
         self.dmlst_child_relationships_verified = False
         self.dmlst_unresolved_child_dependency = True
+        # Handover 관련 제한 원인별 식별자. 인스턴스별 독립이며 이동 허용 판정은 아니다.
+        self.dmlst_motion_block_reasons = set()
         self.dmlst_handover_motion_blocked = False
 
         # =========================================================
@@ -2450,6 +2458,7 @@ class Robot:
         self.dmlst_parent_confirmation = None
         self.dmlst_child_relationships_verified = False
         self.dmlst_unresolved_child_dependency = True
+        self.dmlst_motion_block_reasons.clear()
         self.dmlst_handover_motion_blocked = False
 
     def allocate_dmlst_handover_sequence(self):

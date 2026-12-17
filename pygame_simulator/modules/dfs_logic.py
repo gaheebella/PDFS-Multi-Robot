@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
@@ -66,6 +67,206 @@ from pygame_simulator.modules.initial_shepherd import (
 from pygame_simulator.modules.backtracking_shepherd import (
     release_shepherd_group,
 )
+
+
+# [UNVERIFIED] Step 9 관리 기반이다. Main Loop와 무선 Broadcast에는 연결하지 않는다.
+# ID 목록은 시뮬레이션 초기화/진단에만 사용하며 개별 Tree 계산에 전달하지 않는다.
+@dataclass(frozen=True)
+class DMLSTRecoveryContext:
+    branch_id: str
+    exploration_session_id: int
+    session_id: int
+    root_id: int
+    anchor_id: int
+    participant_ids: frozenset[int]
+    normal_count: int
+    shepherd_count: int
+    unknown_membership_ids: frozenset[int]
+
+
+@dataclass
+class DMLSTSessionAllocator:
+    # 한 시뮬레이션 실행 동안 같은 인스턴스를 유지해야 ID 재사용을 막을 수 있다.
+    next_session_id: int = 0
+    _issued: dict[int, DMLSTRecoveryContext] = field(default_factory=dict, init=False, repr=False)
+    _initialized: set[int] = field(default_factory=set, init=False, repr=False)
+    _observed: set[int] = field(default_factory=set, init=False, repr=False)
+
+
+def _dmlst_robot_index(robots):
+    result = {}
+    for robot in robots:
+        if not isinstance(robot, environment.Robot):
+            raise ValueError('DMLST participant inventory must contain Robot instances')
+        rid = robot.robot_id
+        if type(rid) is not int or not 0 <= rid < 0xffffffff or rid in result:
+            raise ValueError('invalid or duplicate robot ID')
+        result[rid] = robot
+    return result
+
+
+def _validate_exploration_session(session_id):
+    if type(session_id) is not int or session_id < 0:
+        raise ValueError('invalid exploration session ID')
+
+
+def register_exploration_membership(robots, participant_ids, branch_id, exploration_session_id, anchor_id):
+    """호출자가 실제 참여를 확인한 ID만 등록한다. 진입 감지나 분산 Membership은 아니다."""
+    _validate_exploration_session(exploration_session_id)
+    if not isinstance(branch_id, str) or not branch_id:
+        raise ValueError('branch ID is required')
+    index = _dmlst_robot_index(robots)
+    ids = tuple(participant_ids)
+    if any(type(rid) is not int for rid in ids) or len(ids) != len(set(ids)):
+        raise ValueError('duplicate participant ID')
+    for rid in ids:
+        robot = index.get(rid)
+        if (robot is None or rid == anchor_id or robot.role not in ('NORMAL', 'SHEPHERD')
+                or getattr(robot, 'role_frozen', False) or robot.dmlst_active):
+            raise ValueError('ineligible exploration participant')
+        existing = (robot.exploration_branch_id, robot.exploration_session_id)
+        if existing not in ((None, None), (branch_id, exploration_session_id)):
+            raise ValueError('existing exploration membership must not be overwritten')
+    for rid in ids:
+        index[rid].exploration_branch_id = branch_id
+        index[rid].exploration_session_id = exploration_session_id
+
+
+def resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id):
+    """현재 ACTIVE Branch에 등록된 실제 Marker만 반환한다."""
+    index = _dmlst_robot_index(robots)
+    if type(anchor_id) is not int or anchor_id not in index:
+        raise ValueError('anchor must be present in robot inventory')
+    if active_branch_id not in branch_states or branch_states[active_branch_id].get('visit_state') != 'ACTIVE':
+        raise ValueError('active branch is required')
+    root_id = branch_states[active_branch_id].get('marker_id')
+    if type(root_id) is not int or root_id == anchor_id or root_id not in index:
+        raise ValueError('branch marker is missing or invalid')
+    root = index[root_id]
+    if root.role != 'MARKER' or getattr(root, 'role_branch', None) != active_branch_id:
+        raise ValueError('marker does not belong to active branch')
+    if any(branch != active_branch_id and state.get('marker_id') == root_id for branch, state in branch_states.items()):
+        raise ValueError('marker is registered to another branch')
+    return root_id
+
+
+def collect_dmlst_recovery_participants(robots, branch_id, exploration_session_id, root_id, anchor_id):
+    """명시 소속만 수집한다. 통신 Hop과 좌표는 참여 여부에 사용하지 않는다."""
+    _validate_exploration_session(exploration_session_id)
+    index = _dmlst_robot_index(robots)
+    if root_id not in index or root_id == anchor_id or index[root_id].role != 'MARKER':
+        raise ValueError('invalid root marker')
+    participants = {root_id}
+    unknown = set()
+    normal_count = shepherd_count = 0
+    for rid, robot in index.items():
+        if rid in (anchor_id, root_id) or robot.role not in ('NORMAL', 'SHEPHERD'):
+            continue
+        membership = (robot.exploration_branch_id, robot.exploration_session_id)
+        if None in membership:
+            if not getattr(robot, 'role_frozen', False):
+                unknown.add(rid)
+            continue
+        if membership != (branch_id, exploration_session_id):
+            continue
+        if getattr(robot, 'role_frozen', False):
+            raise ValueError('frozen branch participant requires explicit resolution')
+        participants.add(rid)
+        normal_count += robot.role == 'NORMAL'
+        shepherd_count += robot.role == 'SHEPHERD'
+    return frozenset(participants), normal_count, shepherd_count, frozenset(unknown)
+
+
+def build_dmlst_recovery_context(branch_states, active_branch_id, robots, exploration_session_id, anchor_id,
+                                 allocator, *, participant_ids=None, scope_unknown_ids=()):
+    """Reserve a DMLST session from an explicit recovery-discovery snapshot.
+
+    ``participant_ids`` is deliberately not inferred from exploration membership:
+    membership records describe a different DFS concern and are not evidence that
+    a robot lies between the recovery boundaries.
+    """
+    from pygame_simulator.modules.dmlst import _validate_session
+    if not isinstance(allocator, DMLSTSessionAllocator):
+        raise TypeError('DMLST session allocator required')
+    robots = tuple(robots)
+    root_id = resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id)
+    if participant_ids is None:
+        ids, normals, shepherds, unknown = collect_dmlst_recovery_participants(
+            robots, active_branch_id, exploration_session_id, root_id, anchor_id)
+    else:
+        ids = frozenset(participant_ids)
+        unknown = frozenset(scope_unknown_ids)
+        index = _dmlst_robot_index(robots)
+        if root_id not in ids or anchor_id in ids:
+            raise ValueError('explicit recovery participants must contain root and exclude anchor')
+        invalid = {rid for rid in ids if rid not in index or
+                   (rid != root_id and (index[rid].role not in ('NORMAL', 'SHEPHERD') or
+                                        getattr(index[rid], 'role_frozen', False)))}
+        if invalid:
+            raise ValueError(f'invalid explicit recovery participants: {sorted(invalid)}')
+        normals = sum(index[rid].role == 'NORMAL' for rid in ids)
+        shepherds = sum(index[rid].role == 'SHEPHERD' for rid in ids)
+    allocator._observed.update(r.dmlst_session_id for r in robots if r.dmlst_session_id is not None)
+    session_id = allocator.next_session_id
+    if type(session_id) is not int or session_id < 0:
+        raise ValueError('invalid next DMLST session ID')
+    while session_id in allocator._observed or session_id in allocator._issued:
+        session_id += 1
+    _validate_session(session_id, active_branch_id, root_id)
+    context = DMLSTRecoveryContext(active_branch_id, exploration_session_id, session_id,
+                                   root_id, anchor_id, ids, normals, shepherds, unknown)
+    allocator._issued[session_id] = context
+    allocator.next_session_id = session_id + 1
+    return context
+
+
+def initialize_dmlst_recovery_context(context, allocator, branch_states, robots):
+    """모든 대상의 역할·소속·기존 세션을 선검증한 후 기존 Robot 초기화기를 호출한다."""
+    if not isinstance(context, DMLSTRecoveryContext) or not isinstance(allocator, DMLSTSessionAllocator):
+        raise TypeError('DMLST context and allocator required')
+    if allocator._issued.get(context.session_id) is not context:
+        raise ValueError('context was not issued by this allocator')
+    robots = tuple(robots)
+    index = _dmlst_robot_index(robots)
+    root = resolve_dmlst_root_marker(branch_states, context.branch_id, robots, context.anchor_id)
+    ids = context.participant_ids
+    normals = sum(index[rid].role == 'NORMAL' for rid in ids)
+    shepherds = sum(index[rid].role == 'SHEPHERD' for rid in ids)
+    invalid = {rid for rid in ids if rid not in index or
+               (rid != root and (index[rid].role not in ('NORMAL', 'SHEPHERD') or
+                                 getattr(index[rid], 'role_frozen', False)))}
+    if (root != context.root_id or root not in ids or context.anchor_id in ids
+            or invalid or normals != context.normal_count or shepherds != context.shepherd_count):
+        raise ValueError('recovery participants changed after context creation')
+    for rid in sorted(ids):
+        robot = index[rid]
+        same = (robot.dmlst_active and (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id)
+                == (context.session_id, context.branch_id, context.root_id))
+        if context.session_id in allocator._initialized:
+            if not same:
+                raise ValueError('previously initialized session cannot be restarted')
+        elif robot.dmlst_active:
+            raise ValueError('participant has an active DMLST session')
+        if not robot.dmlst_active and (robot.dmlst_session_id is not None or robot.dmlst_branch_id is not None
+                or robot.dmlst_root_id is not None or robot.dmlst_outgoing_transaction is not None
+                or robot.dmlst_incoming_transactions or robot.dmlst_child_dependency_records
+                or robot.dmlst_completed_transactions or robot.dmlst_completed_release_records
+                or robot.dmlst_parent_confirmation is not None or robot.dmlst_motion_block_reasons
+                or robot.dmlst_handover_motion_blocked or robot.dmlst_handover_outbox
+                or robot.dmlst_confirmed_child_ids or robot.dmlst_pending_child_ids
+                or robot.dmlst_neighbor_messages or robot.dmlst_handover_received_sequences
+                or robot.dmlst_handover_response_cache or robot.dmlst_parent_id is not None
+                or robot.dmlst_pending_parent_id is not None or robot.dmlst_parent_valid
+                or robot.dmlst_sequence or robot.dmlst_handover_sequence or robot.dmlst_next_transaction_id
+                or robot.dmlst_children_count or robot.dmlst_recovery_complete or robot.dmlst_stationary
+                or robot.dmlst_local_observation is not None or robot.dmlst_command_velocity_local.length_squared()
+                or robot.recovery_hop_valid or robot.recovery_hop != float('inf')
+                or robot.tree_state.value != 'INACTIVE'):
+            raise ValueError('inactive participant retains DMLST state requiring recovery')
+    for rid in sorted(ids):
+        index[rid].initialize_dmlst_recovery(context.session_id, context.branch_id, context.root_id)
+    allocator._initialized.add(context.session_id)
+    return context
 
 
 # Branch를 탐색하다가 앞에 실제로 접근 가능한 Marker가 보이는지 확인하는 함수 (옆 Branch의 Marker나 벽 너머 Marker를 잘못 인식하지 않도록 걸러냄)
@@ -412,4 +613,4 @@ def open_selected_branch(
         f"branch={branch_id} "
         f"marker_retained={marker_id}"
     )
-    
+

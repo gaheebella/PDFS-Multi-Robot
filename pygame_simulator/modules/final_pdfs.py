@@ -8,7 +8,7 @@
 # [CURRENT] Root 입구 감지 → 정지 scan Opening 지속성 → local 중심 추정·이동 →
 # Branch 등록 → 초기 Guard 고정·Marker 생성 → UNVISITED 선택 및 Guard 해제 →
 # Branch 진입/Free Gap 탐색 → Marker 또는 확정 Dead-end → 분산 초기 모집 →
-# 재배치 → Hop 재초기화 → ACTIVE_BACKTRACKING. 현재 active 분기에서 반환 완료,
+# Flag=False: 재배치 → Hop 재초기화 → ACTIVE_BACKTRACKING. Flag=True: 초기 Shepherd 정지 확인 → 상대 관측 기반 회수 대상 발견 → DMLST 초기화 → 정지 대기. 현재 active 분기에서 반환 완료,
 # Junction 재검출, FAILED 또는 기존 Junction 복귀 mode로의 전환은 확인되지 않는다.
 # 따라서 아래에 남은 이전 복귀·방문 확정·Base 귀환 코드는 존재 자체만으로 현재
 # 분산 경로에서 도달한다고 보장할 수 없다 [UNVERIFIED]. Child Junction context,
@@ -23,6 +23,7 @@ from collections import defaultdict, deque
 
 import math
 import os
+import random
 import sys
 from dataclasses import dataclass
 
@@ -104,6 +105,266 @@ from pygame_simulator.modules.repositioning_control import (
 from pygame_simulator.modules.swarm_control import (
     move_sph_by_axes,
 )
+
+from pygame_simulator.modules.dmlst import (
+    run_dmlst_hop_round, run_dmlst_initial_tree_round,
+    run_dmlst_initial_relationship_round, run_dmlst_tree_state_round,
+)
+from pygame_simulator.modules.dmlst_handover import run_initial_handover_round
+from pygame_simulator.modules.robot_fsm import TreeState
+
+
+def _marker_sensor_line_of_sight(robot, marker):
+    """Simulation sensor visibility: reject a Marker hidden by a map wall.
+
+    World positions and the mask are used only to simulate visibility.
+    Membership below is decided from relative observations.
+    """
+    offset = marker.position - robot.position
+    steps = max(1, math.ceil(offset.length() * 2.0))
+    mask = environment.walkable_mask
+    width, height = mask.get_size()
+    for step in range(steps + 1):
+        point = robot.position + offset * (step / steps)
+        x, y = round(point.x), round(point.y)
+        if not (0 <= x < width and 0 <= y < height and mask.get_at((x, y))):
+            return False
+    return True
+
+
+def register_marker_crossings(robots, anchor, marker, branch_id, exploration_session_id,
+                              marker_axis_offset, previous_offsets, sensing_range, half_width,
+                              *, mouth_offset_local=None):
+    """Register local evidence of entry or repeated observations inside the mouth.
+
+    The Marker is not necessarily at the entrance centre. When available, the
+    calibrated entrance offset comes from the Anchor's existing local Branch
+    geometry and Marker observation. No global region membership is assigned.
+    Robots beyond reliable local evidence remain unknown; this is not a complete
+    distributed membership/exit detection protocol.
+    """
+    crossed = []
+    visible = set()
+    margin = max(float(environment.ROBOT_RADIUS), 1.0e-6)
+    for robot in robots:
+        if (robot is anchor or robot.robot_id == anchor.robot_id
+                or robot.role not in ('NORMAL', 'SHEPHERD')
+                or getattr(robot, 'role_frozen', False) or robot.dmlst_active):
+            continue
+        membership = (robot.exploration_branch_id, robot.exploration_session_id)
+        if membership != (None, None):
+            continue
+        observation = build_individual_observation(robot, (marker,), anchor, sensing_range)
+        seen = next((item for item in observation.neighbors if item.robot_id == marker.robot_id), None)
+        if seen is None or not _marker_sensor_line_of_sight(robot, marker):
+            continue
+        visible.add(robot.robot_id)
+        local = (-seen.relative_position).rotate(-seen.relative_heading - marker_axis_offset)
+        if mouth_offset_local is not None:
+            local = local - mouth_offset_local
+        previous = previous_offsets.get(robot.robot_id)
+        previous_offsets[robot.robot_id] = (local.x, local.y)
+        crossing = (previous is not None and previous[0] < 0 <= local.x
+                    and abs(previous[1]) <= half_width and abs(local.y) <= half_width)
+        # Recover missed crossings only from consecutive, direct, unobstructed
+        # observations in a bounded entrance strip with calibrated geometry.
+        inside = (mouth_offset_local is not None and previous is not None
+                  and margin <= previous[0] <= sensing_range
+                  and margin <= local.x <= sensing_range
+                  and abs(previous[1]) <= half_width - margin
+                  and abs(local.y) <= half_width - margin)
+        if crossing or inside:
+            crossed.append(robot.robot_id)
+    for rid in set(previous_offsets) - visible:
+        del previous_offsets[rid]
+    if crossed:
+        register_exploration_membership(robots, crossed, branch_id, exploration_session_id, anchor.robot_id)
+    return crossed
+
+
+def discover_dmlst_recovery_cohort(robots, anchor, marker, marker_axis_offset,
+                                    mouth_offset_local, sensing_range, comm_range,
+                                    initial_shepherd_ids, anchor_heading_deg):
+    """Simulated synchronous recovery-discovery flood using local relative poses.
+
+    The entrance's outward half-plane is a provisional branch boundary. The
+    current map can have loop connections, so this is not general topological
+    branch identification. No world-position classification or old crossing
+    history is used. The simulator orchestrates rounds; no discovery wire
+    protocol is implemented here. LOS is a sensor simulation restriction.
+    The marker plane is evaluated in the relayed marker frame, so a valid path
+    around a corner is retained.  The Shepherd plane is only evaluated while an
+    edge is at the Anchor-local terminal corridor; this is simulator geometry
+    used to model a communication boundary, not robot-side global-map control.
+    Returns inside IDs, outside IDs, unreachable IDs, and diagnostics.
+    """
+    if marker is None or marker is anchor or marker.role != 'MARKER':
+        raise ValueError('RECOVERY_DISCOVERY_ROOT_INVALID')
+    if marker_axis_offset is None or mouth_offset_local is None:
+        raise ValueError('RECOVERY_DISCOVERY_MOUTH_NOT_CALIBRATED')
+    link_range = min(float(sensing_range), float(comm_range))
+    if not math.isfinite(link_range) or link_range <= 0:
+        raise ValueError('RECOVERY_DISCOVERY_RANGE_INVALID')
+    mobile = {r.robot_id: r for r in robots
+              if r is not anchor and r.robot_id != anchor.robot_id
+              and r.role in ('NORMAL', 'SHEPHERD')
+              and not getattr(r, 'role_frozen', False)}
+    shepherd_ids = set(initial_shepherd_ids)
+    if not shepherd_ids or not shepherd_ids <= set(mobile):
+        raise ValueError('RECOVERY_DISCOVERY_INITIAL_SHEPHERDS_INVALID')
+    # The recruited group occupies the terminal cross-section.  Its most
+    # Anchor-side projection is the conservative exit plane: every recruited
+    # Shepherd remains eligible; a relay may not jump past it toward Anchor.
+    def anchor_local_x(robot):
+        return (robot.position - anchor.position).rotate(-anchor_heading_deg).x
+    shepherd_exit_x = max(anchor_local_x(mobile[rid]) for rid in shepherd_ids)
+    terminal_half_width = 0.5 * float(KNOWN_CORRIDOR_WIDTH) + float(environment.ROBOT_RADIUS)
+    blocked_start = blocked_end = 0
+    boundary_outside_ids = set()
+    nodes = {**mobile, marker.robot_id: marker}
+    # Pose expressed in the entrance frame: x outward, y transverse.
+    poses = {
+    marker.robot_id: (
+        pygame.Vector2(0.0, 0.0),
+        -marker_axis_offset
+    )}
+    frontier = {marker.robot_id}
+    while frontier:
+        pending = {}
+        for sender_id in sorted(frontier):
+            sender = nodes[sender_id]
+            position, heading = poses[sender_id]
+            observation = build_individual_observation(
+                sender, tuple(nodes.values()), anchor, link_range)
+            for neighbor in sorted(observation.neighbors, key=lambda n: n.robot_id):
+                rid = neighbor.robot_id
+                if rid not in mobile or rid in poses or rid in pending:
+                    continue
+                if not _marker_sensor_line_of_sight(sender, mobile[rid]):
+                    continue
+                if neighbor.relative_heading is None:
+                    continue
+                candidate_position = position + neighbor.relative_position.rotate(heading)
+                # Do not let a radio edge cross from the current branch through
+                # the Marker mouth toward the Junction.  This is an edge test,
+                # rather than a global marker-x classification.
+                if position.x >= 0.0 and candidate_position.x < 0.0:
+                    blocked_start += 1
+                    boundary_outside_ids.add(rid)
+                    continue
+                sender_x = anchor_local_x(sender)
+                candidate_x = anchor_local_x(mobile[rid])
+                terminal_edge = (abs((sender.position - anchor.position).rotate(-anchor_heading_deg).y) <= terminal_half_width
+                                 and abs((mobile[rid].position - anchor.position).rotate(-anchor_heading_deg).y) <= terminal_half_width)
+                if terminal_edge and sender_x <= shepherd_exit_x < candidate_x:
+                    blocked_end += 1
+                    boundary_outside_ids.add(rid)
+                    continue
+                pending[rid] = (
+                    candidate_position,
+                    normalize_angle(heading + neighbor.relative_heading),
+                )
+        poses.update(pending)
+        frontier = set(pending)
+    # This is a geometric entrance-side rule, not a complete branch map.
+    # Disconnected/unknown nodes cannot be silently declared outside.
+    inside = set(poses) - {marker.robot_id}
+    outside = boundary_outside_ids - inside
+    unknown = set(mobile) - inside - outside
+    disconnected_shepherds = shepherd_ids - inside
+    return inside, outside, unknown, {
+        'blocked_start_edges': blocked_start,
+        'blocked_end_edges': blocked_end,
+        'disconnected_shepherd_ids': disconnected_shepherds,
+        'shepherd_exit_x': shepherd_exit_x,
+    }
+
+
+@dataclass
+class DMLSTInitializationRuntime:
+    context: object
+    started_at: float
+    stage: str = 'BFS'
+    stable_rounds: int = 0
+    failure: str | None = None
+    last_report: tuple | None = None
+    discovery_outside_ids: frozenset[int] = frozenset()
+    discovery_unknown_ids: frozenset[int] = frozenset()
+    participant_scope_verified: bool = False
+
+
+def advance_dmlst_initialization(runtime, robots, current_time, comm_range, stationary, rng):
+    """고정 그래프의 기존 분산 round를 단계별로 호출한다. 완료 판정은 중앙 진단이다."""
+    ctx = runtime.context
+    args = (robots, comm_range, current_time, DMLST_MESSAGE_TIMEOUT,
+            ctx.session_id, ctx.branch_id, ctx.root_id, ctx.anchor_id)
+    participants = [r for r in robots if r.robot_id in ctx.participant_ids]
+    # 통합 검증용 임시 대기 한도(시뮬레이션 초), 실제 통신 최적값이 아니다.
+    if current_time - runtime.started_at >= 30.0 and runtime.stage != 'TREE_READY_SCOPE_UNVERIFIED':
+        runtime.failure = 'INITIALIZATION_TIMEOUT'
+        return {'stage': runtime.stage, 'failure': runtime.failure}
+    if len(participants) != len(ctx.participant_ids) or not all(stationary.get(r.robot_id) is True for r in participants):
+        for robot in participants:
+            robot.dmlst_stationary = False
+        return {'stage': runtime.stage, 'waiting': 'physical_stop'}
+    # 실제 정지 확인은 호출자의 이전 물리 substep 위치·속도·가속도 검사다.
+    for robot in participants:
+        robot.dmlst_stationary = True
+    if runtime.stage == 'BFS':
+        status = run_dmlst_hop_round(*args)
+        runtime.stable_rounds = runtime.stable_rounds + 1 if status['valid_hops'] == len(participants) and status['changed'] == 0 else 0
+        if runtime.stable_rounds >= 2:
+            runtime.stage = 'PARENT_SELECTION'
+        return {'stage': 'BFS', **status}
+    if runtime.stage == 'PARENT_SELECTION':
+        status = run_dmlst_initial_tree_round(*args, DMLST_TIE_BREAK_PROBABILITY, rng)
+        if status['parents']['undecided'] == 0:
+            runtime.stage = 'CONFIRMATION'
+        return {'stage': 'PARENT_SELECTION', **status['parents']}
+    if runtime.stage == 'CONFIRMATION':
+        # 다음 재시도·timeout 값도 통합 검증용 임시값이다.
+        status = run_initial_handover_round(*args, stationary_verified_by_robot=stationary,
+                    retry_interval=0.25, transaction_timeout=10.0, max_total_retries=10)
+        if status['failed_outgoing']:
+            runtime.failure = 'HANDOVER_FAILED'
+        elif status['approved_parents'] == len(participants) - 1 and status['active_outgoing'] == 0 and status['pending_children'] == 0:
+            runtime.stage = 'RELATIONSHIPS'
+        return {'stage': 'CONFIRMATION', **status}
+    relationships = run_dmlst_initial_relationship_round(*args)
+    verification = {}
+    ready = True
+    for robot in participants:
+        relation = relationships[robot.robot_id]
+        confirmation = robot.dmlst_parent_confirmation
+        parent_ok = (robot.robot_id == ctx.root_id or (confirmation is not None and robot.dmlst_parent_valid is True
+                     and (confirmation.session_id, confirmation.branch_id, confirmation.root_id,
+                          confirmation.child_id, confirmation.parent_id) ==
+                         (ctx.session_id, ctx.branch_id, ctx.root_id, robot.robot_id, robot.dmlst_parent_id)))
+        dependencies = [d for d in robot.dmlst_child_dependency_records.values() if d.unresolved]
+        child_ok = (not robot.dmlst_pending_child_ids and relation.selected_child_ids == robot.dmlst_confirmed_child_ids
+                    and {d.child_id for d in dependencies if d.connection_confirmed} == robot.dmlst_confirmed_child_ids
+                    and all(d.connection_confirmed and
+                            (d.session_id, d.branch_id, d.root_id, d.new_parent_id) ==
+                            (ctx.session_id, ctx.branch_id, ctx.root_id, robot.robot_id)
+                            for d in dependencies))
+        robot.dmlst_child_relationships_verified = child_ok
+        robot.dmlst_unresolved_child_dependency = bool(dependencies)
+        ready = ready and parent_ok and child_ok and (robot.robot_id == ctx.root_id or relation.selected_parent_locally_valid is True)
+        verification[robot.robot_id] = {'parent_confirmation_verified': parent_ok,
+            'child_relationships_verified': child_ok, 'unresolved_child_dependency': bool(dependencies)}
+    status = run_dmlst_tree_state_round(*args, verification_by_robot=verification)
+    tree_ready = (ready and len(participants) > 1
+             and status['root_count'] == 1 and status['undecided_count'] == 0
+             and all(r.dmlst_outgoing_transaction is None and r.recovery_hop_valid is True
+                     and r.dmlst_active is True and (r.dmlst_session_id, r.dmlst_branch_id, r.dmlst_root_id)
+                     == (ctx.session_id, ctx.branch_id, ctx.root_id) for r in participants))
+    if tree_ready and runtime.participant_scope_verified:
+        runtime.stage = 'READY'
+    elif tree_ready:
+        runtime.stage = 'TREE_READY_SCOPE_UNVERIFIED'
+    return {'stage': runtime.stage, 'tree_ready': tree_ready,
+            'participant_scope_verified': runtime.participant_scope_verified,
+            'ready': runtime.stage == 'READY', **status}
 
 
 
@@ -759,6 +1020,22 @@ def main() -> None:
     branch_order: list[str] = []
     active_branch_id: str | None = None
     first_branch_opened = False
+    # Allocator는 전체 시뮬레이션 수명 동안 유지한다. 소속 미확인은 완료가 아니다.
+    dmlst_allocator = DMLSTSessionAllocator()
+    dmlst_exploration_session_id = 0
+    dmlst_marker_axis_offset = None
+    dmlst_mouth_offset_local = None
+    dmlst_marker_offsets = {}
+    dmlst_runtime = None
+    dmlst_stop_ids = set()
+    dmlst_stationary_positions = {}
+    dmlst_rng = random.Random()
+    # Hold time is a provisional simulation parameter, not a formation proof.
+    dmlst_initial_hold_started_at = None
+    dmlst_initial_hold_positions = {}
+    dmlst_initial_hold_duration = 0.5
+    dmlst_initial_hold_timeout = 5.0
+    dmlst_initial_hold_deadline = None
 
     # =====================================================
     # Runtime Anchor Heading / Branch Exploration
@@ -1090,6 +1367,9 @@ def main() -> None:
 
             # LiDAR와 로봇 간 상대 위치/속도를 이용해 현재 Anchor-local observation 생성
             observation = LocalObservationBuilder.build(anchor, robots, anchor_lidar, anchor_yaw_deg)
+
+            # DMLST participant discovery is deferred until the initial
+            # Shepherd hold completes. Historical marker crossing is disabled.
 
             # ==========================================
             # Dynamic Shepherd Role Switching
@@ -1816,22 +2096,25 @@ def main() -> None:
                             f"ids={sorted(initial_backtracking_shepherd_ids)}"
                         )
 
-                        # 복귀 방향으로 Heading 변경
-                        anchor_yaw_deg = normalize_angle(
-                            anchor_yaw_deg + 180.0
-                        )
-
-                        anchor.heading_deg = anchor_yaw_deg
-
-                        # Repositioning 단계로 전환
-                        distributed_backtracking_phase = (
-                            BacktrackingPhase.REPOSITIONING
-                        )
-
-                        print(
-                            "[DistributedPhase] "
-                            "INITIAL_RECRUITMENT -> REPOSITIONING"
-                        )
+                        if ENABLE_DMLST_BACKTRACKING:
+                            # Preserve the recruited Shepherd cohort. Stop its
+                            # physical integration before setting dmlst_active.
+                            dmlst_initial_hold_started_at = environment.simulation_time
+                            dmlst_initial_hold_deadline = (environment.simulation_time
+                                                           + dmlst_initial_hold_timeout)
+                            dmlst_initial_hold_positions = {
+                                rid: robots_by_id[rid].position.copy()
+                                for rid in initial_backtracking_shepherd_ids}
+                            dmlst_stop_ids = set(initial_backtracking_shepherd_ids)
+                            anchor_motion_mode = 'DMLST_INITIAL_HOLD'
+                            print(f'[DMLSTInitialHold] count={len(dmlst_stop_ids)} '
+                                  f'ids={sorted(dmlst_stop_ids)}')
+                        else:
+                            # 기존 경로의 방향 전환과 재배치를 그대로 유지한다.
+                            anchor_yaw_deg = normalize_angle(anchor_yaw_deg + 180.0)
+                            anchor.heading_deg = anchor_yaw_deg
+                            distributed_backtracking_phase = BacktrackingPhase.REPOSITIONING
+                            print('[DistributedPhase] INITIAL_RECRUITMENT -> REPOSITIONING')
 
                 # =============================================
                 # Phase 2. Repositioning [CURRENT]
@@ -2033,6 +2316,122 @@ def main() -> None:
             # 방향/대형 준비 성공 시 BACKTRACK_HEADING_ALIGN으로 전환한다.
             # Coverage의 이 분기 본문은 미기록이다. Seed 기반 보조 함수가 존재해도
             # 이 분기의 실제 모집 호출은 collect_backtracking_anchor_adaptive_hop이다.
+            elif anchor_motion_mode == 'DMLST_INITIAL_HOLD':
+                # Recruitment and actual stop are distinct. No role freeze or
+                # DMLST activation until the cohort has stayed stationary.
+                stop_anchor(anchor)
+                if substep_index == 0:
+                    now = environment.simulation_time
+                    held_ids = set(initial_backtracking_shepherd_ids)
+                    stationary = (bool(held_ids) and all(
+                        robots_by_id[rid].position.distance_to(dmlst_initial_hold_positions[rid]) <= 1.0e-6
+                        and robots_by_id[rid].velocity.length_squared() <= 1.0e-12
+                        and robots_by_id[rid].acceleration.length_squared() <= 1.0e-12
+                        for rid in held_ids))
+                    if not stationary:
+                        dmlst_initial_hold_started_at = now
+                        dmlst_initial_hold_positions = {
+                            rid: robots_by_id[rid].position.copy() for rid in held_ids}
+                    hold_ready = (stationary and now - dmlst_initial_hold_started_at
+                                  >= dmlst_initial_hold_duration)
+                    if hold_ready or now >= dmlst_initial_hold_deadline:
+                        if not hold_ready:
+                            anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                            print('[DMLSTInitializationFailed] reason=INITIAL_HOLD_TIMEOUT')
+                        else:
+                            print(f'[DMLSTInitialHoldReady] shepherds={len(held_ids)} '
+                                  f'elapsed={now - dmlst_initial_hold_started_at:.3f}')
+                            try:
+                                marker = robots_by_id.get(
+                                    branch_states[active_branch_id].get('marker_id'))
+                                discovered_ids, outside_ids, unknown_ids, discovery = discover_dmlst_recovery_cohort(
+                                    robots, anchor, marker, dmlst_marker_axis_offset,
+                                    dmlst_mouth_offset_local, ROBOT_SENSING_RANGE,
+                                    environment.COMM_RANGE, held_ids, anchor_yaw_deg)
+                                missing_shepherd_ids = set(discovery['disconnected_shepherd_ids'])
+                                print(f'[DMLSTRecoveryBoundary] branch={active_branch_id} '
+                                      f'root={marker.robot_id if marker else None} '
+                                      f'shepherds={sorted(held_ids)} '
+                                      f'start=marker-relay-plane end=anchor-local-shepherd-plane '
+                                      f'exit_x={discovery["shepherd_exit_x"]:.3f}')
+                                print(f'[DMLSTDiscovery] participants={len(discovered_ids)} '
+                                      f'normal={sum(robots_by_id[rid].role == "NORMAL" for rid in discovered_ids)} '
+                                      f'shepherd={sum(robots_by_id[rid].role == "SHEPHERD" for rid in discovered_ids)} '
+                                      f'outside={len(outside_ids)} unknown={len(unknown_ids)} '
+                                      f'disconnected={sorted(missing_shepherd_ids)} '
+                                      f'blocked_start={discovery["blocked_start_edges"]} '
+                                      f'blocked_end={discovery["blocked_end_edges"]}')
+                                if missing_shepherd_ids:
+                                    # Preserve the disconnected IDs as a scope failure.  They
+                                    # must not be force-added: doing that would hide the broken
+                                    # Marker-to-Shepherd communication path.
+                                    print(f'[DMLSTScopeUnverified] reason=DISCONNECTED_INITIAL_SHEPHERDS '
+                                          f'ids={sorted(missing_shepherd_ids)}')
+
+                                # 전체 Recovery 참가자 정지
+                                dmlst_stop_ids.update(discovered_ids)
+                                context = build_dmlst_recovery_context(branch_states, active_branch_id,
+                                    robots, dmlst_exploration_session_id, anchor.robot_id, dmlst_allocator,
+                                    participant_ids=discovered_ids | {marker.robot_id},
+                                    scope_unknown_ids=unknown_ids)
+                                if set(context.participant_ids) != discovered_ids | {marker.robot_id}:
+                                    raise ValueError('RECOVERY_DISCOVERY_CONTEXT_MISMATCH')
+                                initialize_dmlst_recovery_context(context, dmlst_allocator, branch_states, robots)
+                                dmlst_stop_ids.update(context.participant_ids)
+                                dmlst_stationary_positions = {rid: robots_by_id[rid].position.copy()
+                                                             for rid in dmlst_stop_ids}
+                                dmlst_runtime = DMLSTInitializationRuntime(
+                                    context, now, discovery_outside_ids=frozenset(outside_ids),
+                                    discovery_unknown_ids=frozenset(unknown_ids),
+                                    participant_scope_verified=not missing_shepherd_ids and not unknown_ids)
+                                distributed_backtracking_phase = BacktrackingPhase.DMLST_INITIALIZATION
+                                anchor_motion_mode = 'DMLST_INITIALIZATION'
+                                print(f'[DMLSTContext] branch={context.branch_id} '
+                                      f'exploration_session={context.exploration_session_id} '
+                                      f'session={context.session_id} root={context.root_id} '
+                                      f'normal={context.normal_count} shepherd={context.shepherd_count} '
+                                      f'participants={len(context.participant_ids)} '
+                                      f'unknown={len(unknown_ids)} outside={len(outside_ids)}')
+                            except (ValueError, TypeError, OverflowError) as exc:
+                                anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                                print(f'[DMLSTInitializationFailed] reason={exc}')
+
+            elif anchor_motion_mode in ('DMLST_INITIALIZATION', 'DMLST_RECOVERY', 'DMLST_INITIALIZATION_FAILED'):
+                stop_anchor(anchor)
+                if anchor_motion_mode == 'DMLST_INITIALIZATION' and substep_index == 0:
+                    stationary = {rid: (robots_by_id[rid].position == dmlst_stationary_positions[rid]
+                        and robots_by_id[rid].velocity.length_squared() == 0
+                        and robots_by_id[rid].acceleration.length_squared() == 0)
+                        for rid in dmlst_stop_ids}
+                    try:
+                        status = advance_dmlst_initialization(dmlst_runtime, robots,
+                            environment.simulation_time, environment.COMM_RANGE, stationary, dmlst_rng)
+                        report = (status.get('stage'), status.get('valid_hops'), status.get('selected_parents'),
+                                  status.get('approved_parents'), status.get('undecided_count'), status.get('waiting'),
+                                  status.get('failure'), status.get('ready'))
+                        if report != dmlst_runtime.last_report:
+                            print(f'[DMLSTInitialization] session={dmlst_runtime.context.session_id} '
+                                  f'unknown={len(dmlst_runtime.discovery_unknown_ids)} status={status}')
+                            if status.get('tree_ready'):
+                                print(f'[DMLSTTreeReady] roots={status.get("root_count")} '
+                                      f'internal={status.get("internal_count")} '
+                                      f'leaf={status.get("leaf_count")} '
+                                      f'undecided={status.get("undecided_count")} '
+                                      f'approved={status.get("approved_parents")} '
+                                      f'participant_scope_verified={status.get("participant_scope_verified")}')
+                            dmlst_runtime.last_report = report
+                        if dmlst_runtime.failure:
+                            anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                            print(f'[DMLSTInitializationFailed] reason={dmlst_runtime.failure}')
+                        elif dmlst_runtime.stage == 'READY':
+                            distributed_backtracking_phase = BacktrackingPhase.DMLST_RECOVERY
+                            anchor_motion_mode = 'DMLST_RECOVERY'
+                            print(f'[DMLSTReady] session={dmlst_runtime.context.session_id} motion=STOPPED')
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        dmlst_runtime.failure = str(exc)
+                        anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                        print(f'[DMLSTInitializationFailed] reason={exc}')
+
             elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":
 
                 # 6-3-1. Shepherd 모집 동안 Anchor 정지
@@ -3370,9 +3769,27 @@ def main() -> None:
 
                     # 6-15-4. Junction 기준 heading + 선택 Branch의 상대 angle로 새 탐색 heading 설정
                     relative_turn_deg = active_branch["center_angle"]
+                    dmlst_observation_yaw = anchor_yaw_deg
                     anchor_yaw_deg = normalize_angle(
                         junction_reference_yaw_deg + relative_turn_deg
                     )
+                    if ENABLE_DMLST_BACKTRACKING:
+                        dmlst_exploration_session_id += 1
+                        dmlst_marker_offsets.clear()
+                        marker = robots_by_id.get(branch_states[active_branch_id].get('marker_id'))
+                        dmlst_marker_axis_offset = (normalize_angle(anchor_yaw_deg - marker.heading_deg)
+                                                    if marker is not None else None)
+                        dmlst_mouth_offset_local = None
+                        if marker is not None:
+                            marker_local = next((p for rid, p in zip(observation.robot_ids,
+                                observation.relative_positions) if rid == marker.robot_id), None)
+                            if marker_local is not None:
+                                marker_reference = marker_local.rotate(
+                                    dmlst_observation_yaw - junction_reference_yaw_deg)
+                                dmlst_mouth_offset_local = (active_branch['entrance_midpoint']
+                                    - marker_reference).rotate(-relative_turn_deg)
+                        print(f'[DMLSTMembershipGeometry] branch={active_branch_id} '
+                              f'mouth_calibrated={dmlst_mouth_offset_local is not None}')
 
                     # Branch corridor 내부로 진입하기 위한 목표 거리 설정 및 odometry 초기화
                     anchor_branch_entry_target = (
@@ -3698,6 +4115,19 @@ def main() -> None:
 
             # 7-4. 역할에 따라 각 swarm robot의 실제 motion 처리
             for robot in swarm_robots:
+
+                # 초기화·실패·Recovery 대기 동안 기존 SPH/Following의 최종 적분을 차단한다.
+                if (ENABLE_DMLST_BACKTRACKING
+                        and anchor_motion_mode in ('DMLST_INITIAL_HOLD', 'DMLST_INITIALIZATION',
+                                                   'DMLST_RECOVERY', 'DMLST_INITIALIZATION_FAILED')
+                        and robot.robot_id in dmlst_stop_ids and not getattr(robot, 'role_frozen', False)):
+                    robot.previous_position.update(robot.position)
+                    robot.velocity.update(0.0, 0.0)
+                    robot.acceleration.update(0.0, 0.0)
+                    robot.filtered_acceleration.update(0.0, 0.0)
+                    robot.commanded_velocity.update(0.0, 0.0)
+                    robot.observed_velocity.update(0.0, 0.0)
+                    continue
 
                 # Frozen Shepherd / Marker는 지정된 위치에 고정
                 if getattr(robot, "role_frozen", False):
