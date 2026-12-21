@@ -53,6 +53,7 @@ from .communication import (
     is_new_message,
     get_neighbor_hop_information,
 )
+from .dmlst_recruitment import RecruitmentState
 
 
 
@@ -2233,12 +2234,71 @@ class Robot:
         # 정지 여부는 향후 제어용 상태이며 이 값만으로 물리적 정지를 보장하지 않는다.
         self.dmlst_stationary = False
         self.dmlst_recovery_complete = False
+        self.dmlst_completion_reason = "NOT_COMPLETE"
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local = pygame.Vector2()
 
         # 탐색 소속 정보는 정의만 하며 자율적인 Branch 판정은 아직 없다.
         self.exploration_branch_id = None
         self.exploration_session_id = None
+
+        # Former Initial Shepherd seed history.  This records only that this
+        # Robot was released from an Initial Guard for a particular exploration
+        # session; it is not branch-membership or recovery-participation proof.
+        self.was_initial_shepherd = False
+        self.initial_shepherd_branch_id = None
+        self.initial_shepherd_session_id = None
+        self.initial_shepherd_seed_valid = False
+        # Initial formation currently provides its Branch axis only in the
+        # Anchor's local observation.  No Robot-local formation-direction
+        # packet exists, so this stays explicitly unavailable rather than
+        # deriving it from world/common coordinates.
+        self.seed_formation_direction_local = None
+        self.seed_formation_direction_valid = False
+
+        # Local-odometry evidence for a future recruitment step.  It is kept
+        # separate from physics position/heading and never decides membership.
+        self.seed_motion_direction_local = None
+        self.seed_motion_valid = False
+        self.seed_motion_timestamp = None
+        self.seed_motion_confidence = 0.0
+        self.seed_exploration_evidence = "NONE"
+        self._seed_motion_samples = []
+        self._seed_motion_sensor_heading_deg = None
+        # A completed, coherent exploration direction is a session-scoped
+        # historical clue.  It is distinct from the instantaneous/fresh
+        # motion fields above and survives a later stationary hold.
+        self.seed_exploration_history_direction_local = None
+        self.seed_exploration_history_timestamp = None
+        self.seed_exploration_history_confidence = 0.0
+        self.seed_exploration_history_valid = False
+
+        # Future multi-seed recruitment is independent of DMLST TreeState.
+        self.dmlst_recruitment_state = RecruitmentState.UNDECIDED
+        self.dmlst_recruitment_marker_hop = None
+        self.dmlst_recruitment_terminal_hop = None
+        self.dmlst_recruitment_marker_hop_source_id = None
+        self.dmlst_recruitment_terminal_hop_source_id = None
+        self.dmlst_recruitment_marker_hop_origin_timestamp = None
+        self.dmlst_recruitment_terminal_hop_origin_timestamp = None
+        self.dmlst_recruitment_hops_valid = False
+        self.dmlst_recruitment_session_id = None
+        self.dmlst_recruitment_reason = "NOT_EVALUATED"
+        self.dmlst_recruitment_hold_stationary = False
+        # A Terminal Seed is a directly verified, rear-side, stationary
+        # Initial Backtracking Shepherd.  It is not a DMLST Root.
+        self.dmlst_terminal_seed_branch_id = None
+        self.dmlst_terminal_seed_exploration_session_id = None
+        self.dmlst_terminal_seed_recovery_session_id = None
+        self.dmlst_terminal_seed_valid = False
+        self.dmlst_terminal_hop = None
+        self.dmlst_terminal_seed_reject_reason = "NOT_EVALUATED"
+        # Visualization-only local seed indicators.  They mirror direct
+        # evidence from the current recruitment round and are never a source
+        # of membership or motion decisions.
+        self.dmlst_marker_one_hop_seed = False
+        self.dmlst_former_initial_shepherd_seed = False
+        self.dmlst_initial_backtracking_shepherd_seed = False
 
         # [UNVERIFIED] 독립 Handover 저장소. 실제 송수신·승인·이동 제어 미연결.
         self.dmlst_handover_sequence = 0
@@ -2269,6 +2329,11 @@ class Robot:
         # Handover 관련 제한 원인별 식별자. 인스턴스별 독립이며 이동 허용 판정은 아니다.
         self.dmlst_motion_block_reasons = set()
         self.dmlst_handover_motion_blocked = False
+        # Dynamic DMLST uses only the latest local candidate set.  A changed
+        # set is held for one round before a V2 Parent handover can be requested.
+        self.dmlst_dynamic_candidate_signature = None
+        self.dmlst_dynamic_candidate_parent_id = None
+        self.dmlst_dynamic_path_valid = False
 
         # =========================================================
         # Individual Shepherd Local SPH
@@ -2411,7 +2476,8 @@ class Robot:
         ):
             return
 
-        self.reset_dmlst_recovery()
+        preserve_recruitment = (self.dmlst_recruitment_session_id == session_id)
+        self.reset_dmlst_recovery(preserve_recruitment=preserve_recruitment)
         self.dmlst_session_id = session_id
         self.dmlst_branch_id = branch_id
         self.dmlst_root_id = root_id
@@ -2423,7 +2489,7 @@ class Robot:
             self.recovery_hop_valid = True
 
     # [UNVERIFIED] 기존 역할, 물리 상태, 탐색 소속과 Anchor 기반 상태는 유지한다.
-    def reset_dmlst_recovery(self):
+    def reset_dmlst_recovery(self, *, preserve_recruitment=False):
         self.dmlst_active = False
         self.dmlst_session_id = None
         self.dmlst_branch_id = None
@@ -2441,8 +2507,27 @@ class Robot:
         self.dmlst_sequence = 0
         self.dmlst_stationary = False
         self.dmlst_recovery_complete = False
+        self.dmlst_completion_reason = "NOT_COMPLETE"
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local.update(0, 0)
+        self.dmlst_marker_one_hop_seed = False
+        self.dmlst_former_initial_shepherd_seed = False
+        self.dmlst_initial_backtracking_shepherd_seed = False
+        if not preserve_recruitment:
+            self.dmlst_terminal_seed_branch_id = None
+            self.dmlst_terminal_seed_exploration_session_id = None
+            self.dmlst_terminal_seed_recovery_session_id = None
+            self.dmlst_terminal_seed_valid = False
+            self.dmlst_terminal_hop = None
+            self.dmlst_terminal_seed_reject_reason = "NOT_EVALUATED"
+            self.dmlst_recruitment_marker_hop = None
+            self.dmlst_recruitment_terminal_hop = None
+            self.dmlst_recruitment_marker_hop_source_id = None
+            self.dmlst_recruitment_terminal_hop_source_id = None
+            self.dmlst_recruitment_marker_hop_origin_timestamp = None
+            self.dmlst_recruitment_terminal_hop_origin_timestamp = None
+            self.dmlst_recruitment_hops_valid = False
+            self.dmlst_recruitment_session_id = None
         # 실제 활성 세션의 안전한 의존 관계 해제는 reset 자체가 보장하지 않는다.
         # 안전 종료를 확인한 뒤에만 reset/새 세션을 호출하는 것은 향후 통합 책임이다.
         self.dmlst_handover_sequence = 0
@@ -2460,6 +2545,9 @@ class Robot:
         self.dmlst_unresolved_child_dependency = True
         self.dmlst_motion_block_reasons.clear()
         self.dmlst_handover_motion_blocked = False
+        self.dmlst_dynamic_candidate_signature = None
+        self.dmlst_dynamic_candidate_parent_id = None
+        self.dmlst_dynamic_path_valid = False
 
     def allocate_dmlst_handover_sequence(self):
         # 할당은 송신 성공과 별개이므로 실제 송신이 없으면 번호가 건너뛸 수 있다.

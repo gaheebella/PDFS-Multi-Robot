@@ -14,7 +14,7 @@
 # [SHARED] robot_fsm의 mode, phase 및 모집 정보 자료형을 사용한다.
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntEnum, IntFlag
 import math
 import struct
 
@@ -475,8 +475,9 @@ _DMLST_PHASE_TO_CODE = {
     BacktrackingPhase.ACTIVE_BACKTRACKING: 4,
     BacktrackingPhase.RETURN_COMPLETE: 5,
     BacktrackingPhase.FAILED: 6,
-    BacktrackingPhase.DMLST_INITIALIZATION: 7,
-    BacktrackingPhase.DMLST_RECOVERY: 8,
+    BacktrackingPhase.DMLST_RECRUITMENT: 7,
+    BacktrackingPhase.DMLST_INITIALIZATION: 8,
+    BacktrackingPhase.DMLST_RECOVERY: 9,
 }
 _DMLST_TREE_TO_CODE = {
     TreeState.INACTIVE: 0,
@@ -714,11 +715,13 @@ def build_dmlst_neighbor_broadcast(**fields):
 
 def relay_dmlst_neighbor_broadcast_round(
     robots, outgoing_messages, comm_range, current_time, timeout,
-    session_id, branch_id, root_id, anchor_id,
+    session_id, branch_id, root_id, anchor_id, *, line_of_sight=None,
 ):
     # 인스턴스의 명시적 활성 세션과 역할을 확인한다. Branch 소속 판정은 별도다.
     if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
         raise ValueError('invalid communication range')
+    if line_of_sight is not None and not callable(line_of_sight):
+        raise TypeError('line_of_sight must be callable when supplied')
     participants = []
     for robot in robots:
         if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
@@ -742,8 +745,348 @@ def relay_dmlst_neighbor_broadcast_round(
             if message.sender_id != sender.robot_id or not is_dmlst_message_valid(
                     message, current_time, timeout, session_id, branch_id, root_id):
                 continue
-            if (sender.position - receiver.position).length() <= comm_range:
+            if ((sender.position - receiver.position).length() <= comm_range
+                    and (line_of_sight is None or line_of_sight(sender, receiver))):
                 received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
+    return deliveries
+
+
+# =========================================================
+# Multi-seed DMLST recruitment broadcast (not participant selection)
+# =========================================================
+
+class DMLSTRecruitmentSeedFlags(IntFlag):
+    """A sender's own seed facts; received flags never create a local seed."""
+
+    NONE = 0
+    MARKER_ONE_HOP = 1
+    FORMER_INITIAL_SHEPHERD = 2
+    INITIAL_BACKTRACKING_SHEPHERD = 4
+
+
+class DMLSTRecruitmentEvidence(IntEnum):
+    NONE = 0
+    DIRECT_LOCAL_MOTION = 1
+    DIRECT_MARKER_OBSERVATION = 2
+    RELAYED_SESSION = 3
+    DIRECT_ANCHOR_OBSERVATION = 4
+
+
+class DMLSTRecruitmentState(IntEnum):
+    UNDECIDED = 0
+    CANDIDATE = 1
+    MEMBER = 2
+    SESSION_ANNOUNCEMENT = 3
+    RELAY = 4
+    SEED_ADVERTISEMENT = 5
+
+
+@dataclass(frozen=True)
+class DMLSTRecruitmentMessage:
+    """Fixed-size local recruitment signal, independent of DMLST tree state.
+
+    ``motion_direction_local`` is meaningful only for a direct sender with
+    ``motion_valid``.  Relays must clear it instead of composing it across
+    frames or hops.
+    """
+
+    sender_id: int
+    root_id: int
+    branch_id: str
+    exploration_session_id: int
+    recovery_session_id: int
+    sequence: int
+    timestamp: float
+    seed_flags: DMLSTRecruitmentSeedFlags
+    marker_hop: int | None
+    terminal_hop: int | None
+    marker_origin_timestamp: float | None
+    terminal_origin_timestamp: float | None
+    exploration_evidence: DMLSTRecruitmentEvidence
+    motion_direction_local: tuple[float, float]
+    motion_valid: bool
+    motion_confidence: float
+    motion_age: float
+    recruitment_state: DMLSTRecruitmentState
+    evidence_is_direct: bool
+
+
+# sender/root/exploration/recovery/sequence: 5 uint32, timestamp: float64,
+# branch: 16 bytes, flags/evidence/state/direct: 4 uint8, two hops: uint32,
+# two per-hop origin timestamps: float64, motion direction/confidence/age:
+# 4 float32.  Total: 89 bytes, independent of Robot count.
+# The extra confidence and age prevent a relay from treating
+# an old direct motion claim as fresh local evidence.
+_DMLST_RECRUITMENT_FORMAT = '!IIIIId16sB I I d d B f f B f f B B'.replace(' ', '')
+DMLST_RECRUITMENT_BROADCAST_SIZE = struct.calcsize(_DMLST_RECRUITMENT_FORMAT)
+
+
+def _recruitment_hop(value, name):
+    if value is None:
+        return _DMLST_NONE
+    return _dmlst_uint(value, name)
+
+
+def _decode_recruitment_hop(value, name):
+    if value == _DMLST_NONE:
+        return None
+    return _dmlst_uint(value, name)
+
+
+def _validate_dmlst_recruitment_message(message):
+    if not isinstance(message, DMLSTRecruitmentMessage):
+        raise ValueError('invalid DMLST recruitment message type')
+    for name in ('sender_id', 'root_id', 'exploration_session_id', 'recovery_session_id'):
+        _dmlst_uint(getattr(message, name), name.replace('_', ' '))
+    _dmlst_uint(message.sequence, 'sequence', _DMLST_NONE)
+    _dmlst_timestamp(message.timestamp)
+    _dmlst_branch_encode(message.branch_id)
+    if not isinstance(message.seed_flags, DMLSTRecruitmentSeedFlags):
+        raise ValueError('invalid recruitment seed flags')
+    if int(message.seed_flags) & ~int(
+            DMLSTRecruitmentSeedFlags.MARKER_ONE_HOP
+            | DMLSTRecruitmentSeedFlags.FORMER_INITIAL_SHEPHERD
+            | DMLSTRecruitmentSeedFlags.INITIAL_BACKTRACKING_SHEPHERD):
+        raise ValueError('unknown recruitment seed flag')
+    _recruitment_hop(message.marker_hop, 'marker hop')
+    _recruitment_hop(message.terminal_hop, 'terminal hop')
+    for hop, origin, name in ((message.marker_hop, message.marker_origin_timestamp, 'marker'),
+                              (message.terminal_hop, message.terminal_origin_timestamp, 'terminal')):
+        if hop is None:
+            if origin is not None:
+                raise ValueError(f'{name} origin requires a hop')
+        elif not _finite_number(origin) or origin > message.timestamp:
+            raise ValueError(f'invalid {name} origin timestamp')
+    if not isinstance(message.exploration_evidence, DMLSTRecruitmentEvidence):
+        raise ValueError('invalid recruitment evidence')
+    if not isinstance(message.recruitment_state, DMLSTRecruitmentState):
+        raise ValueError('invalid recruitment state')
+    if type(message.motion_valid) is not bool or type(message.evidence_is_direct) is not bool:
+        raise ValueError('invalid recruitment boolean')
+    direction = message.motion_direction_local
+    if not (isinstance(direction, tuple) and len(direction) == 2
+            and _finite_number(direction[0]) and _finite_number(direction[1])):
+        raise ValueError('invalid local motion direction')
+    if not _finite_number(message.motion_confidence) or not 0 <= message.motion_confidence <= 1:
+        raise ValueError('invalid motion confidence')
+    if not _finite_number(message.motion_age) or message.motion_age < 0:
+        raise ValueError('invalid motion age')
+    length = math.hypot(*direction)
+    if message.motion_valid:
+        if not message.evidence_is_direct or not 0.999 <= length <= 1.001:
+            raise ValueError('valid motion must be a direct unit vector')
+    elif direction != (0.0, 0.0):
+        raise ValueError('invalid motion must use the zero vector')
+    if message.exploration_evidence == DMLSTRecruitmentEvidence.RELAYED_SESSION:
+        if message.evidence_is_direct or message.motion_valid:
+            raise ValueError('relayed evidence cannot claim direct motion')
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def build_dmlst_recruitment_broadcast(**fields):
+    timestamp = fields.get('timestamp')
+    fields.setdefault('marker_origin_timestamp',
+                      timestamp if fields.get('marker_hop') is not None else None)
+    fields.setdefault('terminal_origin_timestamp',
+                      timestamp if fields.get('terminal_hop') is not None else None)
+    message = DMLSTRecruitmentMessage(**fields)
+    _validate_dmlst_recruitment_message(message)
+    return message
+
+
+def build_dmlst_recruitment_session_announcement(*, sender_id, root_id, branch_id,
+                                                 exploration_session_id, recovery_session_id,
+                                                 sequence, timestamp):
+    """Build the Anchor's common, robot-list-free recovery-session signal."""
+    return build_dmlst_recruitment_broadcast(
+        sender_id=sender_id, root_id=root_id, branch_id=branch_id,
+        exploration_session_id=exploration_session_id,
+        recovery_session_id=recovery_session_id, sequence=sequence, timestamp=timestamp,
+        seed_flags=DMLSTRecruitmentSeedFlags.NONE, marker_hop=None, terminal_hop=None,
+        exploration_evidence=DMLSTRecruitmentEvidence.NONE,
+        motion_direction_local=(0.0, 0.0), motion_valid=False,
+        motion_confidence=0.0, motion_age=0.0,
+        recruitment_state=DMLSTRecruitmentState.SESSION_ANNOUNCEMENT,
+        evidence_is_direct=False,
+    )
+
+
+def build_dmlst_recruitment_seed_broadcast(*, sender_id, root_id, branch_id,
+                                            exploration_session_id, recovery_session_id,
+                                            sequence, timestamp, seed_flags, marker_hop,
+                                            terminal_hop, exploration_evidence,
+                                            motion_direction_local=(0.0, 0.0),
+                                            motion_valid=False, motion_confidence=0.0,
+                                            motion_age=0.0):
+    """Build one sender's own direct seed advertisement; no received flag is copied."""
+    if seed_flags == DMLSTRecruitmentSeedFlags.NONE:
+        raise ValueError('a seed advertisement requires an own seed flag')
+    return build_dmlst_recruitment_broadcast(
+        sender_id=sender_id, root_id=root_id, branch_id=branch_id,
+        exploration_session_id=exploration_session_id,
+        recovery_session_id=recovery_session_id, sequence=sequence, timestamp=timestamp,
+        seed_flags=seed_flags, marker_hop=marker_hop, terminal_hop=terminal_hop,
+        exploration_evidence=exploration_evidence,
+        motion_direction_local=motion_direction_local, motion_valid=motion_valid,
+        motion_confidence=motion_confidence, motion_age=motion_age,
+        recruitment_state=DMLSTRecruitmentState.SEED_ADVERTISEMENT,
+        evidence_is_direct=True,
+    )
+
+
+def serialize_dmlst_recruitment_broadcast(message):
+    _validate_dmlst_recruitment_message(message)
+    return struct.pack(
+        _DMLST_RECRUITMENT_FORMAT,
+        message.sender_id, message.root_id, message.exploration_session_id,
+        message.recovery_session_id, message.sequence, message.timestamp,
+        _dmlst_branch_encode(message.branch_id), int(message.seed_flags),
+        _recruitment_hop(message.marker_hop, 'marker hop'),
+        _recruitment_hop(message.terminal_hop, 'terminal hop'),
+        (_DMLST_NONE if message.marker_origin_timestamp is None else message.marker_origin_timestamp),
+        (_DMLST_NONE if message.terminal_origin_timestamp is None else message.terminal_origin_timestamp),
+        int(message.exploration_evidence), message.motion_direction_local[0],
+        message.motion_direction_local[1], int(message.motion_valid),
+        message.motion_confidence, message.motion_age, int(message.recruitment_state),
+        int(message.evidence_is_direct),
+    )
+
+
+def deserialize_dmlst_recruitment_broadcast(payload):
+    if len(payload) != DMLST_RECRUITMENT_BROADCAST_SIZE:
+        raise ValueError('invalid DMLST recruitment payload size')
+    (sender, root, exploration, recovery, sequence, timestamp, branch, flags,
+     marker_hop, terminal_hop, marker_origin, terminal_origin, evidence, direction_x, direction_y, motion_valid,
+     confidence, motion_age, state, direct) = struct.unpack(_DMLST_RECRUITMENT_FORMAT, payload)
+    if flags & ~int(DMLSTRecruitmentSeedFlags.MARKER_ONE_HOP
+                    | DMLSTRecruitmentSeedFlags.FORMER_INITIAL_SHEPHERD
+                    | DMLSTRecruitmentSeedFlags.INITIAL_BACKTRACKING_SHEPHERD):
+        raise ValueError('unknown recruitment seed flag')
+    if evidence not in set(item.value for item in DMLSTRecruitmentEvidence):
+        raise ValueError('invalid recruitment evidence code')
+    if state not in set(item.value for item in DMLSTRecruitmentState) or motion_valid not in (0, 1) or direct not in (0, 1):
+        raise ValueError('invalid recruitment code')
+    message = DMLSTRecruitmentMessage(
+        sender, root, _dmlst_branch_decode(branch), exploration, recovery, sequence,
+        timestamp, DMLSTRecruitmentSeedFlags(flags),
+        _decode_recruitment_hop(marker_hop, 'marker hop'),
+        _decode_recruitment_hop(terminal_hop, 'terminal hop'),
+        (None if marker_origin == _DMLST_NONE else marker_origin),
+        (None if terminal_origin == _DMLST_NONE else terminal_origin),
+        DMLSTRecruitmentEvidence(evidence), (direction_x, direction_y), bool(motion_valid),
+        confidence, motion_age, DMLSTRecruitmentState(state), bool(direct),
+    )
+    _validate_dmlst_recruitment_message(message)
+    return message
+
+
+def is_dmlst_recruitment_message_valid(message, current_time, timeout, *, root_id=None,
+                                        branch_id=None, exploration_session_id=None,
+                                        recovery_session_id=None):
+    try:
+        _validate_dmlst_recruitment_message(message)
+        _dmlst_timestamp(current_time)
+        _dmlst_timestamp(timeout)
+        if timeout < 0:
+            return False
+        expected = ((root_id, message.root_id), (branch_id, message.branch_id),
+                    (exploration_session_id, message.exploration_session_id),
+                    (recovery_session_id, message.recovery_session_id))
+        if any(wanted is not None and wanted != actual for wanted, actual in expected):
+            return False
+        return 0 <= current_time - message.timestamp <= timeout
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def is_new_dmlst_recruitment_message(incoming_message, previous_message):
+    try:
+        _validate_dmlst_recruitment_message(incoming_message)
+        if previous_message is None:
+            return True
+        _validate_dmlst_recruitment_message(previous_message)
+        if incoming_message.sender_id != previous_message.sender_id:
+            return False
+        if (incoming_message.root_id, incoming_message.branch_id,
+                incoming_message.exploration_session_id,
+                incoming_message.recovery_session_id) != (
+                previous_message.root_id, previous_message.branch_id,
+                previous_message.exploration_session_id,
+                previous_message.recovery_session_id):
+            return False
+        return incoming_message.sequence > previous_message.sequence
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def build_dmlst_recruitment_relay(*, sender_id, sequence, timestamp, received_message,
+                                  own_seed_flags=DMLSTRecruitmentSeedFlags.NONE,
+                                  marker_source_message=None, terminal_source_message=None,
+                                  recruitment_state=DMLSTRecruitmentState.UNDECIDED):
+    """Create a relay with independently selected Marker/Terminal sources."""
+    _validate_dmlst_recruitment_message(received_message)
+    marker_source = received_message if marker_source_message is None else marker_source_message
+    terminal_source = received_message if terminal_source_message is None else terminal_source_message
+    _validate_dmlst_recruitment_message(marker_source)
+    _validate_dmlst_recruitment_message(terminal_source)
+    return build_dmlst_recruitment_broadcast(
+        sender_id=sender_id, root_id=received_message.root_id,
+        branch_id=received_message.branch_id,
+        exploration_session_id=received_message.exploration_session_id,
+        recovery_session_id=received_message.recovery_session_id,
+        sequence=sequence, timestamp=timestamp, seed_flags=own_seed_flags,
+        marker_hop=None if marker_source.marker_hop is None else marker_source.marker_hop + 1,
+        terminal_hop=None if terminal_source.terminal_hop is None else terminal_source.terminal_hop + 1,
+        marker_origin_timestamp=marker_source.marker_origin_timestamp,
+        terminal_origin_timestamp=terminal_source.terminal_origin_timestamp,
+        exploration_evidence=DMLSTRecruitmentEvidence.RELAYED_SESSION,
+        motion_direction_local=(0.0, 0.0), motion_valid=False,
+        motion_confidence=0.0, motion_age=0.0,
+        recruitment_state=recruitment_state, evidence_is_direct=False,
+    )
+
+
+def relay_dmlst_recruitment_broadcast_round(
+        robots, outgoing_messages, comm_range, current_time, timeout, *, line_of_sight,
+        root_id=None, branch_id=None, exploration_session_id=None, recovery_session_id=None,
+        received_messages_by_robot=None):
+    """Deliver one-hop recruitment broadcasts under simulator range and LOS.
+
+    No role or ``dmlst_active`` filter is applied: unjoined NORMAL robots may
+    receive and relay the common recovery-session announcement.  The optional
+    receive store is keyed by receiver then sender and rejects duplicates/stale
+    sequences before returning a delivery.
+    """
+    if not callable(line_of_sight):
+        raise TypeError('a simulator line_of_sight(sender, receiver) callback is required')
+    if not _finite_number(comm_range) or comm_range < 0:
+        raise ValueError('invalid communication range')
+    transmitters = tuple((robot, outgoing_messages.get(robot.robot_id)) for robot in robots)
+    deliveries = {}
+    for receiver in robots:
+        received = []
+        store = None if received_messages_by_robot is None else received_messages_by_robot.setdefault(receiver.robot_id, {})
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTRecruitmentMessage):
+                continue
+            if message.sender_id != sender.robot_id or not is_dmlst_recruitment_message_valid(
+                    message, current_time, timeout, root_id=root_id, branch_id=branch_id,
+                    exploration_session_id=exploration_session_id,
+                    recovery_session_id=recovery_session_id):
+                continue
+            if (sender.position - receiver.position).length() > comm_range or not line_of_sight(sender, receiver):
+                continue
+            previous = None if store is None else store.get(message.sender_id)
+            if store is not None and not is_new_dmlst_recruitment_message(message, previous):
+                continue
+            if store is not None:
+                store[message.sender_id] = message
+            received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
     return deliveries
 
@@ -928,7 +1271,7 @@ def build_dmlst_handover_broadcast(**fields):
 
 def relay_dmlst_handover_broadcast_round(
     robots, outgoing_messages, comm_range, current_time, timeout,
-    session_id, branch_id, root_id, anchor_id,
+    session_id, branch_id, root_id, anchor_id, *, line_of_sight=None,
 ):
     """참가자별 단일 메시지 또는 iterable snapshot을 범위 내 모든 이웃에게 전달한다.
 
@@ -937,6 +1280,8 @@ def relay_dmlst_handover_broadcast_round(
     """
     if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
         raise ValueError('invalid communication range')
+    if line_of_sight is not None and not callable(line_of_sight):
+        raise TypeError('line_of_sight must be callable when supplied')
     participants = []
     for robot in robots:
         if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
@@ -967,7 +1312,8 @@ def relay_dmlst_handover_broadcast_round(
             if message.sender_id != sender.robot_id or not is_dmlst_handover_message_valid(
                     message, current_time, timeout, session_id, branch_id, root_id):
                 continue
-            if (sender.position - receiver.position).length() <= comm_range:
+            if ((sender.position - receiver.position).length() <= comm_range
+                    and (line_of_sight is None or line_of_sight(sender, receiver))):
                 received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
     return deliveries
@@ -1156,11 +1502,13 @@ def is_new_dmlst_handover_v2_message(incoming, previous):
 
 def relay_dmlst_handover_v2_broadcast_round(
     robots, outgoing_messages, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id,
-    *, evidence_timeout=None,
+    *, evidence_timeout=None, line_of_sight=None,
 ):
     """V2의 실제 외부 sender를 검사하고 범위 내 모든 참가자에게 broadcast한다."""
     if isinstance(comm_range, bool) or not isinstance(comm_range, (int, float)) or not math.isfinite(comm_range) or comm_range < 0:
         raise ValueError('invalid communication range')
+    if line_of_sight is not None and not callable(line_of_sight):
+        raise TypeError('line_of_sight must be callable when supplied')
     participants = []
     for robot in robots:
         if robot.robot_id == anchor_id or not getattr(robot, 'dmlst_active', False):
@@ -1190,7 +1538,8 @@ def relay_dmlst_handover_v2_broadcast_round(
             if message.message.sender_id != sender.robot_id or not is_dmlst_handover_v2_message_valid(
                     message, current_time, timeout, session_id, branch_id, root_id, evidence_timeout=evidence_timeout):
                 continue
-            if (sender.position - receiver.position).length() <= comm_range:
+            if ((sender.position - receiver.position).length() <= comm_range
+                    and (line_of_sight is None or line_of_sight(sender, receiver))):
                 received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
     return deliveries

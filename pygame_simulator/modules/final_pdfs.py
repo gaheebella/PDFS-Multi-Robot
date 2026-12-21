@@ -8,8 +8,10 @@
 # [CURRENT] Root 입구 감지 → 정지 scan Opening 지속성 → local 중심 추정·이동 →
 # Branch 등록 → 초기 Guard 고정·Marker 생성 → UNVISITED 선택 및 Guard 해제 →
 # Branch 진입/Free Gap 탐색 → Marker 또는 확정 Dead-end → 분산 초기 모집 →
-# Flag=False: 재배치 → Hop 재초기화 → ACTIVE_BACKTRACKING. Flag=True: 초기 Shepherd 정지 확인 → 상대 관측 기반 회수 대상 발견 → DMLST 초기화 → 정지 대기. 현재 active 분기에서 반환 완료,
-# Junction 재검출, FAILED 또는 기존 Junction 복귀 mode로의 전환은 확인되지 않는다.
+# Flag=False: 기존 재배치 → Hop 재초기화 → ACTIVE_BACKTRACKING. Flag=True:
+# 초기 Shepherd 정지 확인 → local multi-seed 모집 → 초기 Tree → dynamic DMLST
+# (범위 미검증)이다. 완료 판정은 Marker 근방의 개별 relay 유지까지만 구현되어
+# 있으며, Branch 방문 확정·Anchor 독립 귀환은 아직 연결하지 않았다.
 # 따라서 아래에 남은 이전 복귀·방문 확정·Base 귀환 코드는 존재 자체만으로 현재
 # 분산 경로에서 도달한다고 보장할 수 없다 [UNVERIFIED]. Child Junction context,
 # ACTIVE_CHILD 또는 Junction stack push/pop도 이 Main Loop에서 확인되지 않는다.
@@ -70,6 +72,7 @@ import pygame_simulator.modules.swarm_control as swarm_control
 from pygame_simulator.modules.swarm_control import (
     create_staggered_grid_robots,
     compute_sph_only_forces,
+    integrate_dmlst_local_command,
     integrate_sph_only_robot,
 )
 
@@ -112,6 +115,34 @@ from pygame_simulator.modules.dmlst import (
 )
 from pygame_simulator.modules.dmlst_handover import run_initial_handover_round
 from pygame_simulator.modules.robot_fsm import TreeState
+from pygame_simulator.modules.dmlst_dynamic import run_dynamic_dmlst_round
+from pygame_simulator.modules.dmlst_navigation import (
+    DirectNavigationNeighbor,
+    compute_mid_angle_navigation,
+)
+from pygame_simulator.modules.dmlst_completion import (
+    evaluate_local_marker_completion,
+    marker_completion_progress,
+)
+from pygame_simulator.modules.communication import (
+    DMLSTRecruitmentEvidence, DMLSTRecruitmentSeedFlags,
+    DMLSTRecruitmentState, DMLST_RECRUITMENT_BROADCAST_SIZE, build_dmlst_recruitment_broadcast,
+    build_dmlst_recruitment_relay,
+    build_dmlst_recruitment_session_announcement,
+    is_dmlst_recruitment_message_valid,
+    relay_dmlst_recruitment_broadcast_round,
+)
+from pygame_simulator.modules.dmlst_recruitment import (
+    DirectRecruitmentNeighbor, LocalRecruitmentContext, RecruitmentPolicy,
+    RecruitmentState, evaluate_local_multi_seed_recruitment,
+    initialize_root_connected_local_member,
+    LocalDisplacementObservation,
+    evaluate_terminal_seed_local,
+    former_initial_shepherd_history_valid,
+    invalidate_seed_motion,
+    update_seed_motion_from_local_odometry,
+    update_local_recruitment_hops,
+)
 
 
 def _marker_sensor_line_of_sight(robot, marker):
@@ -130,6 +161,386 @@ def _marker_sensor_line_of_sight(robot, marker):
         if not (0 <= x < width and 0 <= y < height and mask.get_at((x, y))):
             return False
     return True
+
+
+def update_former_initial_shepherd_local_motion_evidence(
+        robots, active_branch_id, exploration_session_id, current_time, dt):
+    """Sensor-layer adapter: publish only local odometry to recruitment logic.
+
+    ``observed_velocity`` and heading are simulator physics state.  They are
+    converted here into a local displacement and heading delta; the recruitment
+    module never receives a world position, world vector, or map reference.
+    """
+    if active_branch_id is None:
+        return
+    for robot in robots:
+        if not getattr(robot, 'was_initial_shepherd', False):
+            continue
+        heading = getattr(robot, 'heading_deg', None)
+        if not isinstance(heading, (int, float)) or not math.isfinite(heading):
+            invalidate_seed_motion(robot, 'LOCAL_FRAME_UNAVAILABLE')
+            continue
+        previous_heading = getattr(robot, '_seed_motion_sensor_heading_deg', None)
+        heading_delta = 0.0 if previous_heading is None else normalize_angle(heading - previous_heading)
+        robot._seed_motion_sensor_heading_deg = heading
+        # This is the simulator's local displacement sensor model.  The world
+        # velocity is consumed at this boundary and not exposed downstream.
+        local_delta = robot.observed_velocity.rotate(-heading) * dt
+        observation = LocalDisplacementObservation(
+            local_delta.x, local_delta.y, heading_delta, current_time,
+        )
+        was_valid = getattr(robot, 'seed_motion_valid', False)
+        update_seed_motion_from_local_odometry(
+            robot, observation, branch_id=active_branch_id,
+            exploration_session_id=exploration_session_id,
+        )
+        if was_valid != getattr(robot, 'seed_motion_valid', False):
+            print(f'[SeedMotionEvidence] id={robot.robot_id} valid={robot.seed_motion_valid} '
+                  f'evidence={robot.seed_exploration_evidence}')
+
+
+def log_former_seed_diagnostic(robot, *, branch_id, exploration_session_id,
+                               current_time, direct_neighbor_count,
+                               former_seed_evidence_valid, reject_reason):
+    """Emit diagnostics only; it does not alter recruitment state or control."""
+    motion_timestamp = getattr(robot, 'seed_motion_timestamp', None)
+    history_timestamp = getattr(robot, 'seed_exploration_history_timestamp', None)
+    motion_age = (current_time - motion_timestamp
+                  if isinstance(motion_timestamp, (int, float)) else None)
+    history_age = (current_time - history_timestamp
+                   if isinstance(history_timestamp, (int, float)) else None)
+    print('[FormerSeedDiagnostic] '
+          f'id={robot.robot_id} branch={getattr(robot, "initial_shepherd_branch_id", None)} '
+          f'exploration_session={getattr(robot, "initial_shepherd_session_id", None)} '
+          f'expected_branch={branch_id} expected_exploration_session={exploration_session_id} '
+          f'formation_direction_present={getattr(robot, "seed_formation_direction_valid", False)} '
+          f'exploration_direction={getattr(robot, "seed_exploration_history_direction_local", None)} '
+          f'current_motion_direction={getattr(robot, "seed_motion_direction_local", None)} '
+          f'motion_timestamp={motion_timestamp} motion_age={motion_age} '
+          f'motion_confidence={getattr(robot, "seed_motion_confidence", 0.0):.3f} '
+          f'motion_valid={getattr(robot, "seed_motion_valid", False)} '
+          f'history_timestamp={history_timestamp} history_age={history_age} '
+          f'history_confidence={getattr(robot, "seed_exploration_history_confidence", 0.0):.3f} '
+          f'history_valid={getattr(robot, "seed_exploration_history_valid", False)} '
+          f'direct_neighbor_count={direct_neighbor_count} '
+          f'former_seed_evidence_valid={former_seed_evidence_valid} '
+          f'evidence_reject_reason={reject_reason}')
+
+
+def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_terminal_ids,
+                                      received_messages, sequence, current_time):
+    """Schedule fixed-size broadcasts while each Robot evaluates only local input.
+
+    The full inventory is used solely to emulate one-hop radio delivery and to
+    invoke each Robot's local function.  No output set is selected centrally.
+    """
+    policy = RecruitmentPolicy(
+        DMLST_RECRUITMENT_MOTION_MAX_AGE,
+        DMLST_RECRUITMENT_MIN_MOTION_CONFIDENCE,
+        DMLST_RECRUITMENT_FORMER_DIRECTION_DOT,
+    )
+    marker = next((robot for robot in swarm_robots if robot.robot_id == context.root_id), None)
+    if marker is None:
+        raise ValueError('DMLST_RECRUITMENT_ROOT_MISSING')
+    nodes = (anchor, *swarm_robots)
+    node_by_id = {robot.robot_id: robot for robot in nodes}
+    outgoing = {
+        anchor.robot_id: build_dmlst_recruitment_session_announcement(
+            sender_id=anchor.robot_id, root_id=context.root_id, branch_id=context.branch_id,
+            exploration_session_id=context.exploration_session_id,
+            recovery_session_id=context.session_id, sequence=sequence, timestamp=current_time,
+        )
+    }
+    state_code = {
+        RecruitmentState.UNDECIDED: DMLSTRecruitmentState.UNDECIDED,
+        RecruitmentState.CANDIDATE: DMLSTRecruitmentState.CANDIDATE,
+        RecruitmentState.MEMBER: DMLSTRecruitmentState.MEMBER,
+    }
+    for robot in swarm_robots:
+        inbox = received_messages.get(robot.robot_id, {})
+        source = next((message for message in inbox.values()
+                       if message.root_id == context.root_id and message.branch_id == context.branch_id
+                       and message.exploration_session_id == context.exploration_session_id
+                       and message.recovery_session_id == context.session_id
+                       and is_dmlst_recruitment_message_valid(
+                           message, current_time, DMLST_MESSAGE_TIMEOUT,
+                           root_id=context.root_id, branch_id=context.branch_id,
+                           exploration_session_id=context.exploration_session_id,
+                           recovery_session_id=context.session_id)), None)
+        if source is None:
+            continue
+        sender_observation = build_individual_observation(
+            robot, nodes, anchor, ROBOT_SENSING_RANGE)
+        sender_root = next((item for item in sender_observation.neighbors
+                            if item.robot_id == context.root_id), None)
+        marker_one_hop = (
+            robot.robot_id != context.root_id and sender_root is not None
+            and _marker_sensor_line_of_sight(robot, marker)
+        )
+        robot.dmlst_marker_one_hop_seed = marker_one_hop
+        former_direct = (former_initial_shepherd_history_valid(
+                             robot, branch_id=context.branch_id,
+                             exploration_session_id=context.exploration_session_id)
+                         and robot.seed_exploration_history_confidence >= policy.min_motion_confidence)
+        robot.dmlst_former_initial_shepherd_seed = former_direct
+        flags = DMLSTRecruitmentSeedFlags.NONE
+        if marker_one_hop:
+            flags |= DMLSTRecruitmentSeedFlags.MARKER_ONE_HOP
+        if former_direct:
+            flags |= DMLSTRecruitmentSeedFlags.FORMER_INITIAL_SHEPHERD
+        anchor_relative = sender_observation.anchor_relative_position
+        stationary_verified = (getattr(robot, 'dmlst_recruitment_hold_stationary', False)
+                               and robot.velocity.length_squared() <= 1.0e-12
+                               and robot.acceleration.length_squared() <= 1.0e-12)
+        terminal_evaluation = evaluate_terminal_seed_local(
+            robot, branch_id=context.branch_id,
+            exploration_session_id=context.exploration_session_id,
+            recovery_session_id=context.session_id,
+            initial_backtracking_candidate=robot.robot_id in initial_terminal_ids,
+            stationary_verified=stationary_verified,
+            anchor_directly_observed=sender_observation.anchor_visible,
+            anchor_direct_communication=(anchor_relative is not None
+                                         and anchor_relative.length() <= environment.COMM_RANGE),
+            anchor_line_of_sight=(sender_observation.anchor_visible
+                                  and _marker_sensor_line_of_sight(robot, anchor)),
+            anchor_relative_x=(anchor_relative.x if anchor_relative is not None else None),
+            anchor_relative_y=(anchor_relative.y if anchor_relative is not None else None),
+            anchor_relative_heading_deg=sender_observation.anchor_relative_heading,
+        )
+        terminal_verified = terminal_evaluation.valid
+        terminal_context_valid = (terminal_verified
+                                  and robot.dmlst_terminal_seed_branch_id == context.branch_id
+                                  and robot.dmlst_terminal_seed_exploration_session_id
+                                  == context.exploration_session_id
+                                  and robot.dmlst_terminal_seed_recovery_session_id
+                                  == context.session_id
+                                  and robot.dmlst_terminal_hop == 0)
+        robot.dmlst_initial_backtracking_shepherd_seed = terminal_verified
+        if robot.robot_id in initial_terminal_ids:
+            print(f'[DMLSTTerminalCandidate] id={robot.robot_id} '
+                  f'stationary={stationary_verified} '
+                  f'direct_observed={sender_observation.anchor_visible} '
+                  f'direct_communication={anchor_relative is not None and anchor_relative.length() <= environment.COMM_RANGE} '
+                  f'direct_los={sender_observation.anchor_visible and _marker_sensor_line_of_sight(robot, anchor)} '
+                  f'rear_dot={terminal_evaluation.rear_dot} valid={terminal_verified} '
+                  f'reason={terminal_evaluation.reason}')
+        if terminal_verified:
+            flags |= DMLSTRecruitmentSeedFlags.INITIAL_BACKTRACKING_SHEPHERD
+        direction = (robot.seed_exploration_history_direction_local
+                     if former_direct else (0.0, 0.0))
+        is_root_marker = robot.robot_id == context.root_id
+        advertised_marker_hop = (0 if is_root_marker else
+                                 (1 if marker_one_hop else
+                                  getattr(robot, 'dmlst_recruitment_marker_hop', None)))
+        advertised_terminal_hop = (0 if terminal_verified else
+                                   getattr(robot, 'dmlst_recruitment_terminal_hop', None))
+        marker_origin = (current_time if is_root_marker or marker_one_hop else
+                         getattr(robot, 'dmlst_recruitment_marker_hop_origin_timestamp', None))
+        terminal_origin = (current_time if terminal_verified else
+                           getattr(robot, 'dmlst_recruitment_terminal_hop_origin_timestamp', None))
+        own_direct_seed = marker_one_hop or former_direct or terminal_verified or is_root_marker
+        marker_source = inbox.get(getattr(robot, 'dmlst_recruitment_marker_hop_source_id', None), source)
+        terminal_source = inbox.get(getattr(robot, 'dmlst_recruitment_terminal_hop_source_id', None), source)
+        if not own_direct_seed and (advertised_marker_hop is not None or advertised_terminal_hop is not None):
+            outgoing[robot.robot_id] = build_dmlst_recruitment_relay(
+                sender_id=robot.robot_id, sequence=sequence, timestamp=current_time,
+                received_message=source, marker_source_message=marker_source,
+                terminal_source_message=terminal_source,
+                recruitment_state=state_code.get(
+                    getattr(robot, 'dmlst_recruitment_state', RecruitmentState.UNDECIDED),
+                    DMLSTRecruitmentState.UNDECIDED),
+            )
+        else:
+            outgoing[robot.robot_id] = build_dmlst_recruitment_broadcast(
+            sender_id=robot.robot_id, root_id=context.root_id, branch_id=context.branch_id,
+            exploration_session_id=context.exploration_session_id,
+            recovery_session_id=context.session_id, sequence=sequence, timestamp=current_time,
+            seed_flags=flags, marker_hop=advertised_marker_hop,
+            terminal_hop=advertised_terminal_hop,
+            marker_origin_timestamp=marker_origin,
+            terminal_origin_timestamp=terminal_origin,
+            exploration_evidence=(DMLSTRecruitmentEvidence.DIRECT_ANCHOR_OBSERVATION
+                                  if terminal_verified else
+                                  (DMLSTRecruitmentEvidence.DIRECT_LOCAL_MOTION
+                                   if former_direct else DMLSTRecruitmentEvidence.RELAYED_SESSION)),
+            motion_direction_local=direction, motion_valid=former_direct,
+            motion_confidence=(robot.seed_exploration_history_confidence
+                               if former_direct else 0.0),
+            motion_age=max(0.0, current_time - robot.seed_exploration_history_timestamp)
+            if former_direct else 0.0,
+            recruitment_state=state_code.get(getattr(robot, 'dmlst_recruitment_state', RecruitmentState.UNDECIDED),
+                                             DMLSTRecruitmentState.UNDECIDED),
+            evidence_is_direct=former_direct or terminal_verified,
+            )
+    relay_dmlst_recruitment_broadcast_round(
+        nodes, outgoing, environment.COMM_RANGE, current_time, DMLST_MESSAGE_TIMEOUT,
+        line_of_sight=_marker_sensor_line_of_sight, root_id=context.root_id,
+        branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
+        recovery_session_id=context.session_id, received_messages_by_robot=received_messages,
+    )
+
+    def session_received(robot):
+        return any(message.root_id == context.root_id and message.branch_id == context.branch_id
+                   and message.exploration_session_id == context.exploration_session_id
+                   and message.recovery_session_id == context.session_id
+                   and is_dmlst_recruitment_message_valid(
+                       message, current_time, DMLST_MESSAGE_TIMEOUT,
+                       root_id=context.root_id, branch_id=context.branch_id,
+                       exploration_session_id=context.exploration_session_id,
+                       recovery_session_id=context.session_id)
+                   for message in received_messages.get(robot.robot_id, {}).values())
+
+    changed = 0
+    # Root is deliberately evaluated first and cannot initialize until its own
+    # radio inbox contains the Anchor's multi-hop announcement.
+    ordered = [marker] + [robot for robot in swarm_robots if robot is not marker]
+    for robot in ordered:
+        if not session_received(robot):
+            if getattr(robot, 'dmlst_recruitment_session_id', None) == context.session_id:
+                robot.dmlst_recruitment_marker_hop = None
+                robot.dmlst_recruitment_terminal_hop = None
+                robot.dmlst_recruitment_marker_hop_source_id = None
+                robot.dmlst_recruitment_terminal_hop_source_id = None
+                robot.dmlst_recruitment_marker_hop_origin_timestamp = None
+                robot.dmlst_recruitment_terminal_hop_origin_timestamp = None
+                robot.dmlst_recruitment_hops_valid = False
+                robot.dmlst_recruitment_session_id = None
+            if getattr(robot, 'was_initial_shepherd', False):
+                observation = build_individual_observation(
+                    robot, nodes, anchor, ROBOT_SENSING_RANGE)
+                history_valid = (former_initial_shepherd_history_valid(
+                    robot, branch_id=context.branch_id,
+                    exploration_session_id=context.exploration_session_id)
+                    and robot.seed_exploration_history_confidence >= policy.min_motion_confidence)
+                log_former_seed_diagnostic(
+                    robot, branch_id=context.branch_id,
+                    exploration_session_id=context.exploration_session_id,
+                    current_time=current_time, direct_neighbor_count=len(observation.neighbors),
+                    former_seed_evidence_valid=history_valid,
+                    reject_reason='SESSION_ANNOUNCEMENT_NOT_RECEIVED')
+            continue
+        observation = build_individual_observation(robot, nodes, anchor, ROBOT_SENSING_RANGE)
+        observed = {item.robot_id: item for item in observation.neighbors}
+        neighbors = tuple(
+            DirectRecruitmentNeighbor(
+                message, observed[message.sender_id].relative_position.x,
+                observed[message.sender_id].relative_position.y,
+                observed[message.sender_id].relative_heading,
+                _marker_sensor_line_of_sight(robot, node_by_id[message.sender_id]),
+            )
+            for message in received_messages.get(robot.robot_id, {}).values()
+            if message.sender_id in observed and message.sender_id in node_by_id
+        )
+        root_seen = observed.get(context.root_id)
+        direct_root = (root_seen is not None and _marker_sensor_line_of_sight(robot, marker))
+        terminal_context_valid = (getattr(robot, 'dmlst_terminal_seed_valid', False)
+                                  and getattr(robot, 'dmlst_terminal_seed_branch_id', None) == context.branch_id
+                                  and getattr(robot, 'dmlst_terminal_seed_exploration_session_id', None)
+                                  == context.exploration_session_id
+                                  and getattr(robot, 'dmlst_terminal_seed_recovery_session_id', None)
+                                  == context.session_id and getattr(robot, 'dmlst_terminal_hop', None) == 0)
+        local_context = LocalRecruitmentContext(
+            root_id=context.root_id, branch_id=context.branch_id,
+            exploration_session_id=context.exploration_session_id,
+            recovery_session_id=context.session_id, current_time=current_time,
+            message_timeout=DMLST_MESSAGE_TIMEOUT, direct_root_marker_link=direct_root,
+            self_is_anchor=robot.robot_id == anchor.robot_id,
+            self_is_root_marker=robot.robot_id == context.root_id,
+            self_is_other_marker=robot.role == 'MARKER' and robot.robot_id != context.root_id,
+            self_is_frozen_guard=getattr(robot, 'role_frozen', False) and robot.robot_id != context.root_id,
+            is_initial_backtracking_shepherd=terminal_context_valid,
+            stationary_verified=(robot.velocity.length_squared() == 0 and
+                                 robot.acceleration.length_squared() == 0),
+            terminal_seed_constraints_verified=terminal_context_valid,
+            neighbors=neighbors,
+            initial_backtracking_candidate=robot.robot_id in initial_terminal_ids,
+        )
+        hop_update = update_local_recruitment_hops(
+            robot, local_context, is_root_marker=robot.robot_id == context.root_id,
+            is_terminal_seed=terminal_context_valid)
+        if hop_update.changed:
+            changed += 1
+            if hop_update.marker_hop is not None:
+                print(f'[DMLSTMarkerHopRelay] id={robot.robot_id} hop={hop_update.marker_hop} '
+                      f'source={hop_update.marker_source_id}')
+            if hop_update.terminal_hop is not None:
+                print(f'[DMLSTTerminalHopRelay] id={robot.robot_id} hop={hop_update.terminal_hop} '
+                      f'source={hop_update.terminal_source_id}')
+            if hop_update.marker_hop is not None and hop_update.terminal_hop is not None:
+                print(f'[DMLSTDualHopEvidence] id={robot.robot_id} '
+                      f'marker_hop={hop_update.marker_hop} terminal_hop={hop_update.terminal_hop}')
+        before = getattr(robot, 'dmlst_recruitment_state', RecruitmentState.UNDECIDED)
+        state = evaluate_local_multi_seed_recruitment(robot, local_context, policy)
+        if getattr(robot, 'was_initial_shepherd', False):
+            log_former_seed_diagnostic(
+                robot, branch_id=context.branch_id,
+                exploration_session_id=context.exploration_session_id,
+                current_time=current_time, direct_neighbor_count=len(neighbors),
+                former_seed_evidence_valid=former_direct,
+                reject_reason=getattr(robot, 'dmlst_recruitment_reason', 'UNKNOWN'))
+        if state != before:
+            changed += 1
+            tag = '[DMLSTLocalJoin]' if state == RecruitmentState.MEMBER else '[DMLSTLocalReject]'
+            print(f'{tag} id={robot.robot_id} before={getattr(before, "value", before)} '
+                  f'after={getattr(state, "value", state)} '
+                  f'reason={getattr(robot, "dmlst_recruitment_reason", "UNKNOWN")}')
+        # Root receipt is mandatory; other members wait until it has initialized.
+        if state == RecruitmentState.MEMBER and (robot is marker or marker.dmlst_active):
+            initialize_root_connected_local_member(robot, local_context)
+    relay_nodes = [robot for robot in swarm_robots
+                   if getattr(robot, 'dmlst_recruitment_session_id', None) == context.session_id]
+    marker_hops = [robot.dmlst_recruitment_marker_hop for robot in relay_nodes
+                   if robot.dmlst_recruitment_marker_hop is not None]
+    terminal_hops = [robot.dmlst_recruitment_terminal_hop for robot in relay_nodes
+                     if robot.dmlst_recruitment_terminal_hop is not None]
+    states = [getattr(robot, 'dmlst_recruitment_state', RecruitmentState.UNDECIDED)
+              for robot in swarm_robots]
+    print(f'[DMLSTRecruitmentRound] marker_hop_valid={len(marker_hops)} '
+          f'terminal_hop_valid={len(terminal_hops)} '
+          f'dual_hop={sum(robot.dmlst_recruitment_marker_hop is not None and robot.dmlst_recruitment_terminal_hop is not None for robot in relay_nodes)} '
+          f'marker_hop_max={max(marker_hops, default=None)} terminal_hop_max={max(terminal_hops, default=None)} '
+          f'undecided={sum(state == RecruitmentState.UNDECIDED for state in states)} '
+          f'candidate={sum(state == RecruitmentState.CANDIDATE for state in states)} '
+          f'member={sum(state == RecruitmentState.MEMBER for state in states)} '
+          f'hop_updates={changed} payload_bytes={DMLST_RECRUITMENT_BROADCAST_SIZE} '
+          f'transmitted_bytes={len(outgoing) * DMLST_RECRUITMENT_BROADCAST_SIZE}')
+    terminal_unrooted = [(robot.robot_id, getattr(robot, 'dmlst_recruitment_reason', 'UNKNOWN'))
+                         for robot in swarm_robots if robot.robot_id in initial_terminal_ids
+                         and getattr(robot, 'dmlst_recruitment_state', RecruitmentState.UNDECIDED)
+                         != RecruitmentState.MEMBER]
+    print(f'[DMLSTRecruitmentCoverage] terminal_candidates={len(initial_terminal_ids)} '
+          f'terminal_unrooted={len(terminal_unrooted)} reasons={terminal_unrooted}')
+    return changed
+
+
+def build_dmlst_mid_angle_command_factory(anchor, swarm_robots, context):
+    """Create local-guide commands without passing world coordinates to navigation."""
+    nodes = (anchor, *swarm_robots)
+    safety_range = environment.COMM_RANGE * DMLST_COMM_SAFETY_RATIO
+
+    def command_for(robot, messages):
+        observation = build_individual_observation(robot, nodes, anchor, ROBOT_SENSING_RANGE)
+        seen = {neighbor.robot_id: neighbor for neighbor in observation.neighbors}
+        direct = []
+        for message in messages:
+            neighbor = seen.get(message.sender_id)
+            if neighbor is None or neighbor.distance > safety_range:
+                continue
+            other = next((item for item in nodes if item.robot_id == message.sender_id), None)
+            if other is None or not _marker_sensor_line_of_sight(robot, other):
+                continue
+            direct.append(DirectNavigationNeighbor(
+                message, relative_bearing_deg=math.degrees(math.atan2(
+                    neighbor.relative_position.y, neighbor.relative_position.x)),
+                directly_observed=True,
+            ))
+        return compute_mid_angle_navigation(
+            robot.recovery_hop, tuple(direct), session_id=context.session_id,
+            branch_id=context.branch_id, root_id=context.root_id,
+            current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT,
+            local_heading_deg=robot.heading_deg, max_speed=DMLST_MAX_SPEED,
+        )
+    return command_for
 
 
 def register_marker_crossings(robots, anchor, marker, branch_id, exploration_session_id,
@@ -298,12 +709,16 @@ def advance_dmlst_initialization(runtime, robots, current_time, comm_range, stat
     ctx = runtime.context
     args = (robots, comm_range, current_time, DMLST_MESSAGE_TIMEOUT,
             ctx.session_id, ctx.branch_id, ctx.root_id, ctx.anchor_id)
-    participants = [r for r in robots if r.robot_id in ctx.participant_ids]
+    # Active IDs are a simulator scheduling inventory only.  They are never
+    # passed back to a Robot as a recruitment decision input.
+    participants = [r for r in robots if r.dmlst_active and
+                    (r.dmlst_session_id, r.dmlst_branch_id, r.dmlst_root_id) ==
+                    (ctx.session_id, ctx.branch_id, ctx.root_id)]
     # 통합 검증용 임시 대기 한도(시뮬레이션 초), 실제 통신 최적값이 아니다.
     if current_time - runtime.started_at >= 30.0 and runtime.stage != 'TREE_READY_SCOPE_UNVERIFIED':
         runtime.failure = 'INITIALIZATION_TIMEOUT'
         return {'stage': runtime.stage, 'failure': runtime.failure}
-    if len(participants) != len(ctx.participant_ids) or not all(stationary.get(r.robot_id) is True for r in participants):
+    if not participants or not all(stationary.get(r.robot_id) is True for r in participants):
         for robot in participants:
             robot.dmlst_stationary = False
         return {'stage': runtime.stage, 'waiting': 'physical_stop'}
@@ -1029,6 +1444,15 @@ def main() -> None:
     dmlst_runtime = None
     dmlst_stop_ids = set()
     dmlst_stationary_positions = {}
+    dmlst_recruitment_context = None
+    dmlst_recruitment_received = {}
+    dmlst_recruitment_sequence = 0
+    dmlst_recruitment_started_at = None
+    dmlst_recruitment_last_change_at = None
+    dmlst_recovery_motion_decisions = {}
+    dmlst_recovery_last_status = None
+    dmlst_recovery_started_at = None
+    dmlst_recovery_last_progress_at = None
     dmlst_rng = random.Random()
     # Hold time is a provisional simulation parameter, not a formation proof.
     dmlst_initial_hold_started_at = None
@@ -2344,65 +2768,77 @@ def main() -> None:
                             try:
                                 marker = robots_by_id.get(
                                     branch_states[active_branch_id].get('marker_id'))
-                                discovered_ids, outside_ids, unknown_ids, discovery = discover_dmlst_recovery_cohort(
-                                    robots, anchor, marker, dmlst_marker_axis_offset,
-                                    dmlst_mouth_offset_local, ROBOT_SENSING_RANGE,
-                                    environment.COMM_RANGE, held_ids, anchor_yaw_deg)
-                                missing_shepherd_ids = set(discovery['disconnected_shepherd_ids'])
-                                print(f'[DMLSTRecoveryBoundary] branch={active_branch_id} '
-                                      f'root={marker.robot_id if marker else None} '
-                                      f'shepherds={sorted(held_ids)} '
-                                      f'start=marker-relay-plane end=anchor-local-shepherd-plane '
-                                      f'exit_x={discovery["shepherd_exit_x"]:.3f}')
-                                print(f'[DMLSTDiscovery] participants={len(discovered_ids)} '
-                                      f'normal={sum(robots_by_id[rid].role == "NORMAL" for rid in discovered_ids)} '
-                                      f'shepherd={sum(robots_by_id[rid].role == "SHEPHERD" for rid in discovered_ids)} '
-                                      f'outside={len(outside_ids)} unknown={len(unknown_ids)} '
-                                      f'disconnected={sorted(missing_shepherd_ids)} '
-                                      f'blocked_start={discovery["blocked_start_edges"]} '
-                                      f'blocked_end={discovery["blocked_end_edges"]}')
-                                if missing_shepherd_ids:
-                                    # Preserve the disconnected IDs as a scope failure.  They
-                                    # must not be force-added: doing that would hide the broken
-                                    # Marker-to-Shepherd communication path.
-                                    print(f'[DMLSTScopeUnverified] reason=DISCONNECTED_INITIAL_SHEPHERDS '
-                                          f'ids={sorted(missing_shepherd_ids)}')
-
-                                # 전체 Recovery 참가자 정지
-                                dmlst_stop_ids.update(discovered_ids)
-                                context = build_dmlst_recovery_context(branch_states, active_branch_id,
-                                    robots, dmlst_exploration_session_id, anchor.robot_id, dmlst_allocator,
-                                    participant_ids=discovered_ids | {marker.robot_id},
-                                    scope_unknown_ids=unknown_ids)
-                                if set(context.participant_ids) != discovered_ids | {marker.robot_id}:
-                                    raise ValueError('RECOVERY_DISCOVERY_CONTEXT_MISMATCH')
-                                initialize_dmlst_recovery_context(context, dmlst_allocator, branch_states, robots)
-                                dmlst_stop_ids.update(context.participant_ids)
-                                dmlst_stationary_positions = {rid: robots_by_id[rid].position.copy()
-                                                             for rid in dmlst_stop_ids}
-                                dmlst_runtime = DMLSTInitializationRuntime(
-                                    context, now, discovery_outside_ids=frozenset(outside_ids),
-                                    discovery_unknown_ids=frozenset(unknown_ids),
-                                    participant_scope_verified=not missing_shepherd_ids and not unknown_ids)
-                                distributed_backtracking_phase = BacktrackingPhase.DMLST_INITIALIZATION
-                                anchor_motion_mode = 'DMLST_INITIALIZATION'
-                                print(f'[DMLSTContext] branch={context.branch_id} '
-                                      f'exploration_session={context.exploration_session_id} '
-                                      f'session={context.session_id} root={context.root_id} '
-                                      f'normal={context.normal_count} shepherd={context.shepherd_count} '
-                                      f'participants={len(context.participant_ids)} '
-                                      f'unknown={len(unknown_ids)} outside={len(outside_ids)}')
+                                if marker is None:
+                                    raise ValueError('DMLST_RECRUITMENT_ROOT_MISSING')
+                                # The context carries session/root metadata only, never a
+                                # centrally selected participant snapshot.
+                                dmlst_recruitment_context = build_dmlst_recovery_context(
+                                    branch_states, active_branch_id, robots,
+                                    dmlst_exploration_session_id, anchor.robot_id,
+                                    dmlst_allocator, decentralized_recruitment=True)
+                                for rid in held_ids:
+                                    robots_by_id[rid].dmlst_recruitment_hold_stationary = True
+                                dmlst_recruitment_received = {}
+                                dmlst_recruitment_sequence = 0
+                                dmlst_recruitment_started_at = now
+                                dmlst_recruitment_last_change_at = now
+                                distributed_backtracking_phase = BacktrackingPhase.DMLST_RECRUITMENT
+                                anchor_motion_mode = 'DMLST_RECRUITMENT'
+                                print(f'[DMLSTRecruitmentStart] branch={dmlst_recruitment_context.branch_id} '
+                                      f'exploration_session={dmlst_recruitment_context.exploration_session_id} '
+                                      f'recovery_session={dmlst_recruitment_context.session_id} '
+                                      f'root={dmlst_recruitment_context.root_id} '
+                                      'scope=UNVERIFIED_SCOPE')
                             except (ValueError, TypeError, OverflowError) as exc:
                                 anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
                                 print(f'[DMLSTInitializationFailed] reason={exc}')
 
+            elif anchor_motion_mode == 'DMLST_RECRUITMENT':
+                stop_anchor(anchor)
+                if substep_index == 0:
+                    try:
+                        dmlst_recruitment_sequence += 1
+                        changed = run_local_dmlst_recruitment_round(
+                            anchor, swarm_robots, dmlst_recruitment_context,
+                            set(initial_backtracking_shepherd_ids),
+                            dmlst_recruitment_received, dmlst_recruitment_sequence,
+                            environment.simulation_time,
+                        )
+                        if changed:
+                            dmlst_recruitment_last_change_at = environment.simulation_time
+                        active = [robot for robot in swarm_robots if robot.dmlst_active and
+                                  (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) ==
+                                  (dmlst_recruitment_context.session_id,
+                                   dmlst_recruitment_context.branch_id,
+                                   dmlst_recruitment_context.root_id)]
+                        elapsed = environment.simulation_time - dmlst_recruitment_started_at
+                        stable = environment.simulation_time - dmlst_recruitment_last_change_at
+                        print(f'[DMLSTRecruitmentProgress] session={dmlst_recruitment_context.session_id} '
+                              f'active={len(active)} changed={changed} elapsed={elapsed:.3f} '
+                              f'stable={stable:.3f} scope=UNVERIFIED_SCOPE')
+                        # Timing merely bounds this experimental inference
+                        # period; it never asserts complete Branch coverage.
+                        if (len(active) > 1 and (stable >= DMLST_RECRUITMENT_STABLE_TIME
+                                                or elapsed >= DMLST_RECRUITMENT_WINDOW)):
+                            dmlst_stationary_positions = {robot.robot_id: robot.position.copy()
+                                                         for robot in active}
+                            dmlst_runtime = DMLSTInitializationRuntime(
+                                dmlst_recruitment_context, environment.simulation_time,
+                                participant_scope_verified=False)
+                            distributed_backtracking_phase = BacktrackingPhase.DMLST_INITIALIZATION
+                            anchor_motion_mode = 'DMLST_INITIALIZATION'
+                            print('[DMLSTScopeUnverified] reason=LOCAL_RECRUITMENT_INFERENCE')
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                        print(f'[DMLSTInitializationFailed] reason={exc}')
+
             elif anchor_motion_mode in ('DMLST_INITIALIZATION', 'DMLST_RECOVERY', 'DMLST_INITIALIZATION_FAILED'):
                 stop_anchor(anchor)
                 if anchor_motion_mode == 'DMLST_INITIALIZATION' and substep_index == 0:
-                    stationary = {rid: (robots_by_id[rid].position == dmlst_stationary_positions[rid]
-                        and robots_by_id[rid].velocity.length_squared() == 0
-                        and robots_by_id[rid].acceleration.length_squared() == 0)
-                        for rid in dmlst_stop_ids}
+                    stationary = {rid: (robot.position == dmlst_stationary_positions.get(rid, robot.position)
+                        and robot.velocity.length_squared() == 0
+                        and robot.acceleration.length_squared() == 0)
+                        for rid, robot in robots_by_id.items() if robot.dmlst_active}
                     try:
                         status = advance_dmlst_initialization(dmlst_runtime, robots,
                             environment.simulation_time, environment.COMM_RANGE, stationary, dmlst_rng)
@@ -2426,11 +2862,120 @@ def main() -> None:
                         elif dmlst_runtime.stage == 'READY':
                             distributed_backtracking_phase = BacktrackingPhase.DMLST_RECOVERY
                             anchor_motion_mode = 'DMLST_RECOVERY'
-                            print(f'[DMLSTReady] session={dmlst_runtime.context.session_id} motion=STOPPED')
+                            dmlst_recovery_started_at = environment.simulation_time
+                            dmlst_recovery_last_progress_at = environment.simulation_time
+                            print(f'[DMLSTReady] session={dmlst_runtime.context.session_id} motion=DYNAMIC_DMLST')
                     except (ValueError, TypeError, OverflowError) as exc:
                         dmlst_runtime.failure = str(exc)
                         anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
                         print(f'[DMLSTInitializationFailed] reason={exc}')
+                elif anchor_motion_mode == 'DMLST_RECOVERY':
+                    # Anchor remains independently stopped.  The scheduler runs
+                    # every physics substep, while Leaf travel is speed/step
+                    # capped below; Tree updates therefore precede each move.
+                    context = dmlst_runtime.context
+                    active = [robot for robot in swarm_robots if robot.dmlst_active and
+                              (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) ==
+                              (context.session_id, context.branch_id, context.root_id)]
+                    stationary = {
+                        robot.robot_id: (robot.velocity.length_squared() <= 1.0e-12
+                                         and robot.acceleration.length_squared() <= 1.0e-12)
+                        for robot in active
+                    }
+                    direct_static_links = {}
+                    for robot in active:
+                        if robot.robot_id == context.root_id:
+                            direct_static_links[robot.robot_id] = True
+                            continue
+                        local = build_individual_observation(
+                            robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                        parent = next((item for item in local.neighbors
+                                       if item.robot_id == robot.dmlst_parent_id), None)
+                        parent_robot = robots_by_id.get(robot.dmlst_parent_id)
+                        direct_static_links[robot.robot_id] = bool(
+                            parent is not None and parent_robot is not None
+                            and _marker_sensor_line_of_sight(robot, parent_robot))
+                    try:
+                        status = run_dynamic_dmlst_round(
+                            robots, environment.COMM_RANGE, environment.simulation_time,
+                            DMLST_MESSAGE_TIMEOUT, context.session_id, context.branch_id,
+                            context.root_id, context.anchor_id,
+                            stationary_verified_by_robot=stationary,
+                            static_links_verified_by_robot=direct_static_links,
+                            tie_break_probability=DMLST_TIE_BREAK_PROBABILITY,
+                            rng=dmlst_rng, retry_interval=0.25,
+                            transaction_timeout=10.0, max_total_retries=10,
+                            navigation_command_factory=build_dmlst_mid_angle_command_factory(
+                                anchor, swarm_robots, context),
+                            line_of_sight=_marker_sensor_line_of_sight,
+                        )
+                        dmlst_recovery_motion_decisions = status['motion_decisions']
+                        root_marker = robots_by_id.get(context.root_id)
+                        if root_marker is not None:
+                            for robot in active:
+                                if robot.robot_id == context.root_id:
+                                    continue
+                                local = build_individual_observation(
+                                    robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                                root_seen = next((item for item in local.neighbors
+                                                  if item.robot_id == context.root_id), None)
+                                completion = evaluate_local_marker_completion(
+                                    robot,
+                                    direct_root_marker_visible=(root_seen is not None
+                                                                and _marker_sensor_line_of_sight(robot, root_marker)),
+                                    direct_root_marker_distance=(root_seen.distance
+                                                                 if root_seen is not None else float('inf')),
+                                    goal_radius=(DMLST_MARKER_GOAL_RADIUS_FACTOR
+                                                 * environment.ROBOT_RADIUS),
+                                    root_path_valid=getattr(robot, 'dmlst_dynamic_path_valid', False),
+                                )
+                                if completion.complete and completion.reason != 'COMPLETE_RELAY':
+                                    dmlst_recovery_last_progress_at = environment.simulation_time
+                                    print(f'[DMLSTRecoveryComplete] id={robot.robot_id} '
+                                          'goal=MARKER_VICINITY relay=RETAINED '
+                                          'branch_return=NOT_PROVEN')
+                        marker_progress = marker_completion_progress(
+                            participant_scope_verified=dmlst_runtime.participant_scope_verified,
+                            direct_messages=status['root_direct_messages'])
+                        report = (status['leaf_count'], status['invalid_hop_count'],
+                                  status['handover_started'],
+                                  status['handover'].get('active_outgoing'),
+                                  status['handover'].get('failed_outgoing'),
+                                  marker_progress['state'])
+                        if report != dmlst_recovery_last_status and substep_index == 0:
+                            print(f'[DMLSTDynamicRound] session={context.session_id} '
+                                  f'leaf_motion={status["leaf_count"]} '
+                                  f'invalid_hops={status["invalid_hop_count"]} '
+                                  f'handover={status["handover"]} '
+                                  f'completion={marker_progress}')
+                            dmlst_recovery_last_status = report
+                        if status['handover_started_ids']:
+                            print(f'[DMLSTParentHandover] session={context.session_id} '
+                                  f'robots={status["handover_started_ids"]}')
+                        for robot_id, before_state, after_state in status['tree_state_transitions']:
+                            print(f'[DMLSTTreeStateTransition] id={robot_id} '
+                                  f'before={before_state.value} after={after_state.value}')
+                        elapsed = environment.simulation_time - dmlst_recovery_started_at
+                        stalled = environment.simulation_time - dmlst_recovery_last_progress_at
+                        if len(active) > 1 and status['invalid_hop_count'] >= len(active) - 1:
+                            anchor_motion_mode = 'DMLST_RECOVERY_COMMUNICATION_FAILURE'
+                            print('[DMLSTConnectivityFailure] result=COMMUNICATION_FAILURE')
+                        elif elapsed >= DMLST_RECOVERY_TIMEOUT:
+                            anchor_motion_mode = 'DMLST_RECOVERY_TIMEOUT'
+                            print('[DMLSTRecoveryFailed] result=TIMEOUT')
+                        elif status['leaf_count'] == 0 and stalled >= DMLST_RECOVERY_STALL_TIMEOUT:
+                            anchor_motion_mode = 'DMLST_RECOVERY_STALLED'
+                            print('[DMLSTRecoveryFailed] result=MOTION_STALLED')
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        dmlst_recovery_motion_decisions = {}
+                        anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                        print(f'[DMLSTDynamicFailed] reason={exc}')
+
+            elif anchor_motion_mode in ('DMLST_RECOVERY_TIMEOUT', 'DMLST_RECOVERY_STALLED',
+                                        'DMLST_RECOVERY_COMMUNICATION_FAILURE'):
+                # These are explicit failure outcomes, never a Branch-complete
+                # signal.  Anchor return and VISITED transition remain blocked.
+                stop_anchor(anchor)
 
             elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":
 
@@ -3755,8 +4300,17 @@ def main() -> None:
                     # 6-15-3. 다음 Branch를 ACTIVE로 선택하고 해당 입구의 Shepherd를 열어 탐색 가능하게 함
                     active_branch_id = next_branch_id
                     select_runtime_branch(active_branch_id, branch_states)
+                    # A new exploration session is established before opening
+                    # the Guard, so released former-Shepherd history cannot be
+                    # stamped with the following Branch's session.  Retain old
+                    # history for audit, but make it unusable as a current seed.
+                    if ENABLE_DMLST_BACKTRACKING:
+                        dmlst_exploration_session_id += 1
+                        invalidate_former_initial_shepherd_seeds(swarm_robots)
                     open_selected_branch(
                         active_branch_id, branch_states, robots_by_id,
+                        exploration_session_id=(dmlst_exploration_session_id
+                                                if ENABLE_DMLST_BACKTRACKING else None),
                     )
 
                     active_branch = next(
@@ -3774,7 +4328,6 @@ def main() -> None:
                         junction_reference_yaw_deg + relative_turn_deg
                     )
                     if ENABLE_DMLST_BACKTRACKING:
-                        dmlst_exploration_session_id += 1
                         dmlst_marker_offsets.clear()
                         marker = robots_by_id.get(branch_states[active_branch_id].get('marker_id'))
                         dmlst_marker_axis_offset = (normalize_angle(anchor_yaw_deg - marker.heading_deg)
@@ -4116,11 +4669,66 @@ def main() -> None:
             # 7-4. 역할에 따라 각 swarm robot의 실제 motion 처리
             for robot in swarm_robots:
 
+                # Dynamic DMLST owns the entire physical update for active
+                # participants. ROOT/UNDECIDED/INTERNAL receive the same hard
+                # stop; only an already-authorized LEAF receives one local
+                # Mid-angle command. No SPH or Shepherd-Following integration
+                # is allowed to run after this branch.
+                if (ENABLE_DMLST_BACKTRACKING
+                        and anchor_motion_mode == 'DMLST_RECOVERY'
+                        and robot.dmlst_active):
+                    robot.following_velocity_local.update(0.0, 0.0)
+                    robot.following_type = 'STOP'
+                    decision = dmlst_recovery_motion_decisions.get(robot.robot_id)
+                    if (decision is not None and decision.allowed
+                            and robot.tree_state == TreeState.LEAF
+                            and not robot.dmlst_recovery_complete
+                            and not getattr(robot, 'role_frozen', False)):
+                        robot.dmlst_command_velocity_local.update(
+                            decision.dmlst_command_velocity_local)
+                        # One Tree/Broadcast update is performed per physics
+                        # substep.  The maximum single displacement is also
+                        # bounded by the configured communication safety margin.
+                        comm_margin = max(environment.EPSILON,
+                                          (1.0 - DMLST_COMM_SAFETY_RATIO)
+                                          * environment.COMM_RANGE)
+                        result = integrate_dmlst_local_command(
+                            robot, decision.dmlst_command_velocity_local,
+                            substep_dt, swarm_robots, DMLST_MAX_SPEED,
+                            max_step_distance=comm_margin,
+                        )
+                        if result['reasons']:
+                            robot.dmlst_command_velocity_local.update(0.0, 0.0)
+                            if substep_index == 0:
+                                print(f'[DMLSTLeafStopped] id={robot.robot_id} '
+                                      f'reasons={sorted(result["reasons"])}')
+                        elif result['moved'] and substep_index == 0:
+                            print(f'[DMLSTNavigation] id={robot.robot_id} '
+                                  f'hop={robot.recovery_hop} '
+                                  f'command=({decision.dmlst_command_velocity_local[0]:.3f},'
+                                  f'{decision.dmlst_command_velocity_local[1]:.3f}) '
+                                  f'actual={result["realized_velocity"].length():.3f}')
+                    else:
+                        if getattr(robot, 'role_frozen', False):
+                            robot.position.update(robot.role_frozen_position)
+                        robot.previous_position.update(robot.position)
+                        robot.velocity.update(0.0, 0.0)
+                        robot.acceleration.update(0.0, 0.0)
+                        robot.filtered_acceleration.update(0.0, 0.0)
+                        robot.commanded_velocity.update(0.0, 0.0)
+                        robot.observed_velocity.update(0.0, 0.0)
+                        robot.dmlst_command_velocity_local.update(0.0, 0.0)
+                    continue
+
                 # 초기화·실패·Recovery 대기 동안 기존 SPH/Following의 최종 적분을 차단한다.
                 if (ENABLE_DMLST_BACKTRACKING
-                        and anchor_motion_mode in ('DMLST_INITIAL_HOLD', 'DMLST_INITIALIZATION',
-                                                   'DMLST_RECOVERY', 'DMLST_INITIALIZATION_FAILED')
-                        and robot.robot_id in dmlst_stop_ids and not getattr(robot, 'role_frozen', False)):
+                        and anchor_motion_mode in ('DMLST_INITIAL_HOLD', 'DMLST_RECRUITMENT', 'DMLST_INITIALIZATION',
+                                                   'DMLST_INITIALIZATION_FAILED', 'DMLST_RECOVERY_TIMEOUT',
+                                                   'DMLST_RECOVERY_STALLED', 'DMLST_RECOVERY_COMMUNICATION_FAILURE')
+                        and (robot.dmlst_active or getattr(robot, 'dmlst_recruitment_hold_stationary', False)
+                             or (anchor_motion_mode == 'DMLST_INITIAL_HOLD'
+                                 and robot.robot_id in dmlst_stop_ids))
+                        and not getattr(robot, 'role_frozen', False)):
                     robot.previous_position.update(robot.position)
                     robot.velocity.update(0.0, 0.0)
                     robot.acceleration.update(0.0, 0.0)
@@ -4323,6 +4931,16 @@ def main() -> None:
                 # 다른 로봇과의 비관통 검사를 수행하지 않는다.
                 # 7-5. 위 특수 분기에 해당하지 않는 나머지 로봇의 SPH 속도·위치 적분
                 integrate_sph_only_robot(robot, substep_dt)
+
+            # Former Initial Shepherds continue through the same SPH path above.
+            # During entry/exploration, expose the resulting displacement only
+            # as local odometry evidence; this does not alter forces or roles.
+            if (ENABLE_DMLST_BACKTRACKING
+                    and anchor_motion_mode in ('BRANCH_ENTRY', 'BRANCH_EXPLORE')):
+                update_former_initial_shepherd_local_motion_evidence(
+                    swarm_robots, active_branch_id, dmlst_exploration_session_id,
+                    environment.simulation_time, substep_dt,
+                )
 
         
             # 7-6. [UNVERIFIED: 이전 경로] Pressure Push to Flow Backtracking Transition

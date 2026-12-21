@@ -39,6 +39,7 @@ import math
 from dataclasses import dataclass, field
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+from pygame_simulator.modules.dmlst_recruitment import reset_seed_motion_evidence
 
 from pygame_simulator.modules.config import (
     MARKER_DETECTION_RANGE,
@@ -178,7 +179,8 @@ def collect_dmlst_recovery_participants(robots, branch_id, exploration_session_i
 
 
 def build_dmlst_recovery_context(branch_states, active_branch_id, robots, exploration_session_id, anchor_id,
-                                 allocator, *, participant_ids=None, scope_unknown_ids=()):
+                                 allocator, *, participant_ids=None, scope_unknown_ids=(),
+                                 decentralized_recruitment=False):
     """Reserve a DMLST session from an explicit recovery-discovery snapshot.
 
     ``participant_ids`` is deliberately not inferred from exploration membership:
@@ -190,7 +192,12 @@ def build_dmlst_recovery_context(branch_states, active_branch_id, robots, explor
         raise TypeError('DMLST session allocator required')
     robots = tuple(robots)
     root_id = resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id)
-    if participant_ids is None:
+    if decentralized_recruitment:
+        # This context allocates only a session and Root identity.  Dynamic
+        # participant activation is each Robot's local decision and must not
+        # be reconstructed from exploration membership or a central ID list.
+        ids, normals, shepherds, unknown = frozenset({root_id}), 0, 0, frozenset(scope_unknown_ids)
+    elif participant_ids is None:
         ids, normals, shepherds, unknown = collect_dmlst_recovery_participants(
             robots, active_branch_id, exploration_session_id, root_id, anchor_id)
     else:
@@ -573,6 +580,8 @@ def open_selected_branch(
     branch_id: str,
     branch_states: dict,
     robots_by_id: dict[int, environment.Robot],
+    *,
+    exploration_session_id: int | None = None,
 ) -> None:
 
     # 선택된 Branch의 현재 상태 가져오기
@@ -583,6 +592,9 @@ def open_selected_branch(
 
     # Branch에 남겨둘 Marker ID
     marker_id = state["marker_id"]
+    if exploration_session_id is not None and (
+            type(exploration_session_id) is not int or exploration_session_id < 0):
+        raise ValueError("exploration session ID must be a nonnegative integer")
 
     # Branch 개방 시작 상태 출력
     print(
@@ -600,7 +612,31 @@ def open_selected_branch(
         f"ids={sorted(shepherd_ids)}"
     )
 
-    # Initial Shepherd들을 NORMAL로 되돌려 Branch 입구를 개방
+    # There is no actual Branch-open packet yet: the AnchorBroadcast above is
+    # only a log.  In this simulator path, record the receiving Guard's local
+    # history at the same authoritative release point, before its role changes.
+    # Do not treat this Formation ID list as a recovery cohort.
+    seeded_ids = []
+    if exploration_session_id is not None:
+        for robot_id in sorted(shepherd_ids):
+            robot = robots_by_id.get(robot_id)
+            if (robot is None or robot_id == marker_id or robot.role != "SHEPHERD"
+                    or getattr(robot, "role_branch", None) != branch_id):
+                continue
+            robot.was_initial_shepherd = True
+            robot.initial_shepherd_branch_id = branch_id
+            robot.initial_shepherd_session_id = exploration_session_id
+            robot.initial_shepherd_seed_valid = True
+            reset_seed_motion_evidence(robot)
+            seeded_ids.append(robot_id)
+        print(
+            "[FormerInitialShepherd] "
+            f"branch={branch_id} session={exploration_session_id} "
+            f"ids={seeded_ids} delivery=SIMULATOR_RELEASE_POINT"
+        )
+
+    # Initial Shepherd들을 NORMAL로 되돌려 Branch 입구를 개방.
+    # History recorded above intentionally survives this role transition.
     # Marker는 이미 shepherd_ids에서 제외되어 있으므로 그대로 유지됨
     release_shepherd_group(shepherd_ids, robots_by_id)
 
@@ -613,4 +649,15 @@ def open_selected_branch(
         f"branch={branch_id} "
         f"marker_retained={marker_id}"
     )
+
+
+def invalidate_former_initial_shepherd_seeds(robots) -> None:
+    """Retain audit history but invalidate it for a newly selected Branch.
+
+    This is session rollover bookkeeping only.  It neither changes roles nor
+    derives participation, movement, or a recovery cohort.
+    """
+    for robot in robots:
+        robot.initial_shepherd_seed_valid = False
+        robot.seed_exploration_history_valid = False
 

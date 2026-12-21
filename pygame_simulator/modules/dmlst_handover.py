@@ -1085,7 +1085,7 @@ def process_dmlst_handover_message_v2(robot, message, neighbor_messages, current
 def run_dynamic_handover_round_v2(
     robots, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id,
     *, stationary_verified_by_robot=None, static_links_verified_by_robot=None, retry_interval=None,
-    transaction_timeout=None, max_total_retries=None, max_stage_retries=None,
+    transaction_timeout=None, max_total_retries=None, max_stage_retries=None, line_of_sight=None,
 ):
     """동기 snapshot과 별도 V1/V2 broadcast. 새 응답은 다음 round에 송신된다."""
     _validate_session(session_id, branch_id, root_id)
@@ -1102,7 +1102,9 @@ def run_dynamic_handover_round_v2(
             raise TypeError('verification must be a dict of bool')
     _validate_handover_limits(current_time, retry_interval, transaction_timeout, max_total_retries, max_stage_retries)
     outgoing_neighbors = {r.robot_id: build_robot_dmlst_snapshot(r, current_time) for r in participants}
-    neighbors = relay_dmlst_neighbor_broadcast_round(participants, outgoing_neighbors, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id)
+    neighbors = relay_dmlst_neighbor_broadcast_round(
+        participants, outgoing_neighbors, comm_range, current_time, timeout,
+        session_id, branch_id, root_id, anchor_id, line_of_sight=line_of_sight)
     retries = 0
     if retry_interval is not None:
         for r in participants:
@@ -1136,8 +1138,12 @@ def run_dynamic_handover_round_v2(
         snapshots[r.robot_id] = tuple(sent)
     v1 = {rid: tuple(m for m in messages if isinstance(m, DMLSTHandoverMessage)) for rid, messages in snapshots.items()}
     v2 = {rid: tuple(m for m in messages if isinstance(m, DMLSTHandoverV2Message)) for rid, messages in snapshots.items()}
-    deliveries1 = relay_dmlst_handover_broadcast_round(participants, v1, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id)
-    deliveries2 = relay_dmlst_handover_v2_broadcast_round(participants, v2, comm_range, current_time, timeout, session_id, branch_id, root_id, anchor_id)
+    deliveries1 = relay_dmlst_handover_broadcast_round(
+        participants, v1, comm_range, current_time, timeout, session_id, branch_id,
+        root_id, anchor_id, line_of_sight=line_of_sight)
+    deliveries2 = relay_dmlst_handover_v2_broadcast_round(
+        participants, v2, comm_range, current_time, timeout, session_id, branch_id,
+        root_id, anchor_id, line_of_sight=line_of_sight)
     for r in participants:
         # 전송 보류 메시지는 남기고 송신 시도한 객체만 제거한다.
         _mark_handover_send_attempt(r, snapshots[r.robot_id], current_time)

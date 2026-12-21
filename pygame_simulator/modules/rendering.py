@@ -47,6 +47,13 @@ COLORS = {
 DMLST_LEAF_COLOR = (147, 51, 234)
 DMLST_INTERNAL_COLOR = (22, 163, 74)
 DMLST_UNDECIDED_COLOR = (156, 163, 175)
+DMLST_MARKER_ONE_HOP_SEED_COLOR = (6, 182, 212)
+DMLST_FORMER_SHEPHERD_SEED_COLOR = (250, 204, 21)
+DMLST_TERMINAL_SHEPHERD_SEED_COLOR = (236, 72, 153)
+DMLST_CANDIDATE_OUTLINE_COLOR = (59, 130, 246)
+DMLST_MEMBER_OUTLINE_COLOR = (255, 255, 255)
+DMLST_COMPLETE_OUTLINE_COLOR = (16, 185, 129)
+FORMER_INITIAL_SHEPHERD_BODY_COLOR = (0, 0, 128)
 
 WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
@@ -69,6 +76,46 @@ def get_dmlst_robot_color(robot):
     if state == TreeState.INTERNAL:
         return DMLST_INTERNAL_COLOR
     return DMLST_UNDECIDED_COLOR
+
+
+def _is_current_former_initial_shepherd(robot):
+    """Return only the retained, current-session Former-Guard display state.
+
+    ``initial_shepherd_seed_valid`` is invalidated when a new Branch session
+    opens.  Motion validity is deliberately not part of this presentation
+    rule: the retained role history, not a currently fresh direction sample,
+    is what the navy body communicates.
+    """
+    return (robot.role == 'NORMAL'
+            and getattr(robot, 'was_initial_shepherd', False)
+            and getattr(robot, 'initial_shepherd_seed_valid', False)
+            and getattr(robot, 'initial_shepherd_branch_id', None) is not None
+            and getattr(robot, 'initial_shepherd_session_id', None) is not None)
+
+
+def _draw_dmlst_recruitment_annotations(surface, robot, center):
+    """Draw diagnostic-only seed/state rings; these never affect control.
+
+    More than one ring is intentional: seed sources may overlap, while the
+    body color continues to show the current DMLST TreeState.
+    """
+    state = getattr(robot, 'dmlst_recruitment_state', None)
+    state_text = getattr(state, 'value', state)
+    rings = []
+    if getattr(robot, 'dmlst_marker_one_hop_seed', False):
+        rings.append(DMLST_MARKER_ONE_HOP_SEED_COLOR)
+    if getattr(robot, 'dmlst_former_initial_shepherd_seed', False):
+        rings.append(DMLST_FORMER_SHEPHERD_SEED_COLOR)
+    if getattr(robot, 'dmlst_initial_backtracking_shepherd_seed', False):
+        rings.append(DMLST_TERMINAL_SHEPHERD_SEED_COLOR)
+    if state_text == 'CANDIDATE':
+        rings.append(DMLST_CANDIDATE_OUTLINE_COLOR)
+    elif state_text == 'MEMBER':
+        rings.append(DMLST_MEMBER_OUTLINE_COLOR)
+    if getattr(robot, 'dmlst_recovery_complete', False):
+        rings.append(DMLST_COMPLETE_OUTLINE_COLOR)
+    for index, color in enumerate(rings):
+        pygame.draw.circle(surface, color, center, ROBOT_DRAW_RADIUS + 2 + index * 2, width=1)
 
 
 def draw_dmlst_confirmed_tree(surface, robots, anchor):
@@ -249,6 +296,7 @@ def draw_robots(
                 center,
                 3,
             )
+            _draw_dmlst_recruitment_annotations(surface, robot, center)
             continue
 
         # NORMAL: 회색 본체와 진한 외곽선으로 표시
@@ -261,10 +309,13 @@ def draw_robots(
             )
             pygame.draw.circle(
                 surface,
-                get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor) else robot_color,
+                (get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor)
+                 else (FORMER_INITIAL_SHEPHERD_BODY_COLOR
+                       if _is_current_former_initial_shepherd(robot) else robot_color)),
                 center,
                 ROBOT_DRAW_RADIUS,
             )
+            _draw_dmlst_recruitment_annotations(surface, robot, center)
             continue
 
         # SHEPHERD: NORMAL과 동일한 바깥 크기로 표시
@@ -286,6 +337,8 @@ def draw_robots(
                 ROBOT_DRAW_RADIUS,
             )
 
+            _draw_dmlst_recruitment_annotations(surface, robot, center)
+
             continue
 
 
@@ -296,6 +349,7 @@ def draw_robots(
             center,
             display_radius,
         )
+        _draw_dmlst_recruitment_annotations(surface, robot, center)
 
     # Anchor를 leader 전용 색상으로 표시
     pygame.draw.circle(

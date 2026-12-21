@@ -501,8 +501,8 @@ HEADING_ALIGN_TOLERANCE_DEG = 2.0
 # DMLST Backtracking Configuration
 # =========================================================
 
-# 선택적 초기화 경로는 Main Loop에 연결되어 있으나 실제 Recovery 이동은 미구현이다.
-# 전체 실행 및 Branch 소속 검증이 끝날 때까지 경로 선택용 Flag를 끈다.
+# 선택적 DMLST 경로는 검증된 participant scope에서만 동적 Tree와 Leaf
+# Mid-angle 물리 적분을 실행한다. UNVERIFIED_SCOPE에서는 Recovery로 전환하지 않는다.
 ENABLE_DMLST_BACKTRACKING = True
 
 # Recovery에 실제 참여 중인 NORMAL/SHEPHERD의 RGB 렌더링 색상이며
@@ -521,6 +521,26 @@ DMLST_COMM_SAFETY_RATIO = 0.9
 
 # Recovery Broadcast 메시지의 유효시간(초).
 DMLST_MESSAGE_TIMEOUT = 0.5
+
+# Multi-seed recruitment is intentionally conservative: the values below are
+# disclosed heuristic parameters, not a proof of Branch membership.  They are
+# consumed when the future recruitment scheduler calls dmlst_recruitment.
+DMLST_RECRUITMENT_MOTION_MAX_AGE = 1.0
+DMLST_RECRUITMENT_MIN_MOTION_CONFIDENCE = 0.55
+# Positive dot product support required when a Robot directly observes a Former
+# Initial Shepherd's local exploration direction in its own local frame.
+DMLST_RECRUITMENT_FORMER_DIRECTION_DOT = 0.25
+# Scheduler limits only when to proceed with an explicitly unverified inferred
+# cohort.  They never prove that all Branch-internal Robots were recruited.
+DMLST_RECRUITMENT_WINDOW = 5.0
+DMLST_RECRUITMENT_STABLE_TIME = 0.5
+
+# A local Marker-goal radius is expressed in Robot radii at runtime, not in
+# world coordinates.  It denotes Marker vicinity only, never Junction return.
+DMLST_MARKER_GOAL_RADIUS_FACTOR = 2.2
+# These limits report a failed/stalled recovery; neither implies Branch success.
+DMLST_RECOVERY_TIMEOUT = 60.0
+DMLST_RECOVERY_STALL_TIMEOUT = 10.0
 
 # 활성 DMLST Recovery 중 Leaf Node의 선택적 Local SPH 보조 제어; 초기에는 비활성.
 DMLST_ENABLE_LOCAL_SPH = False

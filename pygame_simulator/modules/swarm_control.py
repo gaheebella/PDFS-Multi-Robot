@@ -438,6 +438,83 @@ def move_sph_by_axes(
     return robot.position - original, blocked, reasons
 
 
+def integrate_dmlst_local_command(
+    robot: environment.Robot,
+    velocity_local,
+    dt: float,
+    peers,
+    max_speed: float,
+    *,
+    max_step_distance: float | None = None,
+) -> dict:
+    """Integrate exactly one DMLST local command with conservative collision stops.
+
+    This is intentionally not SPH integration: acceleration/contact pressure is
+    discarded, and the caller invokes it only for an already-authorized LEAF.
+    World coordinates are used here solely for physical wall/disk collision
+    simulation.  Any prospective wall, robot-overlap, or step-budget failure
+    returns a zero realized velocity without moving the Robot.
+    """
+    if dt <= 0 or not math.isfinite(dt) or not math.isfinite(max_speed) or max_speed < 0:
+        raise ValueError('invalid DMLST integration timing or speed')
+    try:
+        local = pygame.Vector2(velocity_local)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('invalid local DMLST velocity') from exc
+    if not (math.isfinite(local.x) and math.isfinite(local.y)):
+        raise ValueError('invalid local DMLST velocity')
+    if local.length() > max_speed:
+        local.scale_to_length(max_speed)
+    world = local.rotate(robot.heading_deg)
+    requested = world * dt
+    if max_step_distance is not None:
+        if not math.isfinite(max_step_distance) or max_step_distance <= 0:
+            raise ValueError('invalid DMLST step distance')
+        if requested.length() > max_step_distance:
+            requested.scale_to_length(max_step_distance)
+            world = requested / dt
+
+    old_position = robot.position.copy()
+    target = old_position + requested
+    reasons = set()
+    if not physical_is_walkable(target, robot.radius):
+        reasons.add('WALL')
+    else:
+        for other in peers:
+            if other is robot:
+                continue
+            clearance = robot.radius + other.radius
+            if (target - other.position).length() < clearance - 1.0e-6:
+                reasons.add('ROBOT')
+                break
+    if reasons:
+        robot.previous_position.update(old_position)
+        robot.velocity.update(0.0, 0.0)
+        robot.acceleration.update(0.0, 0.0)
+        robot.filtered_acceleration.update(0.0, 0.0)
+        robot.commanded_velocity.update(0.0, 0.0)
+        robot.observed_velocity.update(0.0, 0.0)
+        return {'moved': False, 'reasons': frozenset(reasons), 'realized_velocity': pygame.Vector2()}
+
+    actual, blocked, axis_reasons = move_sph_by_axes(robot, requested)
+    reasons.update(axis_reasons)
+    realized = actual / max(dt, environment.EPSILON)
+    if blocked['x'] or blocked['y']:
+        # Axis collision means the requested guide direction is no longer
+        # physically safe; do not retain a residual SPH/Following velocity.
+        realized.update(0.0, 0.0)
+        robot.position.update(old_position)
+        reasons.add('WALL')
+    robot.previous_position.update(old_position)
+    robot.velocity.update(realized)
+    robot.acceleration.update(0.0, 0.0)
+    robot.filtered_acceleration.update(0.0, 0.0)
+    robot.commanded_velocity.update(world if not reasons else pygame.Vector2())
+    robot.observed_velocity.update(realized)
+    return {'moved': not reasons and actual.length_squared() > 0,
+            'reasons': frozenset(reasons), 'realized_velocity': realized}
+
+
 # =========================================================
 # SPH Robot Motion Integration
 #

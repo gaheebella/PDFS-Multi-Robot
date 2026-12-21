@@ -49,8 +49,8 @@ class BacktrackingPhase(str, Enum):
     RETURN_COMPLETE = "RETURN_COMPLETE"
     FAILED = "FAILED"
 
-    # 향후 기존 Shepherd Following과 DMLST Recovery 경로를 분리할 단계다.
-    # 아직 Main Loop나 상태 전환에 연결되지 않았다.
+    # 기존 Shepherd Following과 DMLST Recovery 경로를 분리하는 단계다.
+    DMLST_RECRUITMENT = "DMLST_RECRUITMENT"
     DMLST_INITIALIZATION = "DMLST_INITIALIZATION"
     DMLST_RECOVERY = "DMLST_RECOVERY"
 
