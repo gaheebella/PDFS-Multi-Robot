@@ -17,7 +17,11 @@ from .communication import (
     DMLSTRecruitmentSeedFlags,
     DMLSTRecruitmentState,
     is_dmlst_recruitment_message_valid,
+    RecoveryBroadcastMessage,
+    RecoveryMessageType,
+    is_recovery_broadcast_message_valid,
 )
+from .robot_fsm import RecruitmentPhase
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,17 @@ class RecruitmentHopUpdate:
     marker_origin_timestamp: float | None
     terminal_origin_timestamp: float | None
     changed: bool
+
+
+@dataclass(frozen=True)
+class ConditionalRecruitmentResult:
+    """One Robot's Filter/RMM-only recovery recruitment decision."""
+
+    eligible: bool
+    recruitment_hop: int | None
+    member: bool
+    reason: str
+    phase: RecruitmentPhase = RecruitmentPhase.INACTIVE
 
 
 def measure_recruitment_outcomes(decisions_by_robot_id, ground_truth_member_ids):
@@ -609,4 +624,238 @@ def initialize_root_connected_local_member(robot, context):
     if not callable(initializer):
         raise TypeError('Robot lacks local DMLST initializer')
     initializer(context.recovery_session_id, context.branch_id, context.root_id)
+    return True
+
+
+# =========================================================
+# Filter/RMM conditional Recovery recruitment
+# =========================================================
+
+def _conditional_context_matches_filter(robot, context):
+    """Filter epochs are branch-root scoped; Recovery session is RMM scoped."""
+    return (
+        getattr(robot, 'recovery_filter_active', False)
+        and getattr(robot, 'recovery_filter_hop_valid', False)
+        and getattr(robot, 'recovery_filter_branch_id', None) == context.branch_id
+        and getattr(robot, 'recovery_filter_root_marker_id', None) == context.root_id
+        and getattr(robot, 'recovery_filter_session_id', None) == context.session_id
+    )
+
+
+def _is_current_rmm_receiver(robot, context):
+    return (getattr(robot, 'recovery_marked', False)
+            and getattr(robot, 'recovery_marking_session_id', None) == context.session_id)
+
+
+def _is_excluded_recovery_robot(robot, context):
+    if getattr(robot, 'robot_id', None) == context.anchor_id:
+        return True
+    if getattr(robot, 'role_frozen', False):
+        return True
+    return (getattr(robot, 'role', None) == 'MARKER'
+            and getattr(robot, 'robot_id', None) != context.root_id)
+
+
+def is_recovery_eligible(robot, context):
+    """Return state-machine eligibility, never a Filter/RMM boolean formula.
+
+    A moving Recovery candidate always needs its own current RMM receipt.  Its
+    next allowed phase is then determined by Seed designation and the local
+    Filter boundary: BEFORE_FILTER may follow Seed/BEFORE_FILTER; entering or
+    continuing INSIDE_FILTER requires Filter-and-RMM evidence.  The Root only
+    relays start control and is not a moving target.
+    """
+    if _is_excluded_recovery_robot(robot, context) or robot.robot_id == context.root_id:
+        return False
+    if not _is_current_rmm_receiver(robot, context):
+        return False
+    phase = getattr(robot, 'recovery_recruitment_phase', RecruitmentPhase.INACTIVE)
+    if phase is RecruitmentPhase.RECRUITED:
+        return getattr(robot, 'recovery_target_session_id', None) == context.session_id
+    return phase in (
+        RecruitmentPhase.INACTIVE, RecruitmentPhase.SEED,
+        RecruitmentPhase.BEFORE_FILTER, RecruitmentPhase.INSIDE_FILTER,
+    )
+
+
+def designate_initial_recovery_shepherd_seed(robot, context):
+    """Bind an already-stopped Initial Backtracking Shepherd to one session.
+
+    This is intentionally only a *candidate* designation.  It neither creates
+    an RMM receipt nor bypasses ``is_recovery_eligible``: the Robot can become
+    a hop-zero Recruitment seed only after its own same-session RMM and the
+    later Recruitment-start control are received.
+    """
+    if (_is_excluded_recovery_robot(robot, context)
+            or getattr(robot, 'role', None) != 'SHEPHERD'
+            or not getattr(robot, 'recovery_initial_shepherd_hold', False)
+            or getattr(robot, 'recovery_initial_shepherd_session_id', None)
+            != context.session_id):
+        return False
+    robot.recovery_initial_backtracking_shepherd_seed = True
+    robot.recovery_recruitment_seed = True
+    robot.recovery_recruitment_session_id = context.session_id
+    return True
+
+
+def _valid_recruitment_message(message, context, *, current_time, timeout, filter_epoch):
+    return (isinstance(message, RecoveryBroadcastMessage)
+            and message.message_type is RecoveryMessageType.RECOVERY_RECRUITMENT
+            and is_recovery_broadcast_message_valid(
+                message, current_time, timeout, anchor_id=context.anchor_id,
+                marker_id=context.root_id, branch_id=context.branch_id,
+                filter_epoch=filter_epoch,
+                exploration_session_id=context.exploration_session_id,
+                recovery_session_id=context.session_id)
+            and type(message.recruitment_hop) is int and message.recruitment_hop >= 0)
+
+
+def receive_recruitment_start_control(robot, context, neighbor_messages, *,
+                                      current_time, timeout, filter_epoch):
+    """Record a valid direct/relayed start control without recruiting the Robot."""
+    if _is_excluded_recovery_robot(robot, context):
+        return False
+    if robot.robot_id != context.root_id and not _is_current_rmm_receiver(robot, context):
+        return False
+    for message in tuple(neighbor_messages or ()):
+        if not isinstance(message, RecoveryBroadcastMessage):
+            continue
+        if (message.message_type is not RecoveryMessageType.RECRUITMENT_START_CONTROL
+                or message.origin_sender_id != context.anchor_id):
+            continue
+        if not is_recovery_broadcast_message_valid(
+                message, current_time, timeout, anchor_id=context.anchor_id,
+                marker_id=context.root_id, branch_id=context.branch_id,
+                filter_epoch=filter_epoch,
+                exploration_session_id=context.exploration_session_id,
+                recovery_session_id=context.session_id):
+            continue
+        robot.recovery_recruitment_start_received = True
+        robot.recovery_recruitment_start_session_id = context.session_id
+        robot.recovery_recruitment_start_sequence = message.sequence
+        return True
+    return False
+
+
+def compute_conditional_recruitment_hop(robot, context, neighbor_messages, *,
+                                        current_time, timeout, filter_epoch):
+    """Compute Seed-rooted hop permitted by the local Filter phase boundary."""
+    if not is_recovery_eligible(robot, context):
+        return None
+    if (getattr(robot, 'recovery_recruitment_seed', False)
+            and getattr(robot, 'recovery_recruitment_session_id', None) == context.session_id
+            and getattr(robot, 'recovery_recruitment_start_received', False)
+            and getattr(robot, 'recovery_recruitment_start_session_id', None) == context.session_id):
+        return 0
+    candidate_is_filter_receiver = _conditional_context_matches_filter(robot, context)
+    candidates = []
+    for message in tuple(neighbor_messages or ()):
+        if not _valid_recruitment_message(
+                message, context, current_time=current_time, timeout=timeout,
+                filter_epoch=filter_epoch):
+            continue
+        sender_phase = message.recruitment_phase
+        if candidate_is_filter_receiver:
+            # The first FR may be reached from the branch-side chain; once in
+            # Filter, only another FR may extend the chain.
+            # Wire and FSM enums intentionally share names, not values.
+            allowed = sender_phase.name in ('SEED', 'BEFORE_FILTER', 'INSIDE_FILTER')
+        else:
+            # A post-Filter sender cannot recruit an outside RMM receiver.
+            allowed = sender_phase.name in ('SEED', 'BEFORE_FILTER')
+        if allowed:
+            candidates.append(message.recruitment_hop + 1)
+    return min(candidates, default=None)
+
+
+def evaluate_filter_based_recruitment(robot, context, neighbor_messages, *,
+                                      current_time, timeout, filter_epoch):
+    """Advance one Robot through the Seed→Before-Filter→Inside-Filter FSM."""
+    if (getattr(robot, 'recovery_target_member', False)
+            and getattr(robot, 'recovery_target_session_id', None) == context.session_id):
+        return ConditionalRecruitmentResult(
+            True, getattr(robot, 'recovery_recruitment_hop', None), True,
+            'TARGET_MEMBERSHIP_FINALIZED', RecruitmentPhase.RECRUITED)
+    receive_recruitment_start_control(
+        robot, context, neighbor_messages, current_time=current_time,
+        timeout=timeout, filter_epoch=filter_epoch,
+    )
+    eligible = is_recovery_eligible(robot, context)
+    hop = compute_conditional_recruitment_hop(
+        robot, context, neighbor_messages, current_time=current_time,
+        timeout=timeout, filter_epoch=filter_epoch,
+    )
+    robot.recovery_recruitment_hop = float('inf') if hop is None else hop
+    robot.recovery_recruitment_hop_valid = hop is not None
+    robot.conditional_recruitment_eligible = eligible
+    if not eligible:
+        robot.conditional_recruitment_active = False
+        robot.conditional_recruitment_reason = 'NOT_SEED_PATH_RMM_RECEIVER'
+        return ConditionalRecruitmentResult(False, None, False,
+                                            robot.conditional_recruitment_reason,
+                                            RecruitmentPhase.INACTIVE)
+    if hop is None:
+        robot.conditional_recruitment_active = False
+        robot.conditional_recruitment_reason = 'NO_VALID_SEED_CONNECTED_RECRUITMENT_HOP'
+        return ConditionalRecruitmentResult(True, None, False,
+                                            robot.conditional_recruitment_reason,
+                                            getattr(robot, 'recovery_recruitment_phase', RecruitmentPhase.INACTIVE))
+    robot.conditional_recruitment_active = True
+    robot.conditional_recruitment_session_id = context.session_id
+    if (getattr(robot, 'recovery_recruitment_seed', False)
+            and getattr(robot, 'recovery_recruitment_session_id', None) == context.session_id
+            and hop == 0):
+        phase = RecruitmentPhase.SEED
+        reason = 'DEAD_END_SEED_START_CONTROL_RECEIVED'
+    elif _conditional_context_matches_filter(robot, context):
+        phase = RecruitmentPhase.INSIDE_FILTER
+        reason = 'FILTER_AND_RMM_SEED_PATH'
+    else:
+        phase = RecruitmentPhase.BEFORE_FILTER
+        reason = 'RMM_RECEIVER_BEFORE_FILTER'
+    robot.recovery_recruitment_phase = phase
+    robot.recovery_recruitment_session_id = context.session_id
+    robot.conditional_recruitment_reason = reason
+    return ConditionalRecruitmentResult(True, hop, True,
+                                        reason, phase)
+
+
+def finalize_recovery_target_membership(robot, context):
+    """Freeze one completed local Recruitment result as the Recovery target.
+
+    This intentionally does not initialize DMLST.  Once a session's target
+    bit is written it remains immutable until a different Recovery session
+    clears it through ``Robot.reset_recovery_session``.
+    """
+    if getattr(robot, 'recovery_target_session_id', None) == context.session_id:
+        return bool(getattr(robot, 'recovery_target_member', False))
+    member = (getattr(robot, 'conditional_recruitment_active', False)
+              and getattr(robot, 'conditional_recruitment_session_id', None) == context.session_id
+              and getattr(robot, 'recovery_recruitment_hop_valid', False)
+              and getattr(robot, 'recovery_recruitment_phase', RecruitmentPhase.INACTIVE)
+              in (RecruitmentPhase.SEED, RecruitmentPhase.BEFORE_FILTER,
+                  RecruitmentPhase.INSIDE_FILTER))
+    robot.recovery_target_member = member
+    robot.recovery_target_session_id = context.session_id
+    if member:
+        robot.recovery_recruitment_phase = RecruitmentPhase.RECRUITED
+    return member
+
+
+def initialize_filter_recovery_member(robot, context):
+    """Initialize only this verified local member's DMLST state.
+
+    A successful initialization is a local BFS/recruitment fact, not proof that
+    every Robot in the physical Branch was recruited.
+    """
+    if not (getattr(robot, 'recovery_target_member', False)
+            and getattr(robot, 'recovery_target_session_id', None) == context.session_id):
+        return False
+    if robot.robot_id == context.anchor_id:
+        return False
+    expected = (context.session_id, context.branch_id, context.root_id)
+    if (getattr(robot, 'dmlst_active', False)
+            and (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) == expected):
+        return True
+    robot.initialize_dmlst_recovery(*expected)
     return True

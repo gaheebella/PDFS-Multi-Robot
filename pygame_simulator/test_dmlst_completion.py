@@ -5,6 +5,7 @@ import unittest
 
 from pygame_simulator.modules.dmlst_completion import (
     evaluate_local_marker_completion,
+    junction_return_progress,
     marker_completion_progress,
 )
 
@@ -22,14 +23,15 @@ def robot(**changes):
 
 
 class RecoveryCompletionTests(unittest.TestCase):
-    def test_direct_marker_goal_leaf_completes_and_retains_relay(self):
+    def test_direct_marker_goal_is_not_junction_completion(self):
         candidate = robot()
         result = evaluate_local_marker_completion(
             candidate, direct_root_marker_visible=True, direct_root_marker_distance=2.0,
             goal_radius=2.2, root_path_valid=True)
-        self.assertTrue(result.complete)
+        self.assertFalse(result.complete)
         self.assertTrue(result.relay_required)
-        self.assertTrue(candidate.dmlst_recovery_complete)
+        self.assertTrue(result.marker_goal_reached)
+        self.assertFalse(candidate.dmlst_recovery_complete)
 
     def test_hop_one_without_direct_marker_does_not_complete(self):
         candidate = robot()
@@ -55,6 +57,25 @@ class RecoveryCompletionTests(unittest.TestCase):
         self.assertEqual(marker_completion_progress(
             participant_scope_verified=True, direct_messages=messages)['state'],
             'DIRECT_REPORTS_COMPLETE_NOT_BRANCH_PROOF')
+
+    def test_filter_marker_goal_does_not_set_recovery_complete(self):
+        candidate = robot()
+        result = evaluate_local_marker_completion(
+            candidate, direct_root_marker_visible=True, direct_root_marker_distance=2.0,
+            goal_radius=2.2, root_path_valid=True, mark_recovery_complete=False)
+        self.assertFalse(result.complete)
+        self.assertTrue(result.marker_goal_reached)
+        self.assertFalse(candidate.dmlst_recovery_complete)
+        self.assertTrue(candidate.dmlst_marker_goal_reached)
+        self.assertIn('JUNCTION_RETURN_UNVERIFIED', result.reason)
+
+    def test_junction_return_stays_unverified_without_explicit_requirements(self):
+        progress = junction_return_progress()
+        self.assertFalse(progress.complete)
+        self.assertEqual(progress.state, 'UNVERIFIED_REQUIREMENTS')
+        self.assertEqual(progress.missing_requirements,
+                         ('JUNCTION_PASSAGE', 'DISTRIBUTED_COMPLETION',
+                          'FILTER_RELEASE', 'SAFE_TREE_EXIT'))
 
 
 if __name__ == '__main__':

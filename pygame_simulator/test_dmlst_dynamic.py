@@ -148,6 +148,67 @@ class DynamicDMLSTTests(unittest.TestCase):
         status = run((r, child), commands={1: (1.0, 0.0)})
         self.assertFalse(status['motion_decisions'][1].allowed)
 
+    def test_filter_member_leaf_without_hold_can_move(self):
+        r, child = root(), robot(1, 'NORMAL', 1.0, 1, 9, parent_valid=True)
+        child.recovery_filter_locked = True
+        child.recovery_filter_active = True
+        child.recovery_filter_hop_valid = True
+        child.conditional_recruitment_session_id = 4
+        child.recovery_target_member = True
+        child.recovery_target_session_id = 4
+        child.recovery_marked = True
+        child.recovery_marking_session_id = 4
+        status = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertEqual(child.tree_state, TreeState.LEAF)
+        self.assertTrue(status['motion_decisions'][1].allowed)
+
+    def test_filter_member_internal_node_stays_stopped(self):
+        r = root()
+        fr = robot(1, 'NORMAL', 1.0, 1, 9, parent_valid=True)
+        fr.recovery_filter_active = True
+        fr.recovery_filter_hop_valid = True
+        fr.conditional_recruitment_session_id = 4
+        fr.recovery_target_member = True
+        fr.recovery_target_session_id = 4
+        fr.recovery_marked = True
+        fr.recovery_marking_session_id = 4
+        child = robot(2, 'NORMAL', 2.0, 2, 1, parent_valid=True)
+        status = run((r, fr, child), commands={1: (1.0, 0.0)})
+        self.assertEqual(fr.tree_state, TreeState.INTERNAL)
+        self.assertFalse(status['motion_decisions'][1].allowed)
+
+    def test_filter_recovery_leaf_requires_same_session_rmm_but_then_moves(self):
+        r, child = root(), robot(1, 'NORMAL', 1.0, 1, 9, parent_valid=True)
+        child.conditional_recruitment_session_id = 4
+        child.recovery_target_member = True
+        child.recovery_target_session_id = 4
+        blocked = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertFalse(blocked['motion_decisions'][1].allowed)
+        self.assertEqual(blocked['motion_decisions'][1].reason, 'RMM_SESSION_NOT_RECEIVED')
+        child.recovery_marked = True
+        child.recovery_marking_session_id = 4
+        allowed = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertTrue(allowed['motion_decisions'][1].allowed)
+
+    def test_boundary_active_alone_does_not_hold_but_boundary_hold_does(self):
+        r, child = root(), robot(1, 'NORMAL', 1.0, 1, 9, parent_valid=True)
+        child.recovery_boundary_active = True
+        active_only = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertTrue(active_only['motion_decisions'][1].allowed)
+        child.recovery_boundary_hold = True
+        held = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertFalse(held['motion_decisions'][1].allowed)
+        self.assertEqual(held['motion_decisions'][1].reason, 'RECOVERY_BOUNDARY_HOLD')
+        child.recovery_boundary_hold = False
+        released = run((r, child), commands={1: (1.0, 0.0)})
+        self.assertTrue(released['motion_decisions'][1].allowed)
+
+    def test_filter_only_robot_is_not_a_filter_recovery_tree_participant(self):
+        r, filter_only = root(), robot(1, 'NORMAL', 1.0, 1, 9, parent_valid=True)
+        filter_only.conditional_recruitment_session_id = 4
+        status = run((r, filter_only), commands={1: (1.0, 0.0)})
+        self.assertNotIn(1, status['motion_decisions'])
+
 
 if __name__ == '__main__':
     unittest.main()

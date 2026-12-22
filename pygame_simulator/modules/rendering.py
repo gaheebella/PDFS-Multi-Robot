@@ -47,13 +47,12 @@ COLORS = {
 DMLST_LEAF_COLOR = (147, 51, 234)
 DMLST_INTERNAL_COLOR = (22, 163, 74)
 DMLST_UNDECIDED_COLOR = (156, 163, 175)
-DMLST_MARKER_ONE_HOP_SEED_COLOR = (6, 182, 212)
-DMLST_FORMER_SHEPHERD_SEED_COLOR = (250, 204, 21)
-DMLST_TERMINAL_SHEPHERD_SEED_COLOR = (236, 72, 153)
-DMLST_CANDIDATE_OUTLINE_COLOR = (59, 130, 246)
-DMLST_MEMBER_OUTLINE_COLOR = (255, 255, 255)
-DMLST_COMPLETE_OUTLINE_COLOR = (16, 185, 129)
-FORMER_INITIAL_SHEPHERD_BODY_COLOR = (0, 0, 128)
+RECOVERY_FILTER_COLOR = (37, 99, 235)
+RMM_RECEIVER_COLOR = (13, 148, 136)
+FILTER_AND_RECEIVER_COLOR = (239, 68, 68)
+ROBOT_OUTLINE_COLOR = (0, 0, 0)
+ROBOT_OUTLINE_WIDTH = 1
+ROBOT_OUTLINE_OFFSET = 1
 
 WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
@@ -78,44 +77,43 @@ def get_dmlst_robot_color(robot):
     return DMLST_UNDECIDED_COLOR
 
 
-def _is_current_former_initial_shepherd(robot):
-    """Return only the retained, current-session Former-Guard display state.
+def _current_recovery_state(robot):
+    """Return current-session Filter/RMM/target facts for rendering only."""
+    filter_session = getattr(robot, 'recovery_filter_session_id', None)
+    marked_session = getattr(robot, 'recovery_marking_session_id', None)
+    target_session = getattr(robot, 'recovery_target_session_id', None)
+    filter_active = bool(getattr(robot, 'recovery_filter_active', False) and filter_session is not None)
+    rmm_received = bool(getattr(robot, 'recovery_marked', False) and marked_session is not None)
+    fr = filter_active and rmm_received and filter_session == marked_session
+    target = bool(getattr(robot, 'recovery_target_member', False)
+                  and target_session is not None
+                  and (target_session == marked_session or target_session == filter_session))
+    return filter_active, rmm_received, fr, target, target_session
 
-    ``initial_shepherd_seed_valid`` is invalidated when a new Branch session
-    opens.  Motion validity is deliberately not part of this presentation
-    rule: the retained role history, not a currently fresh direction sample,
-    is what the navy body communicates.
-    """
-    return (robot.role == 'NORMAL'
-            and getattr(robot, 'was_initial_shepherd', False)
-            and getattr(robot, 'initial_shepherd_seed_valid', False)
-            and getattr(robot, 'initial_shepherd_branch_id', None) is not None
-            and getattr(robot, 'initial_shepherd_session_id', None) is not None)
 
-
-def _draw_dmlst_recruitment_annotations(surface, robot, center):
-    """Draw diagnostic-only seed/state rings; these never affect control.
-
-    More than one ring is intentional: seed sources may overlap, while the
-    body color continues to show the current DMLST TreeState.
-    """
-    state = getattr(robot, 'dmlst_recruitment_state', None)
-    state_text = getattr(state, 'value', state)
-    rings = []
-    if getattr(robot, 'dmlst_marker_one_hop_seed', False):
-        rings.append(DMLST_MARKER_ONE_HOP_SEED_COLOR)
-    if getattr(robot, 'dmlst_former_initial_shepherd_seed', False):
-        rings.append(DMLST_FORMER_SHEPHERD_SEED_COLOR)
-    if getattr(robot, 'dmlst_initial_backtracking_shepherd_seed', False):
-        rings.append(DMLST_TERMINAL_SHEPHERD_SEED_COLOR)
-    if state_text == 'CANDIDATE':
-        rings.append(DMLST_CANDIDATE_OUTLINE_COLOR)
-    elif state_text == 'MEMBER':
-        rings.append(DMLST_MEMBER_OUTLINE_COLOR)
-    if getattr(robot, 'dmlst_recovery_complete', False):
-        rings.append(DMLST_COMPLETE_OUTLINE_COLOR)
-    for index, color in enumerate(rings):
-        pygame.draw.circle(surface, color, center, ROBOT_DRAW_RADIUS + 2 + index * 2, width=1)
+def get_robot_body_color(robot, anchor):
+    """Choose exactly one body color using the specified Recovery precedence."""
+    if robot is anchor:
+        return COLORS['leader']
+    if robot.role == 'MARKER':
+        return COLORS['marker']
+    filter_active, rmm_received, fr, target, target_session = _current_recovery_state(robot)
+    tree_session_matches_target = (
+        target and getattr(robot, 'dmlst_active', False)
+        and getattr(robot, 'dmlst_session_id', None) == target_session
+    )
+    if tree_session_matches_target and getattr(robot, 'tree_state', None) in (
+            TreeState.LEAF, TreeState.INTERNAL, TreeState.UNDECIDED):
+        return get_dmlst_robot_color(robot)
+    if target:
+        return DMLST_LEAF_COLOR
+    if fr:
+        return FILTER_AND_RECEIVER_COLOR
+    if filter_active:
+        return RECOVERY_FILTER_COLOR
+    if rmm_received:
+        return RMM_RECEIVER_COLOR
+    return COLORS['shepherd'] if robot.role == 'SHEPHERD' else (220, 225, 230)
 
 
 def draw_dmlst_confirmed_tree(surface, robots, anchor):
@@ -281,75 +279,59 @@ def draw_robots(
             round(robot.position.y),
         )
 
-        # MARKER: 주황색 본체와 외곽 테두리로 표시
+        # Marker의 기존 주황색 3px 본체를 유지하고 outline만 바깥에 둔다.
         if robot.role == "MARKER":
-            pygame.draw.circle(
-                surface,
-                COLORS["marker_border"],
-                center,
-                5,
-                width=2,
-            )
             pygame.draw.circle(
                 surface,
                 COLORS["marker"],
                 center,
                 3,
             )
-            _draw_dmlst_recruitment_annotations(surface, robot, center)
+            pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center, 4,
+                               width=ROBOT_OUTLINE_WIDTH)
             continue
 
-        # NORMAL: 회색 본체와 진한 외곽선으로 표시
+        # Recovery/DMLST/role priority is represented by one body color only.
+        body_color = get_robot_body_color(robot, anchor)
+
+        # NORMAL: 회색 또는 current Recovery/DMLST body color.
         if robot.role == "NORMAL":
             pygame.draw.circle(
                 surface,
-                (25, 45, 90),
-                center,
-                3,
-            )
-            pygame.draw.circle(
-                surface,
-                (get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor)
-                 else (FORMER_INITIAL_SHEPHERD_BODY_COLOR
-                       if _is_current_former_initial_shepherd(robot) else robot_color)),
+                body_color,
                 center,
                 ROBOT_DRAW_RADIUS,
             )
-            _draw_dmlst_recruitment_annotations(surface, robot, center)
+            pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center,
+                               ROBOT_DRAW_RADIUS + ROBOT_OUTLINE_OFFSET,
+                               width=ROBOT_OUTLINE_WIDTH)
             continue
 
         # SHEPHERD: NORMAL과 동일한 바깥 크기로 표시
         if robot.role == "SHEPHERD":
 
-            # NORMAL과 동일한 3픽셀 외곽
             pygame.draw.circle(
                 surface,
-                (25, 45, 90),
-                center,
-                3,
-            )
-
-            # Shepherd 색상으로 내부 표시
-            pygame.draw.circle(
-                surface,
-                get_dmlst_robot_color(robot) if _dmlst_display_participant(robot, anchor) else COLORS["shepherd"],
+                body_color,
                 center,
                 ROBOT_DRAW_RADIUS,
             )
-
-            _draw_dmlst_recruitment_annotations(surface, robot, center)
-
+            pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center,
+                               ROBOT_DRAW_RADIUS + ROBOT_OUTLINE_OFFSET,
+                               width=ROBOT_OUTLINE_WIDTH)
             continue
 
 
         # 그 외 역할의 로봇은 기본 색상으로 표시
         pygame.draw.circle(
             surface,
-            robot_color,
+            body_color,
             center,
             display_radius,
         )
-        _draw_dmlst_recruitment_annotations(surface, robot, center)
+        pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center,
+                           display_radius + ROBOT_OUTLINE_OFFSET,
+                           width=ROBOT_OUTLINE_WIDTH)
 
     # Anchor를 leader 전용 색상으로 표시
     pygame.draw.circle(
@@ -358,16 +340,13 @@ def draw_robots(
         (round(anchor.position.x), round(anchor.position.y)),
         3.0,
     )
-
-    # Junction이 검출된 경우 Anchor 주변에 검출 표시 추가
-    if junction_detected:
-        pygame.draw.circle(
-            surface,
-            COLORS["detected"],
-            (round(anchor.position.x), round(anchor.position.y)),
-            6.0,
-            width=2,
-        )
+    pygame.draw.circle(
+        surface,
+        ROBOT_OUTLINE_COLOR,
+        (round(anchor.position.x), round(anchor.position.y)),
+        4.0,
+        width=ROBOT_OUTLINE_WIDTH,
+    )
 
     # Anchor가 이동 중이면 현재 velocity 방향을 선으로 표시
     if anchor.velocity.length_squared() > environment.EPSILON:

@@ -34,8 +34,17 @@ def _finite(value):
 
 
 def _participants(robots, session_id, branch_id, root_id, anchor_id):
-    participants = tuple(robot for robot in robots
-                         if _is_participant(robot, session_id, branch_id, root_id, anchor_id))
+    participants = tuple(
+        robot for robot in robots
+        if (_is_participant(robot, session_id, branch_id, root_id, anchor_id)
+            # Legacy DMLST has no conditional-recruitment session.  In the
+            # Seed Filter route, only the immutable target set may enter the
+            # Tree; a Filter-only Robot cannot become a connection relay.
+            and (getattr(robot, 'conditional_recruitment_session_id', None) != session_id
+                 or robot.robot_id == root_id
+                 or (getattr(robot, 'recovery_target_member', False)
+                     and getattr(robot, 'recovery_target_session_id', None) == session_id)))
+    )
     if sum(robot.robot_id == root_id for robot in participants) != 1:
         raise ValueError('active root MARKER is required')
     return participants
@@ -136,6 +145,22 @@ def _update_tree_state(robot, messages):
 
 def _motion_decision(robot, path_valid, unresolved, navigation_command):
     blocked = bool(getattr(robot, 'dmlst_handover_motion_blocked', False))
+    # Filter Recovery sessions add constraints without relaxing any existing
+    # Tree/Hop/Child/Parent/Handover gate below.  A Filter-recruited mobile
+    # member must be an immutable Recovery target and retain its direct RMM receipt
+    # for this exact DMLST Recovery session; legacy DMLST sessions have no
+    # conditional-recruitment session and preserve their existing behaviour.
+    if getattr(robot, 'recovery_boundary_hold', False):
+        return DynamicMotionDecision(False, (0.0, 0.0), 'RECOVERY_BOUNDARY_HOLD')
+    filter_recovery_session = getattr(robot, 'conditional_recruitment_session_id', None)
+    if filter_recovery_session == getattr(robot, 'dmlst_session_id', None):
+        if not (getattr(robot, 'recovery_target_member', False)
+                and getattr(robot, 'recovery_target_session_id', None) == filter_recovery_session):
+            return DynamicMotionDecision(False, (0.0, 0.0), 'NOT_RECOVERY_TARGET')
+        if not (getattr(robot, 'recovery_marked', False)
+                and getattr(robot, 'recovery_marking_session_id', None)
+                == filter_recovery_session):
+            return DynamicMotionDecision(False, (0.0, 0.0), 'RMM_SESSION_NOT_RECEIVED')
     leaf = (not getattr(robot, 'dmlst_recovery_complete', False)
             and robot.tree_state == TreeState.LEAF and robot.recovery_hop_valid is True
             and robot.dmlst_children_count == 0 and not unresolved
@@ -203,10 +228,22 @@ def run_dynamic_dmlst_round(
                 robot, neighbors[robot.robot_id])
 
     # 2. Fresh BFS: no valid fresh lower path means invalid now, not an old Hop.
+    # Retain a diagnostic reason only; it is never used to relax the safety
+    # gate or to synthesize a parent.
+    invalid_hop_reasons = {}
     for robot in participants:
         robot.recovery_hop, robot.recovery_hop_valid = _dynamic_hop(robot, neighbors[robot.robot_id], root_id)
         if robot.robot_id != root_id and not robot.recovery_hop_valid:
             robot.dmlst_parent_valid = False
+            fresh_lower = any(
+                _root_path_neighbor(message, root_id)
+                and _valid_parent_hop(message.recovery_hop, True)
+                for message in neighbors[robot.robot_id]
+            )
+            invalid_hop_reasons[robot.robot_id] = (
+                'NO_FRESH_LOWER_HOP_NEIGHBOR' if not fresh_lower
+                else 'LOWER_HOP_REJECTED_BY_DYNAMIC_RULE'
+            )
 
     # 3. Algorithm-1 count includes selected and UNDECIDED higher-Hop neighbors.
     for robot in participants:
@@ -267,6 +304,8 @@ def run_dynamic_dmlst_round(
         'motion_decisions': decisions,
         'leaf_count': sum(decision.allowed for decision in decisions.values()),
         'invalid_hop_count': sum(not robot.recovery_hop_valid for robot in participants),
+        'invalid_hop_ids': tuple(sorted(invalid_hop_reasons)),
+        'invalid_hop_reasons': invalid_hop_reasons,
         # This is the Root's own one-hop inbox, not a global participant list.
         'root_direct_messages': neighbors[root_id],
     }

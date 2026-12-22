@@ -54,6 +54,32 @@ class BacktrackingPhase(str, Enum):
     DMLST_INITIALIZATION = "DMLST_INITIALIZATION"
     DMLST_RECOVERY = "DMLST_RECOVERY"
 
+    # 선택적 Recovery Filter 경로의 세부 단계다. 기존 상태/모드/Tree FSM은
+    # 변경하지 않으며, 기능 flag가 꺼진 기본 실행에서는 사용되지 않는다.
+    RECOVERY_MARKING = "RECOVERY_MARKING"
+    RECOVERY_START = "RECOVERY_START"
+    BOUNDARY_NAVIGATION = "BOUNDARY_NAVIGATION"
+    RECOVERY_FINALIZATION = "RECOVERY_FINALIZATION"
+
+
+# Recovery recruitment/navigation are orthogonal to RobotState and TreeState.
+# They intentionally describe only the optional Recovery Filter lifecycle.
+class RecruitmentPhase(str, Enum):
+    INACTIVE = "INACTIVE"
+    SEED = "SEED"
+    BEFORE_FILTER = "BEFORE_FILTER"
+    INSIDE_FILTER = "INSIDE_FILTER"
+    OUTSIDE_FILTER = "OUTSIDE_FILTER"
+    RECRUITED = "RECRUITED"
+
+
+class RecoveryNavigationPhase(str, Enum):
+    INACTIVE = "INACTIVE"
+    MID_ANGLE = "MID_ANGLE"
+    BOUNDARY_HOLD = "BOUNDARY_HOLD"
+    BOUNDARY_NAVIGATION = "BOUNDARY_NAVIGATION"
+    JUNCTION_APPROACH = "JUNCTION_APPROACH"
+
 
 # [UNVERIFIED] 향후 DMLST Tree 상태로, RobotState와 독립적으로 관리한다.
 # NORMAL과 SHEPHERD는 INTERNAL 또는 LEAF가 될 수 있고 Anchor는 참여하지 않는다.

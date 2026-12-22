@@ -505,6 +505,49 @@ HEADING_ALIGN_TOLERANCE_DEG = 2.0
 # Mid-angle 물리 적분을 실행한다. UNVERIFIED_SCOPE에서는 Recovery로 전환하지 않는다.
 ENABLE_DMLST_BACKTRACKING = True
 
+# Recovery Filter는 기존 DMLST 복귀 경로와 분리된 선택 기능이다. 기본값을
+# 비활성으로 두어 비교 실험 시 기존 알고리즘의 동작을 그대로 재현한다.
+ENABLE_RECOVERY_FILTER = True
+# Filter가 recovery 후보를 유지하기 위해 요구하는 최소 신뢰도와 유지 시간(초).
+RECOVERY_FILTER_MIN_CONFIDENCE = 0.55
+RECOVERY_FILTER_STABLE_TIME = 0.5
+# Marker-rooted Filter Formation에 허용하는 최대 통신 Hop 수.
+# Final design starts with a one-hop Filter; larger values remain experiments.
+RECOVERY_FILTER_MAX_HOPS = 1
+# Marker-local Filter Formation FSM.  These values govern only the
+# post-Marker-detection Formation attempt, never Branch exploration.
+RECOVERY_FILTER_FORMATION_TIMEOUT = 5.0
+RECOVERY_FILTER_STABLE_ROUNDS = 3
+RECOVERY_FILTER_FORMATION_MAX_RETRIES = 3
+# Recovery-target/recruitment state is session-scoped.  Algorithms consuming
+# these values are intentionally added in later steps.
+RECOVERY_RECRUITMENT_MAX_HOPS = 8
+RECOVERY_JUNCTION_ARRIVAL_RADIUS_FACTOR = 2.2
+# Anchor가 Recovery Marking Message(RMM)를 직접 송신하는 최소 주기(초).
+RECOVERY_MARKING_BROADCAST_INTERVAL = 0.1
+# Recovery Start Message(RSM)의 직접 재전송 간격과 최대 송신 횟수.
+RECOVERY_START_BROADCAST_INTERVAL = 0.1
+RECOVERY_START_MAX_RETRANSMISSIONS = 3
+# 범위 전체를 증명하지 못한 Filter 모집 집합에 대해 Tree 유효성만으로
+# Recovery 이동을 실험적으로 허용할지 여부. 기본값은 안전하게 비활성이다.
+ENABLE_UNVERIFIED_FILTER_RECOVERY_EXPERIMENT = True
+
+# RMM(Recovery Motion Model)은 Filter가 통과시킨 recovery 이동 후보에 적용할
+# 로컬 이동 모델 설정이다. 아직 기존 실행 경로에는 연결하지 않는다.
+RMM_MAX_SPEED = FOLLOWING_MAX_SPEED
+RMM_HEADING_TOLERANCE_DEG = HEADING_ALIGN_TOLERANCE_DEG
+
+# Conditional Recruitment는 Recovery Filter/RMM의 유효한 로컬 증거가 있을 때만
+# 모집을 허용하는 후속 정책의 보수적 기준이다.
+CONDITIONAL_RECRUITMENT_MIN_CONFIDENCE = 0.55
+CONDITIONAL_RECRUITMENT_STABLE_TIME = 0.5
+
+# Boundary Navigation은 Recovery 중 경계 추종을 선택적으로 적용하는 기능이다.
+# 기본 비활성으로 기존 Exploration, Shepherding, DMLST 이동 경로를 보존한다.
+ENABLE_RECOVERY_BOUNDARY_NAVIGATION = True
+RECOVERY_BOUNDARY_NAVIGATION_CLEARANCE_FACTOR = 1.0
+RECOVERY_BOUNDARY_NAVIGATION_MAX_TURN_RATE_DEG = ANCHOR_MAX_TURN_RATE_DEG
+
 # Recovery에 실제 참여 중인 NORMAL/SHEPHERD의 RGB 렌더링 색상이며
 # RobotState를 변경하는 용도로 사용하지 않는다.
 DMLST_ROBOT_COLOR = (147, 51, 234)

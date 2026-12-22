@@ -12,12 +12,130 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from .communication import RecoveryMessageType, is_recovery_broadcast_message_valid
+from .robot_fsm import RecoveryNavigationPhase
+
 
 @dataclass(frozen=True)
 class LocalRecoveryCompletion:
     complete: bool
     relay_required: bool
     reason: str
+    marker_goal_reached: bool = False
+    junction_return_complete: bool = False
+
+
+@dataclass(frozen=True)
+class JunctionReturnProgress:
+    """Explicitly incomplete distributed-return status.
+
+    These inputs intentionally remain external requirements: this module does
+    not invent a Junction crossing detector, a global termination protocol, a
+    Filter release rule, or a safe Tree departure policy.
+    """
+
+    complete: bool
+    state: str
+    missing_requirements: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LocalJunctionArrival:
+    arrived: bool
+    reason: str
+    jam_sender_id: int | None = None
+
+
+@dataclass
+class RecoveryCompletionLedger:
+    """Session-scoped, monotonic target-arrival aggregate.
+
+    The target set is frozen at recruitment finalization.  Reports are keyed
+    by sender ID, so retransmission and a Parent handover cannot increment a
+    count twice.  This is transport-neutral: a tree implementation may copy
+    or merge the ledger while changing Parent without consulting world state.
+    """
+
+    session_id: int
+    target_ids: frozenset[int]
+    arrived_ids: set[int]
+
+    def __init__(self, session_id, target_ids, arrived_ids=()):
+        if type(session_id) is not int or session_id < 0:
+            raise ValueError('invalid recovery session')
+        frozen = frozenset(target_ids)
+        if any(type(robot_id) is not int or robot_id < 0 for robot_id in frozen):
+            raise ValueError('invalid target ID')
+        arrived = set(arrived_ids)
+        if not arrived <= frozen:
+            raise ValueError('arrival report outside frozen target set')
+        self.session_id = session_id
+        self.target_ids = frozen
+        self.arrived_ids = arrived
+
+    def record(self, robot_id, *, session_id, junction_arrived):
+        if session_id != self.session_id or type(junction_arrived) is not bool:
+            return False
+        if robot_id not in self.target_ids or not junction_arrived or robot_id in self.arrived_ids:
+            return False
+        self.arrived_ids.add(robot_id)
+        return True
+
+    def merge_after_handover(self, other):
+        if not isinstance(other, RecoveryCompletionLedger):
+            raise TypeError('completion ledger required')
+        if other.session_id != self.session_id or other.target_ids != self.target_ids:
+            raise ValueError('incompatible completion ledger')
+        before = len(self.arrived_ids)
+        self.arrived_ids.update(other.arrived_ids)
+        return len(self.arrived_ids) != before
+
+    @property
+    def complete(self):
+        return bool(self.target_ids) and self.arrived_ids == set(self.target_ids)
+
+    def completion_verified(self, *, participant_scope_verified):
+        """Gate terminal use of the aggregate; never grants DFS transition."""
+        if type(participant_scope_verified) is not bool:
+            raise TypeError('participant scope verification must be bool')
+        return participant_scope_verified and self.complete
+
+
+def evaluate_local_junction_arrival(
+        robot, jam_messages, *, current_time, timeout, anchor_id, marker_id,
+        branch_id, filter_epoch, exploration_session_id, recovery_session_id,
+        anchor_relative_distance):
+    """Confirm local Junction arrival from a direct, matching JAM plus range.
+
+    A Marker/boundary fact is intentionally ignored.  A non-target may hear
+    JAM but is never admitted to the completion aggregate.
+    """
+    # Losing direct Anchor sensing is a normal in-progress condition, not an
+    # exception (callers represent it as ``inf``).
+    if anchor_relative_distance == float('inf'):
+        return LocalJunctionArrival(False, 'ANCHOR_NOT_DIRECTLY_OBSERVED')
+    if (not _finite(anchor_relative_distance) or anchor_relative_distance < 0):
+        raise ValueError('invalid Anchor-relative distance')
+    if not (getattr(robot, 'recovery_target_member', False)
+            and getattr(robot, 'recovery_target_session_id', None) == recovery_session_id):
+        return LocalJunctionArrival(False, 'NOT_FROZEN_RECOVERY_TARGET')
+    for jam in tuple(jam_messages):
+        if (getattr(jam, 'message_type', None) is not RecoveryMessageType.JAM
+                or not is_recovery_broadcast_message_valid(
+                    jam, current_time, timeout, anchor_id=anchor_id, marker_id=marker_id,
+                    branch_id=branch_id, filter_epoch=filter_epoch,
+                    exploration_session_id=exploration_session_id,
+                    recovery_session_id=recovery_session_id)):
+            continue
+        if anchor_relative_distance > jam.junction_arrival_radius:
+            return LocalJunctionArrival(False, 'OUTSIDE_JAM_ARRIVAL_RADIUS', jam.sender_id)
+        robot.dmlst_junction_return_complete = True
+        robot.recovery_junction_return_complete = True
+        robot.dmlst_recovery_complete = True
+        robot.dmlst_completion_reason = 'JUNCTION_ARRIVED'
+        robot.recovery_navigation_phase = RecoveryNavigationPhase.JUNCTION_APPROACH
+        return LocalJunctionArrival(True, 'JAM_AND_ANCHOR_RADIUS_CONFIRMED', jam.sender_id)
+    return LocalJunctionArrival(False, 'NO_VALID_DIRECT_JAM')
 
 
 def _finite(*values):
@@ -27,7 +145,7 @@ def _finite(*values):
 
 def evaluate_local_marker_completion(
         robot, *, direct_root_marker_visible, direct_root_marker_distance,
-        goal_radius, root_path_valid):
+        goal_radius, root_path_valid, mark_recovery_complete=False):
     """Approve only a dependency-free LEAF inside a directly observed goal area.
 
     Inputs are local sensing/connection facts.  The caller must not derive the
@@ -35,12 +153,15 @@ def evaluate_local_marker_completion(
     it neither releases the Parent nor claims Junction/Branch completion.
     """
     if getattr(robot, 'dmlst_recovery_complete', False):
-        return LocalRecoveryCompletion(True, True, 'COMPLETE_RELAY')
+        return LocalRecoveryCompletion(True, True, 'COMPLETE_RELAY', True,
+                                       getattr(robot, 'dmlst_junction_return_complete', False))
     if (type(direct_root_marker_visible) is not bool or type(root_path_valid) is not bool
-            or not _finite(direct_root_marker_distance, goal_radius) or goal_radius <= 0):
+            or type(mark_recovery_complete) is not bool or not _finite(goal_radius) or goal_radius <= 0):
         raise ValueError('invalid local recovery-completion inputs')
     if not direct_root_marker_visible:
         return LocalRecoveryCompletion(False, False, 'MARKER_NOT_DIRECTLY_OBSERVED')
+    if not _finite(direct_root_marker_distance):
+        raise ValueError('invalid visible Marker distance')
     if direct_root_marker_distance > goal_radius:
         return LocalRecoveryCompletion(False, False, 'OUTSIDE_MARKER_GOAL_AREA')
     if not root_path_valid:
@@ -59,9 +180,36 @@ def evaluate_local_marker_completion(
         return LocalRecoveryCompletion(False, False, 'HANDOVER_ACTIVE')
     if not getattr(robot, 'dmlst_parent_valid', False):
         return LocalRecoveryCompletion(False, False, 'PARENT_CONNECTION_INVALID')
+    robot.dmlst_marker_goal_reached = True
+    if not mark_recovery_complete:
+        robot.dmlst_completion_reason = 'MARKER_GOAL_REACHED_JUNCTION_RETURN_UNVERIFIED'
+        return LocalRecoveryCompletion(False, True, robot.dmlst_completion_reason, True,
+                                       getattr(robot, 'dmlst_junction_return_complete', False))
+    # Legacy callers may explicitly request the old relay completion semantics,
+    # but the Recovery default reserves completion for Junction JAM arrival.
     robot.dmlst_recovery_complete = True
     robot.dmlst_completion_reason = 'MARKER_GOAL_REACHED_RELAY_RETAINED'
-    return LocalRecoveryCompletion(True, True, robot.dmlst_completion_reason)
+    return LocalRecoveryCompletion(True, True, robot.dmlst_completion_reason, True,
+                                   getattr(robot, 'dmlst_junction_return_complete', False))
+
+
+def junction_return_progress(*, junction_passage_verified=False,
+                             distributed_completion_verified=False,
+                             filter_release_verified=False,
+                             safe_tree_exit_verified=False):
+    """Report, but never infer, the requirements for DFS completion handoff."""
+    values = {
+        'JUNCTION_PASSAGE': junction_passage_verified,
+        'DISTRIBUTED_COMPLETION': distributed_completion_verified,
+        'FILTER_RELEASE': filter_release_verified,
+        'SAFE_TREE_EXIT': safe_tree_exit_verified,
+    }
+    if any(type(value) is not bool for value in values.values()):
+        raise TypeError('Junction return requirements must be bool')
+    missing = tuple(name for name, verified in values.items() if not verified)
+    return JunctionReturnProgress(not missing,
+                                  'VERIFIED' if not missing else 'UNVERIFIED_REQUIREMENTS',
+                                  missing)
 
 
 def marker_completion_progress(*, participant_scope_verified, direct_messages):

@@ -44,6 +44,8 @@ from .robot_fsm import (
     RecruitmentInformation,
     check_state_transition,
     TreeState,
+    RecruitmentPhase,
+    RecoveryNavigationPhase,
 )
 
 from .communication import (
@@ -2219,6 +2221,102 @@ class Robot:
         self.recovery_hop = float("inf")
         self.recovery_hop_valid = False
 
+        # Recovery Filter/Conditional Recruitment의 Hop은 DMLST Tree의
+        # recovery_hop과 독립적으로 관리한다. 이 상태들은 RobotState 또는
+        # TreeState를 대체하지 않으며, 아직 이동/모집 제어에는 사용하지 않는다.
+        self.recovery_filter_hop = float("inf")
+        self.recovery_filter_hop_valid = False
+        self.recovery_recruitment_hop = float("inf")
+        self.recovery_recruitment_hop_valid = False
+
+        # Recovery Filter와 RMM(Recovery Motion Model)은 현재 세션에만 귀속되는
+        # 로컬 증거다. role_frozen과 분리된 locked 상태는 후속 제어가 Filter
+        # Robot의 물리 이동을 제한할 때 사용하며, 여기서는 이동을 변경하지 않는다.
+        self.recovery_filter_active = False
+        self.recovery_filter_session_id = None
+        self.recovery_filter_branch_id = None
+        self.recovery_filter_epoch = None
+        self.recovery_filter_root_marker_id = None
+        self.recovery_filter_reason = "NOT_EVALUATED"
+        self.recovery_filter_confidence = 0.0
+        # Recovery Start can freeze the current communication membership for
+        # recruitment without imposing the separate physical motion lock.
+        self.recovery_filter_membership_finalized = False
+        self.recovery_filter_finalized_session_id = None
+        self.recovery_filter_locked = False
+        # Filter Formation completion is independent from DMLST/Boundary
+        # holds.  Once the Branch-local Filter cohort is stable it remains a
+        # physical landmark until a same-session FR is Tree-ready or the
+        # session is reset.
+        self.recovery_filter_formation_hold = False
+        self.recovery_filter_formation_complete = False
+        # Formation is a separate, attempt-scoped protocol.  These values are
+        # intentionally not inferred from DMLST state or from a global robot
+        # inventory: each robot advances them only from locally delivered
+        # packets and from its own physics observation.
+        self.recovery_filter_formation_attempt_id = 0
+        self.recovery_filter_formation_phase = 0
+        self.recovery_filter_formation_stable_rounds = 0
+        self.recovery_filter_formation_ready = False
+        self.recovery_filter_hold_ready = False
+        self.recovery_filter_release_ack = False
+        self.recovery_filter_formation_session_id = None
+        self.recovery_filter_hold_position = None
+        self.recovery_filter_hold_physics_observed = False
+        self.recovery_rmm_active = False
+        self.recovery_rmm_session_id = None
+        self.recovery_rmm_heading_deg = None
+        self.recovery_rmm_confidence = 0.0
+        self.recovery_rmm_last_update_timestamp = None
+
+        # Recovery Marking, Conditional Recruitment, Boundary Navigation 및
+        # Junction 복귀 완료는 Tree/role과 독립적인 Robot-local lifecycle 상태다.
+        self.recovery_marking_active = False
+        self.recovery_marking_session_id = None
+        self.recovery_marked = False
+        self.recovery_marking_reason = "NOT_MARKED"
+        # Recovery Filter final-design state.  These do not replace the
+        # existing recovery_marked/recovery_filter_active facts.
+        self.recovery_recruitment_seed = False
+        # Dead-end 직후 기존 분산 Backtracking의 INITIAL_RECRUITMENT로
+        # 선정된 Shepherd만 갖는 물리 정지 latch다. Filter/RMM 수신 사실과
+        # 별개이며, 같은 Recovery session의 DMLST runtime이 준비될 때까지
+        # SPH/Following 적분을 차단한다.
+        self.recovery_initial_shepherd_hold = False
+        self.recovery_initial_shepherd_session_id = None
+        self.recovery_initial_shepherd_hold_position = None
+        self.recovery_initial_backtracking_shepherd_seed = False
+        self.recovery_filter_and_receiver = False
+        self.recovery_recruitment_phase = RecruitmentPhase.INACTIVE
+        self.recovery_recruitment_session_id = None
+        # Recruitment-start control is relayed independently from RMM/RSM.
+        self.recovery_recruitment_start_received = False
+        self.recovery_recruitment_start_session_id = None
+        self.recovery_recruitment_start_sequence = None
+        self.recovery_target_member = False
+        self.recovery_target_session_id = None
+        self.recovery_boundary_hold = False
+        self.recovery_navigation_phase = RecoveryNavigationPhase.INACTIVE
+        # RSM은 Root Marker가 직접 검증한 뒤에만 이 로컬 상태를 갱신한다.
+        # NORMAL/다른 Marker는 RSM 수신만으로 Recovery Tree에 참여하지 않는다.
+        self.recovery_start_received = False
+        self.recovery_start_session_id = None
+        self.recovery_start_sequence = None
+        self.conditional_recruitment_active = False
+        self.conditional_recruitment_session_id = None
+        self.conditional_recruitment_eligible = False
+        self.conditional_recruitment_reason = "NOT_EVALUATED"
+        self.recovery_boundary_active = False
+        self.recovery_boundary_detected = False
+        self.recovery_boundary_navigation_active = False
+        self.recovery_boundary_session_id = None
+        self.recovery_boundary_reason = "NOT_EVALUATED"
+        self.recovery_boundary_direction_local = None
+        self.recovery_boundary_direction_valid = False
+        self.recovery_boundary_release_requested = False
+        self.recovery_junction_return_complete = False
+        self.recovery_junction_return_reason = "NOT_COMPLETE"
+
         # Tree Parent는 기존 Following parent_id 및 hop_parent_id와 별개다.
         self.dmlst_parent_id = None
         self.dmlst_pending_parent_id = None
@@ -2235,6 +2333,15 @@ class Robot:
         self.dmlst_stationary = False
         self.dmlst_recovery_complete = False
         self.dmlst_completion_reason = "NOT_COMPLETE"
+        # Marker vicinity and verified Junction return are independent facts.
+        self.dmlst_marker_goal_reached = False
+        self.dmlst_junction_return_complete = False
+        self.dmlst_junction_return_reason = "NOT_VERIFIED"
+        # Fixed-size Recovery-status broadcast bookkeeping.  Reports are
+        # session-scoped and survive a dynamic Parent change.
+        self.recovery_status_session_id = None
+        self.recovery_status_sequence = 0
+        self.recovery_status_received_ids = set()
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local = pygame.Vector2()
 
@@ -2477,7 +2584,12 @@ class Robot:
             return
 
         preserve_recruitment = (self.dmlst_recruitment_session_id == session_id)
-        self.reset_dmlst_recovery(preserve_recruitment=preserve_recruitment)
+        # 현재 세션의 Filter/RMM 로컬 증거는 Tree 초기화와 독립적이다. 같은
+        # session을 다시 초기화할 때만 보존하고, 다른 session의 정보는 reset한다.
+        self.reset_dmlst_recovery(
+            preserve_recruitment=preserve_recruitment,
+            preserve_recovery_session_id=session_id,
+        )
         self.dmlst_session_id = session_id
         self.dmlst_branch_id = branch_id
         self.dmlst_root_id = root_id
@@ -2488,8 +2600,113 @@ class Robot:
             self.recovery_hop = 0
             self.recovery_hop_valid = True
 
+    def reset_recovery_session(self, *, preserve_session_id=None):
+        """Reset Recovery Filter lifecycle independently from the DMLST Tree.
+
+        Passing a session ID preserves only facts explicitly stamped with that
+        same Recovery session.  A different/new session clears all old RMM,
+        Filter, recruitment, target, boundary, and navigation facts.
+        """
+        preserve_marking = self.recovery_marking_session_id == preserve_session_id
+        preserve_filter = self.recovery_filter_session_id == preserve_session_id
+        preserve_rmm = self.recovery_rmm_session_id == preserve_session_id
+        preserve_recruitment = (
+            self.conditional_recruitment_session_id == preserve_session_id
+            or self.recovery_recruitment_session_id == preserve_session_id
+            or self.recovery_target_session_id == preserve_session_id
+        )
+        preserve_initial_shepherd = (
+            self.recovery_initial_shepherd_session_id == preserve_session_id
+        )
+        preserve_boundary = self.recovery_boundary_session_id == preserve_session_id
+        if preserve_session_id is None:
+            preserve_marking = preserve_filter = preserve_rmm = False
+            preserve_recruitment = preserve_boundary = False
+            preserve_initial_shepherd = False
+
+        if not preserve_marking:
+            self.recovery_marking_active = False
+            self.recovery_marking_session_id = None
+            self.recovery_marked = False
+            self.recovery_marking_reason = "NOT_MARKED"
+            self.recovery_start_received = False
+            self.recovery_start_session_id = None
+            self.recovery_start_sequence = None
+        if not preserve_filter:
+            self.recovery_filter_hop = float("inf")
+            self.recovery_filter_hop_valid = False
+            self.recovery_filter_active = False
+            self.recovery_filter_session_id = None
+            self.recovery_filter_branch_id = None
+            self.recovery_filter_epoch = None
+            self.recovery_filter_root_marker_id = None
+            self.recovery_filter_reason = "NOT_EVALUATED"
+            self.recovery_filter_confidence = 0.0
+            self.recovery_filter_membership_finalized = False
+            self.recovery_filter_finalized_session_id = None
+            self.recovery_filter_locked = False
+            self.recovery_filter_formation_hold = False
+            self.recovery_filter_formation_complete = False
+            self.recovery_filter_formation_attempt_id = 0
+            self.recovery_filter_formation_phase = 0
+            self.recovery_filter_formation_stable_rounds = 0
+            self.recovery_filter_formation_ready = False
+            self.recovery_filter_hold_ready = False
+            self.recovery_filter_release_ack = False
+            self.recovery_filter_formation_session_id = None
+            self.recovery_filter_hold_position = None
+            self.recovery_filter_hold_physics_observed = False
+        if not preserve_rmm:
+            self.recovery_rmm_active = False
+            self.recovery_rmm_session_id = None
+            self.recovery_rmm_heading_deg = None
+            self.recovery_rmm_confidence = 0.0
+            self.recovery_rmm_last_update_timestamp = None
+        if not preserve_recruitment:
+            self.recovery_recruitment_hop = float("inf")
+            self.recovery_recruitment_hop_valid = False
+            self.conditional_recruitment_active = False
+            self.conditional_recruitment_session_id = None
+            self.conditional_recruitment_eligible = False
+            self.conditional_recruitment_reason = "NOT_EVALUATED"
+            self.recovery_recruitment_seed = False
+            self.recovery_filter_and_receiver = False
+            self.recovery_recruitment_phase = RecruitmentPhase.INACTIVE
+            self.recovery_recruitment_session_id = None
+            self.recovery_recruitment_start_received = False
+            self.recovery_recruitment_start_session_id = None
+            self.recovery_recruitment_start_sequence = None
+            self.recovery_target_member = False
+            self.recovery_target_session_id = None
+            self.recovery_boundary_hold = False
+            self.recovery_navigation_phase = RecoveryNavigationPhase.INACTIVE
+        if not preserve_initial_shepherd:
+            self.recovery_initial_shepherd_hold = False
+            self.recovery_initial_shepherd_session_id = None
+            self.recovery_initial_shepherd_hold_position = None
+            self.recovery_initial_backtracking_shepherd_seed = False
+        if not preserve_boundary:
+            self.recovery_boundary_active = False
+            self.recovery_boundary_detected = False
+            self.recovery_boundary_navigation_active = False
+            self.recovery_boundary_session_id = None
+            self.recovery_boundary_reason = "NOT_EVALUATED"
+            self.recovery_boundary_direction_local = None
+            self.recovery_boundary_direction_valid = False
+            self.recovery_boundary_release_requested = False
+        self.recovery_junction_return_complete = False
+        self.recovery_junction_return_reason = "NOT_COMPLETE"
+        self.recovery_status_session_id = None
+        self.recovery_status_sequence = 0
+        self.recovery_status_received_ids.clear()
+
     # [UNVERIFIED] 기존 역할, 물리 상태, 탐색 소속과 Anchor 기반 상태는 유지한다.
-    def reset_dmlst_recovery(self, *, preserve_recruitment=False):
+    def reset_dmlst_recovery(
+        self,
+        *,
+        preserve_recruitment=False,
+        preserve_recovery_session_id=None,
+    ):
         self.dmlst_active = False
         self.dmlst_session_id = None
         self.dmlst_branch_id = None
@@ -2508,11 +2725,20 @@ class Robot:
         self.dmlst_stationary = False
         self.dmlst_recovery_complete = False
         self.dmlst_completion_reason = "NOT_COMPLETE"
+        self.dmlst_marker_goal_reached = False
+        self.dmlst_junction_return_complete = False
+        self.dmlst_junction_return_reason = "NOT_VERIFIED"
+        self.recovery_status_session_id = None
+        self.recovery_status_sequence = 0
+        self.recovery_status_received_ids.clear()
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local.update(0, 0)
         self.dmlst_marker_one_hop_seed = False
         self.dmlst_former_initial_shepherd_seed = False
         self.dmlst_initial_backtracking_shepherd_seed = False
+        self.reset_recovery_session(
+            preserve_session_id=preserve_recovery_session_id,
+        )
         if not preserve_recruitment:
             self.dmlst_terminal_seed_branch_id = None
             self.dmlst_terminal_seed_exploration_session_id = None
