@@ -478,6 +478,11 @@ _DMLST_PHASE_TO_CODE = {
     BacktrackingPhase.DMLST_RECRUITMENT: 7,
     BacktrackingPhase.DMLST_INITIALIZATION: 8,
     BacktrackingPhase.DMLST_RECOVERY: 9,
+    # Keep existing phase codes stable for compatible fixed-size messages.
+    BacktrackingPhase.RECOVERY_MARKING: 10,
+    BacktrackingPhase.RECOVERY_START: 11,
+    BacktrackingPhase.BOUNDARY_NAVIGATION: 12,
+    BacktrackingPhase.RECOVERY_FINALIZATION: 13,
 }
 _DMLST_TREE_TO_CODE = {
     TreeState.INACTIVE: 0,
@@ -1086,6 +1091,320 @@ def relay_dmlst_recruitment_broadcast_round(
                 continue
             if store is not None:
                 store[message.sender_id] = message
+            received.append(message)
+        deliveries[receiver.robot_id] = tuple(received)
+    return deliveries
+
+
+# =========================================================
+# Recovery Filter/Marking fixed-size broadcast
+# =========================================================
+
+class RecoveryMessageType(IntEnum):
+    """Robot-local Recovery lifecycle messages; never contain a robot list."""
+
+    FILTER_FORMATION = 1
+    RECOVERY_MARKING = 2
+    RECOVERY_START = 3
+    RECOVERY_RECRUITMENT = 4
+    RECOVERY_STATE = 5
+    # Recovery-filter extension packets.  Values 1--5 are kept stable for
+    # previously recorded experiments.
+    SEED_DESIGNATION = 6
+    RECRUITMENT_START_CONTROL = 7
+    RECRUITMENT_PHASE = 8
+    TARGET_MEMBERSHIP = 9
+    BOUNDARY_STATE = 10
+    JAM = 11
+    RECOVERY_STATUS = 12
+    RECOVERY_START_ACK = 13
+
+
+class RecoveryRecruitmentPhaseCode(IntEnum):
+    """Wire codes for a robot's local recruitment phase."""
+
+    INACTIVE = 0
+    SEED = 1
+    BEFORE_FILTER = 2
+    INSIDE_FILTER = 3
+    OUTSIDE_FILTER = 4
+    RECRUITED = 5
+
+
+class RecoveryStatusCode(IntEnum):
+    """Wire codes for local Recovery progress, not a global completion vote."""
+
+    UNKNOWN = 0
+    IN_PROGRESS = 1
+    MARKER_REACHED = 2
+    JUNCTION_ARRIVED = 3
+    COMPLETE = 4
+
+
+@dataclass(frozen=True)
+class RecoveryBroadcastMessage:
+    """Fixed-size Recovery signal.
+
+    ``RECOVERY_MARKING`` (RMM) and ``RECOVERY_START`` are Anchor-originated
+    control messages.  ``rmm_received`` in a ``RECOVERY_STATE`` message is
+    merely a receiver's local receipt report; it is deliberately not an RMM
+    relay.
+    """
+
+    sender_id: int
+    anchor_id: int
+    marker_id: int
+    branch_id: str
+    exploration_session_id: int
+    recovery_session_id: int
+    filter_epoch: int
+    sequence: int
+    timestamp: float
+    message_type: RecoveryMessageType
+    filter_hop: int | None
+    recruitment_hop: int | None
+    recovery_hop: int | None
+    rmm_received: bool
+    # ``origin_sender_id`` makes a relayed Recruitment-start control distinct
+    # from an RMM/RSM.  It denotes the originating Anchor, while ``sender_id``
+    # is the current one-hop transmitter.  No robot list is carried.
+    origin_sender_id: int | None = None
+    recruitment_phase: RecoveryRecruitmentPhaseCode = RecoveryRecruitmentPhaseCode.INACTIVE
+    target_member: bool = False
+    boundary_active: bool = False
+    recovery_status: RecoveryStatusCode = RecoveryStatusCode.UNKNOWN
+    junction_arrival_radius: float = 0.0
+
+
+# sender/anchor/marker/exploration/recovery/epoch/sequence: 7 uint32,
+# branch: 16 bytes, timestamp: float64, type/rmm-received: 2 uint8, and three
+# optional hops: 3 uint32, optional origin sender: uint32, and four uint8
+# local-state codes. Total 74 bytes, fixed independently of swarm size.
+_RECOVERY_BROADCAST_FORMAT = '!IIIIIIId16sBIIIBIBBBBf'
+RECOVERY_BROADCAST_SIZE = struct.calcsize(_RECOVERY_BROADCAST_FORMAT)
+_RECOVERY_MESSAGE_TYPE_CODES = {item.value for item in RecoveryMessageType}
+_RECOVERY_RECRUITMENT_PHASE_CODES = {item.value for item in RecoveryRecruitmentPhaseCode}
+_RECOVERY_STATUS_CODES = {item.value for item in RecoveryStatusCode}
+
+
+def _recovery_optional_hop(value, name):
+    if value is None:
+        return _DMLST_NONE
+    return _dmlst_uint(value, name)
+
+
+def _decode_recovery_optional_hop(value, name):
+    if value == _DMLST_NONE:
+        return None
+    return _dmlst_uint(value, name)
+
+
+def _validate_recovery_broadcast_message(message):
+    if not isinstance(message, RecoveryBroadcastMessage):
+        raise ValueError('invalid Recovery broadcast message type')
+    for name in ('sender_id', 'anchor_id', 'marker_id', 'exploration_session_id',
+                 'recovery_session_id', 'filter_epoch'):
+        _dmlst_uint(getattr(message, name), name.replace('_', ' '))
+    _dmlst_branch_encode(message.branch_id)
+    _dmlst_uint(message.sequence, 'sequence', _DMLST_NONE)
+    _dmlst_timestamp(message.timestamp)
+    if not isinstance(message.message_type, RecoveryMessageType):
+        raise ValueError('invalid Recovery message type')
+    for value, name in ((message.filter_hop, 'filter hop'),
+                        (message.recruitment_hop, 'recruitment hop'),
+                        (message.recovery_hop, 'recovery hop')):
+        _recovery_optional_hop(value, name)
+    if type(message.rmm_received) is not bool:
+        raise ValueError('invalid RMM received flag')
+    if message.origin_sender_id is not None:
+        _dmlst_uint(message.origin_sender_id, 'origin sender ID')
+    if not isinstance(message.recruitment_phase, RecoveryRecruitmentPhaseCode):
+        raise ValueError('invalid Recovery recruitment phase')
+    if type(message.target_member) is not bool:
+        raise ValueError('invalid Recovery target membership flag')
+    if type(message.boundary_active) is not bool:
+        raise ValueError('invalid Recovery boundary flag')
+    if not isinstance(message.recovery_status, RecoveryStatusCode):
+        raise ValueError('invalid Recovery status')
+    if not _finite_number(message.junction_arrival_radius) or message.junction_arrival_radius < 0:
+        raise ValueError('invalid Junction arrival radius')
+    if (message.rmm_received
+            and message.message_type is not RecoveryMessageType.RECOVERY_STATE):
+        raise ValueError('RMM receipt is shared only through Recovery State')
+    if message.message_type in (
+            RecoveryMessageType.SEED_DESIGNATION,
+            RecoveryMessageType.RECOVERY_MARKING,
+            RecoveryMessageType.RECOVERY_START,
+    ) and message.sender_id != message.anchor_id:
+        raise ValueError('only the Anchor may send Seed designation, RMM, or Recovery Start')
+    if message.message_type is RecoveryMessageType.RECRUITMENT_START_CONTROL:
+        # This is the only Recovery control packet that may be relayed.  The
+        # Origin remains the Anchor even when a different robot sends it.
+        if message.origin_sender_id != message.anchor_id:
+            raise ValueError('Recruitment-start control must retain the Anchor origin')
+    elif message.origin_sender_id is not None:
+        raise ValueError('only Recruitment-start control may carry an origin sender')
+    if message.message_type is RecoveryMessageType.RECOVERY_STATE:
+        # A state packet reports exactly the sender's own RMM receipt; it must
+        # not smuggle recruitment, membership, boundary, or completion state.
+        if (message.recruitment_phase is not RecoveryRecruitmentPhaseCode.INACTIVE
+                or message.target_member or message.boundary_active
+                or message.recovery_status is not RecoveryStatusCode.UNKNOWN):
+            raise ValueError('Recovery State only carries local RMM receipt')
+
+
+def build_recovery_broadcast(**fields):
+    """Build and validate one fixed-size Recovery packet."""
+    message = RecoveryBroadcastMessage(**fields)
+    _validate_recovery_broadcast_message(message)
+    return message
+
+
+def serialize_recovery_broadcast(message):
+    _validate_recovery_broadcast_message(message)
+    return struct.pack(
+        _RECOVERY_BROADCAST_FORMAT,
+        message.sender_id, message.anchor_id, message.marker_id,
+        message.exploration_session_id, message.recovery_session_id, message.filter_epoch,
+        message.sequence, message.timestamp, _dmlst_branch_encode(message.branch_id),
+        int(message.message_type),
+        _recovery_optional_hop(message.filter_hop, 'filter hop'),
+        _recovery_optional_hop(message.recruitment_hop, 'recruitment hop'),
+        _recovery_optional_hop(message.recovery_hop, 'recovery hop'),
+        int(message.rmm_received),
+        _DMLST_NONE if message.origin_sender_id is None else message.origin_sender_id,
+        int(message.recruitment_phase), int(message.target_member),
+        int(message.boundary_active), int(message.recovery_status),
+        float(message.junction_arrival_radius),
+    )
+
+
+def deserialize_recovery_broadcast(payload):
+    if len(payload) != RECOVERY_BROADCAST_SIZE:
+        raise ValueError('invalid Recovery broadcast payload size')
+    (sender, anchor, marker, exploration_session, recovery_session, filter_epoch,
+     sequence, timestamp, branch, message_type, filter_hop, recruitment_hop, recovery_hop,
+     rmm_received, origin_sender, recruitment_phase, target_member, boundary_active,
+     recovery_status, junction_arrival_radius) = struct.unpack(_RECOVERY_BROADCAST_FORMAT, payload)
+    if (message_type not in _RECOVERY_MESSAGE_TYPE_CODES or rmm_received not in (0, 1)
+            or recruitment_phase not in _RECOVERY_RECRUITMENT_PHASE_CODES
+            or target_member not in (0, 1) or boundary_active not in (0, 1)
+            or recovery_status not in _RECOVERY_STATUS_CODES):
+        raise ValueError('invalid Recovery broadcast code')
+    message = RecoveryBroadcastMessage(
+        sender, anchor, marker, _dmlst_branch_decode(branch), exploration_session,
+        recovery_session, filter_epoch, sequence, timestamp, RecoveryMessageType(message_type),
+        _decode_recovery_optional_hop(filter_hop, 'filter hop'),
+        _decode_recovery_optional_hop(recruitment_hop, 'recruitment hop'),
+        _decode_recovery_optional_hop(recovery_hop, 'recovery hop'),
+        bool(rmm_received),
+        None if origin_sender == _DMLST_NONE else origin_sender,
+        RecoveryRecruitmentPhaseCode(recruitment_phase), bool(target_member),
+        bool(boundary_active), RecoveryStatusCode(recovery_status),
+        junction_arrival_radius,
+    )
+    _validate_recovery_broadcast_message(message)
+    return message
+
+
+def is_recovery_broadcast_message_valid(
+        message, current_time, timeout, *, anchor_id=None, marker_id=None, branch_id=None,
+        filter_epoch=None,
+        exploration_session_id=None, recovery_session_id=None):
+    """Check schema, session context, and bounded (non-future) packet age."""
+    try:
+        _validate_recovery_broadcast_message(message)
+        _dmlst_timestamp(current_time)
+        _dmlst_timestamp(timeout)
+        if timeout < 0:
+            return False
+        expected = (
+            (anchor_id, message.anchor_id),
+            (marker_id, message.marker_id),
+            (branch_id, message.branch_id),
+            (filter_epoch, message.filter_epoch),
+            (exploration_session_id, message.exploration_session_id),
+            (recovery_session_id, message.recovery_session_id),
+        )
+        if any(wanted is not None and wanted != actual for wanted, actual in expected):
+            return False
+        return 0 <= current_time - message.timestamp <= timeout
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def is_new_recovery_broadcast_message(incoming_message, previous_message):
+    """Recovery sequence monotonicity is scoped to sender and message type."""
+    try:
+        _validate_recovery_broadcast_message(incoming_message)
+        if previous_message is None:
+            return True
+        _validate_recovery_broadcast_message(previous_message)
+        if (incoming_message.sender_id, incoming_message.message_type,
+                incoming_message.anchor_id, incoming_message.marker_id,
+                incoming_message.branch_id, incoming_message.filter_epoch,
+                incoming_message.exploration_session_id,
+                incoming_message.recovery_session_id) != (
+                previous_message.sender_id, previous_message.message_type,
+                previous_message.anchor_id, previous_message.marker_id,
+                previous_message.branch_id, previous_message.filter_epoch,
+                previous_message.exploration_session_id,
+                previous_message.recovery_session_id):
+            return False
+        return incoming_message.sequence > previous_message.sequence
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def relay_recovery_broadcast_round(
+        robots, outgoing_messages, comm_range, current_time, timeout, *,
+        line_of_sight, anchor_id=None, marker_id=None, branch_id=None, filter_epoch=None,
+        exploration_session_id=None,
+        recovery_session_id=None, received_messages_by_robot=None):
+    """Deliver direct one-hop Recovery packets after sender, range, and LOS checks.
+
+    This function never constructs a relay.  A caller may supply a
+    ``RECRUITMENT_START_CONTROL`` created by a one-hop relay, which is
+    identified by its immutable Anchor ``origin_sender_id``.  In contrast, a
+    non-Anchor ``RECOVERY_MARKING``/``RECOVERY_START`` packet is rejected by
+    validation; robots can instead publish their local RMM receipt through
+    ``RECOVERY_STATE``.
+    """
+    if not callable(line_of_sight):
+        raise TypeError('a simulator line_of_sight(sender, receiver) callback is required')
+    if not _finite_number(comm_range) or comm_range < 0:
+        raise ValueError('invalid communication range')
+    transmitters = []
+    for robot in robots:
+        outgoing = outgoing_messages.get(robot.robot_id, ())
+        if isinstance(outgoing, RecoveryBroadcastMessage):
+            outgoing = (outgoing,)
+        elif outgoing is None:
+            outgoing = ()
+        transmitters.extend((robot, message) for message in tuple(outgoing))
+    deliveries = {}
+    for receiver in robots:
+        received = []
+        store = None if received_messages_by_robot is None else received_messages_by_robot.setdefault(receiver.robot_id, {})
+        for sender, message in transmitters:
+            if sender.robot_id == receiver.robot_id or not isinstance(message, RecoveryBroadcastMessage):
+                continue
+            if (message.sender_id != sender.robot_id
+                    or not is_recovery_broadcast_message_valid(
+                        message, current_time, timeout, anchor_id=anchor_id,
+                        marker_id=marker_id, branch_id=branch_id, filter_epoch=filter_epoch,
+                        exploration_session_id=exploration_session_id,
+                        recovery_session_id=recovery_session_id)):
+                continue
+            if ((sender.position - receiver.position).length() > comm_range
+                    or not line_of_sight(sender, receiver)):
+                continue
+            key = (message.sender_id, message.message_type)
+            previous = None if store is None else store.get(key)
+            if store is not None and not is_new_recovery_broadcast_message(message, previous):
+                continue
+            if store is not None:
+                store[key] = message
             received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
     return deliveries
