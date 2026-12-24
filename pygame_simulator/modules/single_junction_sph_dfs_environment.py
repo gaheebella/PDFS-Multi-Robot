@@ -2250,6 +2250,9 @@ class Robot:
         # session is reset.
         self.recovery_filter_formation_hold = False
         self.recovery_filter_formation_complete = False
+        # A root HOLD_COMMAND closes only this Formation attempt's local
+        # admission gate.  It is independent of the physical hold itself.
+        self.recovery_filter_formation_closed = False
         # Formation is a separate, attempt-scoped protocol.  These values are
         # intentionally not inferred from DMLST state or from a global robot
         # inventory: each robot advances them only from locally delivered
@@ -2344,6 +2347,13 @@ class Robot:
         self.recovery_status_received_ids = set()
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local = pygame.Vector2()
+        # Collision-avoidance memory is advisory local-control state only.
+        # It cannot alter the Parent relationship or a handover transaction.
+        self.dmlst_avoidance_session_id = None
+        self.dmlst_previous_avoidance_bearing = None
+        self.dmlst_avoidance_last_signature = None
+        self.dmlst_avoidance_applied = False
+        self.dmlst_avoidance_stop_reason = None
 
         # 탐색 소속 정보는 정의만 하며 자율적인 Branch 판정은 아직 없다.
         self.exploration_branch_id = None
@@ -2647,6 +2657,7 @@ class Robot:
             self.recovery_filter_locked = False
             self.recovery_filter_formation_hold = False
             self.recovery_filter_formation_complete = False
+            self.recovery_filter_formation_closed = False
             self.recovery_filter_formation_attempt_id = 0
             self.recovery_filter_formation_phase = 0
             self.recovery_filter_formation_stable_rounds = 0
@@ -2733,6 +2744,11 @@ class Robot:
         self.recovery_status_received_ids.clear()
         self.dmlst_local_observation = None
         self.dmlst_command_velocity_local.update(0, 0)
+        self.dmlst_avoidance_session_id = None
+        self.dmlst_previous_avoidance_bearing = None
+        self.dmlst_avoidance_last_signature = None
+        self.dmlst_avoidance_applied = False
+        self.dmlst_avoidance_stop_reason = None
         self.dmlst_marker_one_hop_seed = False
         self.dmlst_former_initial_shepherd_seed = False
         self.dmlst_initial_backtracking_shepherd_seed = False

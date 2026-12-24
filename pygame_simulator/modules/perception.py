@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pygame
 
@@ -36,6 +36,8 @@ from pygame_simulator.modules.config import (
     LATERAL_RANGE_JUMP_THRESHOLD,
     LIDAR_MAX_RANGE,
     LIDAR_RAYS,
+    LOCAL_OBSTACLE_SENSING_RANGE,
+    ROBOT_SENSING_RANGE,
     STATIONARY_ASSOCIATION_TOLERANCE_DEG,
     STATIONARY_MIN_PERSISTENT_OBSERVATIONS,
     STATIONARY_PERSISTENCE_RATIO,
@@ -220,6 +222,10 @@ class NeighborObservation:
 
     relative_heading: float = 0.0
 
+    # Kept in the observer's local frame.  The default preserves compatibility
+    # with existing call sites that construct NeighborObservation directly.
+    relative_velocity: pygame.Vector2 = field(default_factory=pygame.Vector2)
+
 
 # [CURRENT] 자신의 ID, Anchor 가시성·상대 위치·상대 heading 및 비Anchor
 # 이웃 tuple을 담는다. Hop/상대 자세/FSM/Following의 Robot 갱신에 전달된다.
@@ -236,6 +242,33 @@ class IndividualObservation:
     neighbors: tuple[NeighborObservation, ...]
 
     anchor_relative_heading: float | None = None
+
+
+@dataclass(frozen=True)
+class LocalStaticObstacleObservation:
+    """One static surface contact represented entirely in robot-local space."""
+
+    relative_position: pygame.Vector2
+    distance: float
+    bearing_degrees: float
+    segment_start_local: pygame.Vector2
+    segment_end_local: pygame.Vector2
+
+
+@dataclass(frozen=True)
+class LocalObstacleObservation:
+    """Short-range, 360° local obstacle sensor result for one robot.
+
+    ``static_obstacles`` is produced by the simulator sensor adapter from
+    static map segments.  ``robot_neighbors`` reuses the existing relative
+    robot observation, including relative velocity.  No world point or map
+    identifier crosses this interface.
+    """
+
+    robot_id: int
+    sensing_range: float
+    static_obstacles: tuple[LocalStaticObstacleObservation, ...]
+    robot_neighbors: tuple[NeighborObservation, ...]
 
 
 # =========================================================
@@ -1166,6 +1199,10 @@ def build_individual_observation(
                     relative_position=relative_position,
                     distance=distance,
                     relative_heading=relative_heading,
+                    relative_velocity=world_offset_to_anchor_local(
+                        other.velocity - robot.velocity,
+                        robot.heading_deg,
+                    ),
                 )
             )
 
@@ -1176,6 +1213,126 @@ def build_individual_observation(
         anchor_relative_position=anchor_relative_position,
         neighbors=tuple(neighbors),
         anchor_relative_heading=anchor_relative_heading,
+    )
+
+
+def _closest_point_on_segment(point, start, end):
+    """Simulator-only nearest point query for a static surface segment."""
+    segment = end - start
+    length_squared = segment.length_squared()
+    if length_squared <= 1.0e-12:
+        return start.copy()
+    fraction = max(0.0, min(1.0, (point - start).dot(segment) / length_squared))
+    return start + segment * fraction
+
+
+def _clip_local_segment_to_sensing_circle(start, end, sensing_range):
+    """Return only the part of a local segment observable inside the range."""
+    direction = end - start
+    quadratic_a = direction.length_squared()
+    candidate_t = []
+    for value in (0.0, 1.0):
+        point = start + direction * value
+        if point.length_squared() <= sensing_range * sensing_range + 1.0e-12:
+            candidate_t.append(value)
+    if quadratic_a > 1.0e-15:
+        quadratic_b = 2.0 * start.dot(direction)
+        quadratic_c = start.length_squared() - sensing_range * sensing_range
+        discriminant = quadratic_b * quadratic_b - 4.0 * quadratic_a * quadratic_c
+        if discriminant >= 0.0:
+            root = math.sqrt(discriminant)
+            for value in ((-quadratic_b - root) / (2.0 * quadratic_a),
+                          (-quadratic_b + root) / (2.0 * quadratic_a)):
+                if 0.0 <= value <= 1.0:
+                    candidate_t.append(value)
+    if not candidate_t:
+        return None
+    first, last = min(candidate_t), max(candidate_t)
+    return start + direction * first, start + direction * last
+
+
+def build_local_obstacle_observation(
+        robot,
+        robots,
+        anchor,
+        sensing_range=LOCAL_OBSTACLE_SENSING_RANGE,
+        *,
+        static_segments=None,
+) -> LocalObstacleObservation:
+    """Simulate a 360° short-range local obstacle sensor for one robot.
+
+    World/map geometry is read only here, at the simulator sensor boundary.
+    The returned data contains local vectors, ranges, bearings, and existing
+    local robot observations only.  It intentionally issues no motion command
+    and does not alter SPH, DMLST, Recovery, or Anchor sensing state.
+
+    ``static_segments`` is an optional simulator/test adapter input.  Runtime
+    callers omit it and use the map's static wall/obstacle segments.
+    """
+    if (isinstance(sensing_range, bool)
+            or not isinstance(sensing_range, (int, float))
+            or not math.isfinite(sensing_range)
+            or sensing_range <= 0.0):
+        raise ValueError('local obstacle sensing range must be a positive finite number')
+
+    if static_segments is None:
+        static_segments = LIDAR_WALL_SEGMENTS
+
+    static_obstacles = []
+    for segment in static_segments:
+        if not isinstance(segment, (tuple, list)) or len(segment) != 2:
+            raise ValueError('static obstacle segment must contain two endpoints')
+        start_world = pygame.Vector2(segment[0])
+        end_world = pygame.Vector2(segment[1])
+        start_local = world_offset_to_anchor_local(
+            start_world - robot.position, robot.heading_deg)
+        end_local = world_offset_to_anchor_local(
+            end_world - robot.position, robot.heading_deg)
+        clipped = _clip_local_segment_to_sensing_circle(
+            start_local, end_local, sensing_range)
+        if clipped is None:
+            continue
+        start_local, end_local = clipped
+        relative_position = _closest_point_on_segment(
+            pygame.Vector2(), start_local, end_local)
+        distance = relative_position.length()
+        static_obstacles.append(LocalStaticObstacleObservation(
+            relative_position=relative_position,
+            distance=distance,
+            bearing_degrees=math.degrees(math.atan2(relative_position.y,
+                                                     relative_position.x)),
+            segment_start_local=start_local,
+            segment_end_local=end_local,
+        ))
+
+    # Reuse the standard relative robot sensor and only expose its nearby
+    # subset through this short-range obstacle interface.
+    individual = build_individual_observation(
+        robot, robots, anchor, ROBOT_SENSING_RANGE)
+    nearby_robots = [neighbor for neighbor in individual.neighbors
+                     if neighbor.distance <= sensing_range]
+    # IndividualObservation intentionally keeps the Anchor in a separate
+    # field.  For physical obstacle prediction it is still a nearby body, so
+    # expose the same local measurement without changing the legacy API.
+    if (individual.anchor_visible
+            and individual.anchor_relative_position is not None
+            and individual.anchor_relative_position.length() <= sensing_range):
+        nearby_robots.append(NeighborObservation(
+            robot_id=anchor.robot_id,
+            relative_position=individual.anchor_relative_position.copy(),
+            distance=individual.anchor_relative_position.length(),
+            relative_heading=(individual.anchor_relative_heading or 0.0),
+            relative_velocity=world_offset_to_anchor_local(
+                anchor.velocity - robot.velocity, robot.heading_deg),
+        ))
+    return LocalObstacleObservation(
+        robot_id=robot.robot_id,
+        sensing_range=float(sensing_range),
+        static_obstacles=tuple(sorted(
+            static_obstacles,
+            key=lambda obstacle: (obstacle.distance, obstacle.bearing_degrees),
+        )),
+        robot_neighbors=tuple(nearby_robots),
     )
 
 # =========================================================

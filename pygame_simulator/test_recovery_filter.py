@@ -14,6 +14,10 @@ from pygame_simulator.modules.recovery_filter import (
     start_recovery_filter_formation,
     update_recovery_filter_hop,
 )
+from pygame_simulator.modules.communication import RecoveryFormationPhase
+from pygame_simulator.modules.communication import relay_recovery_broadcast_round
+import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+from pygame_simulator.modules.swarm_control import compute_sph_only_forces
 
 
 def robot(robot_id):
@@ -31,6 +35,7 @@ def robot(robot_id):
         recovery_filter_formation_ready=False,
         recovery_filter_formation_hold=False,
         recovery_filter_hold_ready=False,
+        recovery_filter_formation_closed=False,
         recovery_filter_release_ack=False,
         recovery_filter_formation_session_id=None,
         recovery_filter_hold_position=None,
@@ -147,7 +152,143 @@ class RecoveryFilterTests(unittest.TestCase):
         apply_filter_formation_control(member, (abort,), ctx, attempt_id=2,
                                        current_time=10.3, timeout=1.0)
         self.assertTrue(member.recovery_filter_release_ack)
+        self.assertFalse(member.recovery_filter_formation_closed)
         self.assertTrue(member.recovery_rmm_active)
+
+    def test_stable_rounds_are_saturated_before_fixed_size_broadcast(self):
+        root, member = robot(9), robot(1)
+        ctx = context()
+        start_filter_formation_attempt(root, ctx, 1)
+        root_message = build_recovery_filter_broadcast(
+            root, ctx, sequence=1, timestamp=10.0, attempt_id=1)
+        self.assertEqual(update_recovery_filter_hop(
+            member, (root_message,), ctx, current_time=10.1, timeout=1.0,
+            max_hops=1, attempt_id=1), 1)
+        member.recovery_filter_formation_stable_rounds = 254
+        root_message = build_recovery_filter_broadcast(
+            root, ctx, sequence=2, timestamp=10.2, attempt_id=1)
+        update_recovery_filter_hop(
+            member, (root_message,), ctx, current_time=10.2, timeout=1.0,
+            max_hops=1, attempt_id=1)
+        self.assertEqual(member.recovery_filter_formation_stable_rounds, 255)
+        root_message = build_recovery_filter_broadcast(
+            root, ctx, sequence=3, timestamp=10.3, attempt_id=1)
+        update_recovery_filter_hop(
+            member, (root_message,), ctx, current_time=10.3, timeout=1.0,
+            max_hops=1, attempt_id=1)
+        self.assertEqual(member.recovery_filter_formation_stable_rounds, 255)
+        packet = build_recovery_filter_broadcast(
+            member, ctx, sequence=4, timestamp=10.4, attempt_id=1)
+        self.assertEqual(packet.formation_stable_rounds, 255)
+
+    def test_repeated_hold_command_preserves_observed_ready_state(self):
+        root, member = robot(9), robot(1)
+        ctx = context()
+        start_filter_formation_attempt(root, ctx, 1)
+        root_message = build_recovery_filter_broadcast(
+            root, ctx, sequence=1, timestamp=10.0, attempt_id=1)
+        update_recovery_filter_hop(member, (root_message,), ctx,
+                                   current_time=10.1, timeout=1.0,
+                                   max_hops=1, attempt_id=1)
+        hold = build_filter_formation_control(
+            root, ctx, attempt_id=1, phase=RecoveryFormationPhase.HOLD_COMMAND,
+            sequence=2, timestamp=10.1)
+        apply_filter_formation_control(member, (hold,), ctx, attempt_id=1,
+                                       current_time=10.2, timeout=1.0)
+        hold_position = member.recovery_filter_hold_position
+        member.recovery_filter_hold_physics_observed = True
+        member.recovery_filter_hold_ready = True
+        member.recovery_filter_formation_phase = int(RecoveryFormationPhase.HOLD_READY)
+        repeated_hold = build_filter_formation_control(
+            root, ctx, attempt_id=1, phase=RecoveryFormationPhase.HOLD_COMMAND,
+            sequence=3, timestamp=10.3)
+        apply_filter_formation_control(member, (repeated_hold,), ctx, attempt_id=1,
+                                       current_time=10.4, timeout=1.0)
+        self.assertIs(member.recovery_filter_hold_position, hold_position)
+        self.assertTrue(member.recovery_filter_hold_physics_observed)
+        self.assertTrue(member.recovery_filter_hold_ready)
+        self.assertEqual(member.recovery_filter_formation_phase,
+                         int(RecoveryFormationPhase.HOLD_READY))
+
+    def test_one_hop_formation_control_flow_reaches_anchor_complete(self):
+        """Exercise real fixed-size delivery, not a global membership scan."""
+        anchor, root, member = robot(0), robot(9), robot(1)
+        anchor.position.update(0, 0)
+        root.position.update(10, 0)
+        member.position.update(11, 0)
+        ctx = context(anchor_id=0, root_marker_id=9)
+        received = {}
+        relay_kwargs = dict(comm_range=100.0, current_time=10.0, timeout=1.0,
+                            line_of_sight=lambda _sender, _receiver: True,
+                            anchor_id=ctx.anchor_id, marker_id=ctx.root_marker_id,
+                            branch_id=ctx.branch_id, filter_epoch=ctx.filter_epoch,
+                            exploration_session_id=ctx.exploration_session_id,
+                            recovery_session_id=ctx.recovery_session_id,
+                            received_messages_by_robot=received)
+
+        start = build_filter_formation_control(
+            anchor, ctx, attempt_id=1, phase=RecoveryFormationPhase.FORMATION_START,
+            sequence=1, timestamp=10.0)
+        deliveries = relay_recovery_broadcast_round(
+            (anchor, root, member), {anchor.robot_id: [start]}, **relay_kwargs)
+        apply_filter_formation_control(root, deliveries[root.robot_id], ctx,
+                                       attempt_id=1, current_time=10.0, timeout=1.0)
+        self.assertEqual(root.recovery_filter_formation_attempt_id, 1)
+
+        root_advertisement = build_recovery_filter_broadcast(
+            root, ctx, sequence=2, timestamp=10.1, attempt_id=1)
+        deliveries = relay_recovery_broadcast_round(
+            (anchor, root, member), {root.robot_id: [root_advertisement]},
+            **{**relay_kwargs, 'current_time': 10.1})
+        self.assertEqual(update_recovery_filter_hop(
+            member, deliveries[member.robot_id], ctx, current_time=10.1,
+            timeout=1.0, max_hops=1, attempt_id=1), 1)
+
+        hold = build_filter_formation_control(
+            root, ctx, attempt_id=1, phase=RecoveryFormationPhase.HOLD_COMMAND,
+            sequence=3, timestamp=10.2)
+        deliveries = relay_recovery_broadcast_round(
+            (anchor, root, member), {root.robot_id: [hold]},
+            **{**relay_kwargs, 'current_time': 10.2})
+        apply_filter_formation_control(member, deliveries[member.robot_id], ctx,
+                                       attempt_id=1, current_time=10.2, timeout=1.0)
+        self.assertTrue(member.recovery_filter_formation_hold)
+        hold_position = member.recovery_filter_hold_position.copy()
+        # Equivalent to the post-integration observation: it occurs only
+        # after the HOLD command and leaves the physical state unchanged.
+        member.recovery_filter_hold_physics_observed = True
+        self.assertEqual(member.position, hold_position)
+        member.recovery_filter_hold_ready = True
+        member.recovery_filter_formation_phase = int(RecoveryFormationPhase.HOLD_READY)
+
+        complete = build_filter_formation_control(
+            root, ctx, attempt_id=1, phase=RecoveryFormationPhase.FORMATION_COMPLETE,
+            sequence=4, timestamp=10.3)
+        deliveries = relay_recovery_broadcast_round(
+            (anchor, root, member), {root.robot_id: [complete]},
+            **{**relay_kwargs, 'current_time': 10.3})
+        for robot_instance in (anchor, root, member):
+            apply_filter_formation_control(
+                robot_instance, deliveries[robot_instance.robot_id], ctx,
+                attempt_id=1, current_time=10.3, timeout=1.0)
+        self.assertTrue(anchor.recovery_filter_formation_complete)
+        self.assertTrue(member.recovery_filter_formation_complete)
+        self.assertTrue(member.recovery_filter_membership_finalized)
+
+    def test_filter_hold_excludes_sph_force_before_physics_ready_check(self):
+        """A held robot stays observable but SPH cannot re-arm acceleration."""
+        held = environment.Robot(100.0, 100.0, 1)
+        neighbor = environment.Robot(101.0, 100.0, 2)
+        for item in (held, neighbor):
+            item.density = 1.0
+            item.pressure = 1.0
+        held.recovery_filter_formation_hold = True
+        held.acceleration.update(7.0, -3.0)
+        held.filtered_acceleration.update(7.0, -3.0)
+        grid = environment.build_physics_grid((held, neighbor))
+        compute_sph_only_forces((held, neighbor), grid, reference_density=1.0)
+        self.assertEqual(held.acceleration.length_squared(), 0.0)
+        self.assertEqual(held.filtered_acceleration.length_squared(), 0.0)
 
 
 if __name__ == '__main__':

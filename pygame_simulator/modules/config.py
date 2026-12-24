@@ -150,6 +150,12 @@ ROBOT_SENSING_RANGE = (
     24.0 * SIMULATION_LENGTH_SCALE
 )
 
+# Short-range 360° static-obstacle sensing for every robot role.  The live
+# Main Loop configures COMM_RANGE to the same 24S value, so this is the
+# requested initial 50% of communication range without changing either the
+# existing robot sensing range or communication range.
+LOCAL_OBSTACLE_SENSING_RANGE = 0.5 * ROBOT_SENSING_RANGE
+
 # =========================================================
 # Individual Following Control
 # =========================================================
@@ -561,6 +567,18 @@ DMLST_MAX_SPEED = FOLLOWING_MAX_SPEED
 # 안전 통신 거리는 이후 실제 실행 시점의 environment.COMM_RANGE에 이 비율을
 # 곱해 계산한다. import 시점의 COMM_RANGE로 거리를 고정하지 않는다.
 DMLST_COMM_SAFETY_RATIO = 0.9
+
+# STEP 2: local-only candidate search.  These values are deliberately not
+# consumed by Main Loop until STEP 3 wires the independently tested module.
+DMLST_COLLISION_AVOIDANCE_ENABLED = True
+DMLST_AVOIDANCE_MAX_ANGLE = 90.0
+DMLST_AVOIDANCE_ANGLE_STEP = 15.0
+DMLST_AVOIDANCE_SPEED_RATIOS = (1.0, 0.5, 0.25)
+DMLST_AVOIDANCE_PREDICTION_TIME = 0.3
+# The simulator's physical wall test uses the robot footprint radius and its
+# robot-to-robot collision baseline is the sum of both radii.  Start with no
+# additional clearance while retaining an explicit experiment parameter.
+DMLST_AVOIDANCE_COLLISION_MARGIN = 0.0
 
 # Recovery Broadcast 메시지의 유효시간(초).
 DMLST_MESSAGE_TIMEOUT = 0.5

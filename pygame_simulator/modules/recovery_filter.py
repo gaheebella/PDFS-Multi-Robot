@@ -18,6 +18,23 @@ from .communication import (
 )
 
 
+# The wire field is uint8.  This is a local stability *state*, not an
+# unbounded elapsed-round counter: after saturation it remains stable.
+_FORMATION_STABLE_ROUNDS_WIRE_MAX = 255
+
+
+def _bounded_stable_rounds(value):
+    """Return a schema-safe local stability count.
+
+    Formation advertisements carry an unsigned byte.  A malformed or stale
+    local attribute must therefore never leak a float (in particular ``inf``
+    or ``nan``) into packet validation.
+    """
+    if type(value) is not int:
+        return 0
+    return min(_FORMATION_STABLE_ROUNDS_WIRE_MAX, max(0, value))
+
+
 @dataclass(frozen=True)
 class RecoveryFilterContext:
     """Identity of one marker-rooted Filter Formation epoch."""
@@ -75,6 +92,8 @@ def clear_recovery_filter_membership(robot):
     robot.recovery_filter_reason = 'NOT_IN_FILTER'
     robot.recovery_filter_membership_finalized = False
     robot.recovery_filter_finalized_session_id = None
+    robot.recovery_filter_formation_stable_rounds = 0
+    robot.recovery_filter_formation_ready = False
 
 
 def _set_attempt_state(robot, context, attempt_id, phase):
@@ -96,6 +115,7 @@ def start_filter_formation_attempt(marker_robot, context, attempt_id):
     marker_robot.recovery_filter_hold_ready = False
     marker_robot.recovery_filter_release_ack = False
     marker_robot.recovery_filter_formation_complete = False
+    marker_robot.recovery_filter_formation_closed = False
 
 
 def build_filter_formation_control(robot, context, *, attempt_id, phase,
@@ -114,7 +134,8 @@ def build_filter_formation_control(robot, context, *, attempt_id, phase,
         filter_hop=None, recruitment_hop=None, recovery_hop=None,
         rmm_received=False, formation_attempt_id=attempt_id,
         formation_phase=phase,
-        formation_stable_rounds=getattr(robot, 'recovery_filter_formation_stable_rounds', 0),
+        formation_stable_rounds=_bounded_stable_rounds(
+            getattr(robot, 'recovery_filter_formation_stable_rounds', 0)),
     )
 
 
@@ -143,20 +164,43 @@ def apply_filter_formation_control(robot, neighbor_messages, context, *,
                 formation_attempt_id=attempt_id):
             continue
         phase = message.formation_phase
+        # The Anchor may originate only START.  All state-changing lifecycle
+        # controls after that are authoritative only from the selected root.
+        if (phase is RecoveryFormationPhase.FORMATION_START
+                and message.sender_id != context.anchor_id):
+            continue
+        if (phase is not RecoveryFormationPhase.FORMATION_START
+                and message.sender_id != context.root_marker_id):
+            continue
         if phase is RecoveryFormationPhase.FORMATION_START:
             if robot.robot_id == context.root_marker_id:
                 start_filter_formation_attempt(robot, context, attempt_id)
             else:
+                robot.recovery_filter_formation_closed = False
+                robot.recovery_filter_release_ack = False
                 _set_attempt_state(robot, context, attempt_id,
                                    RecoveryFormationPhase.FORMING)
         elif phase is RecoveryFormationPhase.HOLD_COMMAND:
+            # At one hop, every possible member can directly receive this
+            # Marker packet.  Closing the local admission gate prevents a
+            # delayed advertisement from adding a new member after the
+            # Marker has frozen its stable snapshot.
+            if robot.robot_id != context.anchor_id:
+                robot.recovery_filter_formation_closed = True
             if (_is_member_of_context(robot, context)
                     and getattr(robot, 'recovery_filter_formation_attempt_id', 0) == attempt_id):
-                robot.recovery_filter_formation_hold = True
-                robot.recovery_filter_hold_position = robot.position.copy()
-                robot.recovery_filter_hold_physics_observed = False
-                robot.recovery_filter_hold_ready = False
-                _set_attempt_state(robot, context, attempt_id, phase)
+                # Repeated Marker broadcasts are expected.  They must not
+                # erase a physical observation or READY state for the same
+                # Session/attempt.
+                if not getattr(robot, 'recovery_filter_formation_hold', False):
+                    robot.recovery_filter_formation_hold = True
+                    robot.recovery_filter_hold_position = robot.position.copy()
+                    robot.recovery_filter_hold_physics_observed = False
+                    robot.recovery_filter_hold_ready = False
+                # Once physics has confirmed the hold, a repeated command
+                # must not regress the advertised READY phase.
+                if not getattr(robot, 'recovery_filter_hold_ready', False):
+                    _set_attempt_state(robot, context, attempt_id, phase)
         elif phase is RecoveryFormationPhase.FORMATION_COMPLETE:
             if (robot.robot_id == context.anchor_id
                     or (_is_member_of_context(robot, context)
@@ -176,6 +220,7 @@ def apply_filter_formation_control(robot, neighbor_messages, context, *,
                 robot.recovery_filter_hold_physics_observed = False
                 robot.recovery_filter_formation_complete = False
                 clear_recovery_filter_membership(robot)
+                robot.recovery_filter_formation_closed = False
                 _set_attempt_state(robot, context, attempt_id,
                                    RecoveryFormationPhase.RELEASE_ACK)
                 robot.recovery_filter_release_ack = True
@@ -282,7 +327,8 @@ def build_recovery_filter_broadcast(robot, context, *, sequence, timestamp,
                          RecoveryFormationPhase.FORMATION_READY
                          if getattr(robot, 'recovery_filter_formation_ready', False)
                          else RecoveryFormationPhase.FORMING),
-        formation_stable_rounds=getattr(robot, 'recovery_filter_formation_stable_rounds', 0),
+        formation_stable_rounds=_bounded_stable_rounds(
+            getattr(robot, 'recovery_filter_formation_stable_rounds', 0)),
     )
 
 
@@ -299,6 +345,15 @@ def update_recovery_filter_hop(robot, neighbor_messages, context, *, current_tim
     if getattr(robot, 'robot_id', None) == context.root_marker_id:
         start_recovery_filter_formation(robot, context)
         return 0
+
+    # Membership is immutable after this robot has observed its root's
+    # HOLD_COMMAND.  This is deliberately a local gate; it neither reads a
+    # global participant list nor changes the Marker-computed snapshot.
+    if getattr(robot, 'recovery_filter_formation_closed', False):
+        if (_is_member_of_context(robot, context)
+                and getattr(robot, 'recovery_filter_formation_attempt_id', 0) == attempt_id):
+            return robot.recovery_filter_hop
+        return None
 
     valid_hops = []
     for message in tuple(neighbor_messages or ()):
@@ -325,6 +380,8 @@ def update_recovery_filter_hop(robot, neighbor_messages, context, *, current_tim
         clear_recovery_filter_membership(robot)
         return None
     previous_hop = getattr(robot, 'recovery_filter_hop', None)
+    previous_attempt = getattr(robot, 'recovery_filter_formation_attempt_id', 0)
+    previous_session = getattr(robot, 'recovery_filter_formation_session_id', None)
     _assign_context(robot, context)
     robot.recovery_filter_active = True
     robot.recovery_filter_hop = candidate_hop
@@ -333,10 +390,13 @@ def update_recovery_filter_hop(robot, neighbor_messages, context, *, current_tim
     robot.recovery_filter_membership_finalized = False
     robot.recovery_filter_finalized_session_id = None
     _set_attempt_state(robot, context, attempt_id, RecoveryFormationPhase.FORMING)
-    robot.recovery_filter_formation_stable_rounds = (
-        getattr(robot, 'recovery_filter_formation_stable_rounds', 0) + 1
-        if previous_hop == candidate_hop else 1
-    )
+    robot.recovery_filter_formation_stable_rounds = min(
+        _FORMATION_STABLE_ROUNDS_WIRE_MAX,
+        _bounded_stable_rounds(
+            getattr(robot, 'recovery_filter_formation_stable_rounds', 0)) + 1
+        if (previous_hop == candidate_hop
+            and previous_attempt == attempt_id
+            and previous_session == context.recovery_session_id) else 1)
     robot.recovery_filter_formation_ready = robot.recovery_filter_formation_stable_rounds >= 1
     return candidate_hop
 

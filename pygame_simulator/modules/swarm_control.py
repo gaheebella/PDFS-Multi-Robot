@@ -303,6 +303,17 @@ def compute_sph_only_forces(
 
     # 각 로봇 i에 대해 SPH force 계산
     for robot_i in robots:
+        # A Filter-Formation hold is a physical protocol barrier, not merely
+        # a later integration preference.  Keep the robot in density/neighbor
+        # observation, but do not overwrite its verified zero acceleration
+        # with a newly computed SPH force before the Main Loop can validate
+        # HOLD_READY on the following physics substep.
+        if getattr(robot_i, 'recovery_filter_formation_hold', False):
+            robot_i.acceleration.update(0.0, 0.0)
+            robot_i.filtered_acceleration.update(0.0, 0.0)
+            robot_i.last_sph_pressure_force = 0.0
+            robot_i.last_goal_force = 0.0
+            continue
         pressure_force = pygame.Vector2()
         viscosity_force = pygame.Vector2()
 
@@ -484,9 +495,16 @@ def integrate_dmlst_local_command(
             if other is robot:
                 continue
             clearance = robot.radius + other.radius
-            if (target - other.position).length() < clearance - 1.0e-6:
-                reasons.add('ROBOT')
-                break
+            target_distance = (target - other.position).length()
+            if target_distance < clearance - 1.0e-6:
+                # A pre-existing overlap must be able to separate without
+                # teleporting or pushing the other body.  Keep rejecting any
+                # command that retains/worsens the overlap.
+                current_distance = (old_position - other.position).length()
+                if not (current_distance < clearance - 1.0e-6
+                        and target_distance > current_distance + 1.0e-6):
+                    reasons.add('ROBOT')
+                    break
     if reasons:
         robot.previous_position.update(old_position)
         robot.velocity.update(0.0, 0.0)

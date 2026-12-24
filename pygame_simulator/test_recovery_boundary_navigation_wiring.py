@@ -15,7 +15,10 @@ class RecoveryBoundaryNavigationWiringTests(unittest.TestCase):
         self.assertIn('compute_recovery_gap_navigation(', source)
         self.assertIn('DirectRecoveryBoundaryNeighbor(', source)
         self.assertNotIn("getattr(other, 'recovery_boundary_active', False)", source)
-        self.assertIn('return compute_mid_angle_navigation(', source)
+        # STEP 3 wraps both nominal navigation sources in the same local
+        # avoidance layer; Mid-angle must remain the nominal fallback.
+        self.assertIn("), 'MID_ANGLE')", source)
+        self.assertIn('apply_local_avoidance(', source)
 
     def test_boundary_selection_keeps_leaf_child_and_handover_guards(self):
         source = (ROOT / 'final_pdfs.py').read_text()

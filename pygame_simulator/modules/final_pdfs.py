@@ -27,7 +27,7 @@ import math
 import os
 import random
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Set SDL before importing pygame so the simulation can run without a
 # visible window: HEADLESS=1 python3 pygame_simulator/final_pdfs.py
@@ -122,6 +122,9 @@ from pygame_simulator.modules.dmlst_dynamic import run_dynamic_dmlst_round
 from pygame_simulator.modules.dmlst_navigation import (
     DirectNavigationNeighbor,
     compute_mid_angle_navigation,
+)
+from pygame_simulator.modules.dmlst_collision_avoidance import (
+    choose_local_avoidance_velocity,
 )
 from pygame_simulator.modules.dmlst_completion import (
     evaluate_local_marker_completion,
@@ -873,6 +876,81 @@ def build_dmlst_mid_angle_command_factory(anchor, swarm_robots, context,
                     neighbor.relative_position.y, neighbor.relative_position.x)),
                 directly_observed=True,
             ))
+
+        def apply_local_avoidance(command, navigation_phase):
+            """Apply only a local correction to an already-valid nominal command."""
+            nominal_velocity = getattr(command, 'dmlst_command_velocity_local', (0.0, 0.0))
+            if (not DMLST_COLLISION_AVOIDANCE_ENABLED
+                    or robot.tree_state != TreeState.LEAF
+                    or getattr(robot, 'recovery_filter_formation_hold', False)
+                    or getattr(robot, 'recovery_initial_shepherd_hold', False)
+                    or getattr(robot, 'recovery_boundary_hold', False)
+                    or getattr(robot, 'dmlst_handover_motion_blocked', False)
+                    or getattr(robot, 'dmlst_outgoing_transaction', None) is not None
+                    or getattr(robot, 'dmlst_confirmed_child_ids', set())
+                    or getattr(robot, 'dmlst_pending_child_ids', set())
+                    or nominal_velocity == (0.0, 0.0)):
+                return command
+
+            # This builder is the simulator sensing boundary.  The avoidance
+            # module itself receives only its returned robot-local data.
+            obstacle_observation = build_local_obstacle_observation(
+                robot, nodes, anchor)
+            parent_id = getattr(robot, 'dmlst_parent_id', None)
+            parent_neighbor = seen.get(parent_id)
+            parent_robot = next((item for item in nodes if item.robot_id == parent_id), None)
+            parent_link_valid = bool(
+                parent_neighbor is not None and parent_robot is not None
+                and getattr(robot, 'dmlst_parent_valid', False)
+                and getattr(robot, 'dmlst_parent_confirmation', None) is not None
+                and _marker_sensor_line_of_sight(robot, parent_robot)
+            )
+            if getattr(robot, 'dmlst_avoidance_session_id', None) != context.session_id:
+                robot.dmlst_avoidance_session_id = context.session_id
+                robot.dmlst_previous_avoidance_bearing = None
+                robot.dmlst_avoidance_last_signature = None
+            result = choose_local_avoidance_velocity(
+                pygame.Vector2(nominal_velocity), obstacle_observation,
+                robot_radius=robot.radius,
+                # This path is leaf-only; no Parent observation is therefore
+                # a failed link, never a root-style parent exemption.
+                parent_relative_position=(parent_neighbor.relative_position
+                                          if parent_neighbor is not None else pygame.Vector2()),
+                parent_link_valid=parent_link_valid,
+                communication_range=environment.COMM_RANGE,
+                safe_communication_range=safety_range,
+                previous_avoidance_bearing=getattr(
+                    robot, 'dmlst_previous_avoidance_bearing', None),
+            )
+            robot.dmlst_avoidance_applied = result.avoidance_applied
+            robot.dmlst_avoidance_stop_reason = result.stop_reason
+            if result.avoidance_applied and result.movement_allowed:
+                robot.dmlst_previous_avoidance_bearing = result.selected_bearing_degrees
+            elif not result.avoidance_applied:
+                robot.dmlst_previous_avoidance_bearing = None
+            corrected = result.corrected_velocity_local
+            signature = (navigation_phase, tuple(round(value, 4) for value in nominal_velocity),
+                         tuple(round(value, 4) for value in corrected), result.stop_reason,
+                         result.avoidance_applied)
+            if signature != getattr(robot, 'dmlst_avoidance_last_signature', None):
+                robot.dmlst_avoidance_last_signature = signature
+                nominal_bearing = (math.degrees(math.atan2(nominal_velocity[1], nominal_velocity[0]))
+                                   if pygame.Vector2(nominal_velocity).length_squared() else None)
+                nominal_speed = pygame.Vector2(nominal_velocity).length()
+                speed_ratio = (result.selected_speed / nominal_speed
+                               if nominal_speed > 1.0e-12 else 0.0)
+                print('[DMLSTAvoidance] '
+                      f'id={robot.robot_id} session={context.session_id} phase={navigation_phase} '
+                      f'nominal_bearing={nominal_bearing} nominal_velocity={nominal_velocity} '
+                      f'corrected_bearing={result.selected_bearing_degrees} '
+                      f'corrected_velocity={corrected} speed_ratio={speed_ratio:.4f} '
+                      f'applied={result.avoidance_applied} clearance={result.minimum_clearance}')
+                if not result.movement_allowed:
+                    print('[DMLSTAvoidanceBlocked] '
+                          f'id={robot.robot_id} session={context.session_id} '
+                          f'reason={result.stop_reason}')
+            return replace(command, dmlst_command_velocity_local=corrected,
+                           target_bearing_deg=result.selected_bearing_degrees)
         # Boundary navigation uses this Robot's own direct Recovery-State
         # inbox.  No neighboring Robot instance's Boundary state or coordinate
         # frame is read here.
@@ -890,7 +968,9 @@ def build_dmlst_mid_angle_command_factory(anchor, swarm_robots, context,
             and getattr(robot, 'dmlst_outgoing_transaction', None) is None
         )
         if ENABLE_RECOVERY_BOUNDARY_NAVIGATION and getattr(robot, 'recovery_boundary_hold', False):
-            return compute_recovery_boundary_navigation((), max_speed=DMLST_MAX_SPEED)
+            return apply_local_avoidance(
+                compute_recovery_boundary_navigation((), max_speed=DMLST_MAX_SPEED),
+                'BOUNDARY_HOLD')
         if boundary_nav_ready:
             local_boundary_neighbors = []
             for state in (recovery_state_deliveries or {}).get(robot.robot_id, ()):
@@ -917,15 +997,15 @@ def build_dmlst_mid_angle_command_factory(anchor, swarm_robots, context,
                 command = compute_recovery_gap_navigation(
                     direction, max_speed=DMLST_MAX_SPEED)
                 if command.reason == 'RMM_GAP_JUNCTION_DIRECTION':
-                    return command
+                    return apply_local_avoidance(command, 'BOUNDARY_NAVIGATION')
             if direction.valid:
                 robot.recovery_navigation_phase = RecoveryNavigationPhase.BOUNDARY_HOLD
-        return compute_mid_angle_navigation(
+        return apply_local_avoidance(compute_mid_angle_navigation(
             robot.recovery_hop, tuple(direct), session_id=context.session_id,
             branch_id=context.branch_id, root_id=context.root_id,
             current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT,
             local_heading_deg=robot.heading_deg, max_speed=DMLST_MAX_SPEED,
-        )
+        ), 'MID_ANGLE')
     return command_for
 
 
@@ -1893,6 +1973,7 @@ def main() -> None:
     recovery_filter_formation_abort_sent = False
     recovery_filter_formation_release_expected_ids = frozenset()
     recovery_filter_formation_retry_count = 0
+    recovery_filter_formation_last_hold_diagnostic = None
     recovery_filter_formation_release_started_at = None
     # Recovery Marking is deliberately independent from DMLST participant
     # activation.  Its context reserves only the session/root identity.
@@ -3282,23 +3363,27 @@ def main() -> None:
                     anchor_motion_mode = 'RECOVERY_FILTER_FORMATION_FAILED'
                     print('[RecoveryFilterFormationFailed] reason=MISSING_MARKER')
                 else:
-                    outgoing = {}
+                    # A transmitter may send a control and its formation
+                    # advertisement in the same round.  Always use lists;
+                    # relay_recovery_broadcast_round accepts this fixed-size
+                    # packet sequence without overwriting either message.
+                    outgoing = defaultdict(list)
                     # Anchor repeats START until the root has accepted it;
                     # packet de-duplication is scoped to attempt/sequence.
                     if getattr(root_marker, 'recovery_filter_formation_attempt_id', 0) != recovery_filter_formation_attempt_id:
-                        outgoing[anchor.robot_id] = build_filter_formation_control(
+                        outgoing[anchor.robot_id].append(build_filter_formation_control(
                             anchor, recovery_filter_context,
                             attempt_id=recovery_filter_formation_attempt_id,
                             phase=RecoveryFormationPhase.FORMATION_START,
                             sequence=recovery_filter_formation_control_sequence,
-                            timestamp=environment.simulation_time)
+                            timestamp=environment.simulation_time))
                     elif recovery_filter_formation_hold_sent:
-                        outgoing[root_marker.robot_id] = build_filter_formation_control(
+                        outgoing[root_marker.robot_id].append(build_filter_formation_control(
                             root_marker, recovery_filter_context,
                             attempt_id=recovery_filter_formation_attempt_id,
                             phase=RecoveryFormationPhase.HOLD_COMMAND,
                             sequence=recovery_filter_formation_control_sequence,
-                            timestamp=environment.simulation_time)
+                            timestamp=environment.simulation_time))
                     for robot in swarm_robots:
                         advertisement = build_recovery_filter_broadcast(
                             robot, recovery_filter_context,
@@ -3306,9 +3391,9 @@ def main() -> None:
                             timestamp=environment.simulation_time,
                             attempt_id=recovery_filter_formation_attempt_id)
                         if advertisement is not None:
-                            outgoing.setdefault(robot.robot_id, []).append(advertisement)
+                            outgoing[robot.robot_id].append(advertisement)
                     deliveries = relay_recovery_broadcast_round(
-                        swarm_robots, outgoing, environment.COMM_RANGE,
+                        (anchor, *swarm_robots), outgoing, environment.COMM_RANGE,
                         environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
                         line_of_sight=_marker_sensor_line_of_sight,
                         anchor_id=recovery_filter_context.anchor_id,
@@ -3318,7 +3403,7 @@ def main() -> None:
                         exploration_session_id=recovery_filter_context.exploration_session_id,
                         recovery_session_id=recovery_filter_context.recovery_session_id,
                         received_messages_by_robot=recovery_filter_received)
-                    for robot in swarm_robots:
+                    for robot in (anchor, *swarm_robots):
                         apply_filter_formation_control(
                             robot, deliveries.get(robot.robot_id, ()), recovery_filter_context,
                             attempt_id=recovery_filter_formation_attempt_id,
@@ -3364,6 +3449,55 @@ def main() -> None:
                                 if (message.message_type is RecoveryMessageType.FILTER_FORMATION
                                     and message.formation_attempt_id == recovery_filter_formation_attempt_id
                                     and message.formation_phase is RecoveryFormationPhase.HOLD_READY)}
+                        hold_command_received = {
+                            robot.robot_id for robot in swarm_robots
+                            if any(message.message_type is RecoveryMessageType.FILTER_FORMATION_CONTROL
+                                   and message.formation_attempt_id
+                                   == recovery_filter_formation_attempt_id
+                                   and message.formation_phase is RecoveryFormationPhase.HOLD_COMMAND
+                                   for message in deliveries.get(robot.robot_id, ()))
+                        }
+                        hold_applied = {
+                            robot.robot_id for robot in swarm_robots
+                            if (getattr(robot, 'recovery_filter_formation_hold', False)
+                                and getattr(robot, 'recovery_filter_formation_attempt_id', 0)
+                                == recovery_filter_formation_attempt_id)
+                        }
+                        missing = recovery_filter_formation_expected_ids - held
+                        hold_diagnostic = (recovery_filter_formation_attempt_id,
+                                           tuple(sorted(held)), tuple(sorted(missing)),
+                                           tuple(sorted(hold_command_received)),
+                                           tuple(sorted(hold_applied)))
+                        if hold_diagnostic != recovery_filter_formation_last_hold_diagnostic:
+                            recovery_filter_formation_last_hold_diagnostic = hold_diagnostic
+                            print('[RecoveryFilterHoldStatus] '
+                                  f'attempt={recovery_filter_formation_attempt_id} '
+                                  f'expected={sorted(recovery_filter_formation_expected_ids)} '
+                                  f'ready={sorted(held)} missing={sorted(missing)} '
+                                  f'hold_command_received={sorted(hold_command_received)} '
+                                  f'hold_applied={sorted(hold_applied)}')
+                            # This is diagnostic-only.  Marker completion
+                            # remains solely the packet-derived ``held`` set.
+                            for robot_id in sorted(missing):
+                                robot = robots_by_id.get(robot_id)
+                                if robot is None:
+                                    continue
+                                hold_position = getattr(robot, 'recovery_filter_hold_position', None)
+                                displacement = (None if hold_position is None else
+                                                robot.position.distance_to(hold_position))
+                                print('[RecoveryFilterHoldMissing] '
+                                      f'id={robot_id} role={robot.role} '
+                                      f'role_frozen={getattr(robot, "role_frozen", False)} '
+                                      f'initial_hold={getattr(robot, "recovery_initial_shepherd_hold", False)} '
+                                      f'filter_hold={getattr(robot, "recovery_filter_formation_hold", False)} '
+                                      f'physics_observed={getattr(robot, "recovery_filter_hold_physics_observed", False)} '
+                                      f'hold_ready={getattr(robot, "recovery_filter_hold_ready", False)} '
+                                      f'phase={getattr(robot, "recovery_filter_formation_phase", None)} '
+                                      f'session={getattr(robot, "recovery_filter_formation_session_id", None)} '
+                                      f'attempt={getattr(robot, "recovery_filter_formation_attempt_id", None)} '
+                                      f'displacement={displacement} '
+                                      f'velocity={robot.velocity.length():.6f} '
+                                      f'acceleration={robot.acceleration.length():.6f}')
                         if (recovery_filter_formation_expected_ids
                                 and recovery_filter_formation_expected_ids.issubset(held)):
                             outgoing_complete = build_filter_formation_control(
@@ -3372,8 +3506,8 @@ def main() -> None:
                                 phase=RecoveryFormationPhase.FORMATION_COMPLETE,
                                 sequence=recovery_filter_formation_control_sequence + 1,
                                 timestamp=environment.simulation_time)
-                            relay_recovery_broadcast_round(
-                                swarm_robots, {root_marker.robot_id: outgoing_complete},
+                            complete_deliveries = relay_recovery_broadcast_round(
+                                (anchor, *swarm_robots), {root_marker.robot_id: outgoing_complete},
                                 environment.COMM_RANGE, environment.simulation_time,
                                 DMLST_MESSAGE_TIMEOUT, line_of_sight=_marker_sensor_line_of_sight,
                                 anchor_id=recovery_filter_context.anchor_id,
@@ -3383,6 +3517,13 @@ def main() -> None:
                                 exploration_session_id=recovery_filter_context.exploration_session_id,
                                 recovery_session_id=recovery_filter_context.recovery_session_id,
                                 received_messages_by_robot=recovery_filter_received)
+                            for robot in (anchor, *swarm_robots):
+                                apply_filter_formation_control(
+                                    robot, complete_deliveries.get(robot.robot_id, ()),
+                                    recovery_filter_context,
+                                    attempt_id=recovery_filter_formation_attempt_id,
+                                    current_time=environment.simulation_time,
+                                    timeout=DMLST_MESSAGE_TIMEOUT)
                             # Do not authorize RSM from the Marker-local
                             # decision alone.  The Anchor must receive this
                             # same fixed-size COMPLETE packet directly.
@@ -3445,7 +3586,7 @@ def main() -> None:
                     sequence=recovery_filter_formation_control_sequence,
                     timestamp=environment.simulation_time)
                 complete_deliveries = relay_recovery_broadcast_round(
-                    swarm_robots, {root_marker.robot_id: complete}, environment.COMM_RANGE,
+                    (anchor, *swarm_robots), {root_marker.robot_id: complete}, environment.COMM_RANGE,
                     environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
                     line_of_sight=_marker_sensor_line_of_sight,
                     anchor_id=recovery_filter_context.anchor_id,
@@ -3455,10 +3596,11 @@ def main() -> None:
                     exploration_session_id=recovery_filter_context.exploration_session_id,
                     recovery_session_id=recovery_filter_context.recovery_session_id,
                     received_messages_by_robot=recovery_filter_received)
-                apply_filter_formation_control(
-                    anchor, complete_deliveries.get(anchor.robot_id, ()), recovery_filter_context,
-                    attempt_id=recovery_filter_formation_attempt_id,
-                    current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT)
+                for robot in (anchor, *swarm_robots):
+                    apply_filter_formation_control(
+                        robot, complete_deliveries.get(robot.robot_id, ()), recovery_filter_context,
+                        attempt_id=recovery_filter_formation_attempt_id,
+                        current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT)
                 if (getattr(anchor, 'recovery_filter_formation_complete', False)
                         and getattr(anchor, 'recovery_filter_formation_attempt_id', 0)
                         == recovery_filter_formation_attempt_id):
@@ -3518,6 +3660,7 @@ def main() -> None:
                         recovery_filter_formation_stable_rounds = 0
                         recovery_filter_formation_expected_ids = frozenset()
                         recovery_filter_formation_hold_sent = False
+                        recovery_filter_formation_last_hold_diagnostic = None
                         recovery_filter_received.clear()
                         anchor_motion_mode = 'RECOVERY_FILTER_FORMATION'
                         print('[RecoveryFilterFormationRetry] '
@@ -3563,6 +3706,7 @@ def main() -> None:
                     recovery_filter_formation_expected_ids = frozenset()
                     recovery_filter_formation_hold_sent = False
                     recovery_filter_formation_abort_sent = False
+                    recovery_filter_formation_last_hold_diagnostic = None
                     recovery_filter_formation_retry_count = 0
                     recovery_filter_formation_complete = False
                     recovery_filter_received.clear()
@@ -3750,7 +3894,9 @@ def main() -> None:
                     recovery_start_next_broadcast_at = (
                         environment.simulation_time + RECOVERY_START_BROADCAST_INTERVAL
                     )
-                elif not recovery_start_acknowledged:
+                elif (not recovery_start_acknowledged
+                      and recovery_start_sent_count >= RECOVERY_START_MAX_RETRANSMISSIONS
+                      and environment.simulation_time >= recovery_start_next_broadcast_at):
                     # Exhausting the retry budget is a visible failure state,
                     # never implicit confirmation or permission to return.
                     recovery_anchor_return_phase = 'RSM_ACK_FAILED'
@@ -6572,8 +6718,12 @@ def main() -> None:
                     if (decision is not None and decision.allowed
                             and robot.tree_state == TreeState.LEAF
                             and not robot.dmlst_recovery_complete
+                            and not getattr(robot, 'recovery_initial_shepherd_hold', False)
                             and not getattr(robot, 'recovery_filter_formation_hold', False)
                             and not getattr(robot, 'recovery_boundary_hold', False)
+                            and not getattr(robot, 'dmlst_handover_motion_blocked', False)
+                            and getattr(robot, 'dmlst_parent_valid', False)
+                            and getattr(robot, 'dmlst_parent_confirmation', None) is not None
                             and (getattr(robot, 'conditional_recruitment_session_id', None)
                                  != robot.dmlst_session_id
                                  or (getattr(robot, 'recovery_target_member', False)
@@ -6593,7 +6743,7 @@ def main() -> None:
                                           * environment.COMM_RANGE)
                         result = integrate_dmlst_local_command(
                             robot, decision.dmlst_command_velocity_local,
-                            substep_dt, swarm_robots, DMLST_MAX_SPEED,
+                            substep_dt, (anchor, *swarm_robots), DMLST_MAX_SPEED,
                             max_step_distance=comm_margin,
                         )
                         if result['reasons']:
@@ -6601,6 +6751,18 @@ def main() -> None:
                             if substep_index == 0:
                                 print(f'[DMLSTLeafStopped] id={robot.robot_id} '
                                       f'reasons={sorted(result["reasons"])}')
+                        if (DMLST_COLLISION_AVOIDANCE_ENABLED
+                                and getattr(robot, 'dmlst_avoidance_applied', False)
+                                and substep_index == 0):
+                            displacement = robot.position.distance_to(robot.previous_position)
+                            print('[DMLSTAvoidanceMotion] '
+                                  f'id={robot.robot_id} session={robot.dmlst_session_id} '
+                                  f'command=({robot.dmlst_command_velocity_local[0]:.3f},'
+                                  f'{robot.dmlst_command_velocity_local[1]:.3f}) '
+                                  f'realized=({result["realized_velocity"].x:.3f},'
+                                  f'{result["realized_velocity"].y:.3f}) '
+                                  f'displacement={displacement:.6f} '
+                                  f'physics_reasons={sorted(result["reasons"])}')
                         elif result['moved'] and substep_index == 0:
                             print(f'[DMLSTNavigation] id={robot.robot_id} '
                                   f'hop={robot.recovery_hop} '
@@ -6636,43 +6798,39 @@ def main() -> None:
                     robot.observed_velocity.update(0.0, 0.0)
                     continue
 
-                # Filter Recovery's Dead-end cohort is selected with the
-                # existing Backtracking hop algorithm, but it must never run
-                # legacy repositioning/pressure/following while waiting for
-                # RMM, recruitment, and DMLST initialization.  This latch is
-                # released only for non-targets after finalization or for
-                # active targets when the DMLST runtime becomes ready.
-                if (getattr(robot, 'recovery_initial_shepherd_hold', False)
-                        and getattr(robot, 'recovery_initial_shepherd_session_id', None)
-                        == (recovery_marking_context.session_id
-                            if recovery_marking_context is not None else None)):
-                    robot.previous_position.update(robot.position)
-                    robot.velocity.update(0.0, 0.0)
-                    robot.acceleration.update(0.0, 0.0)
-                    robot.filtered_acceleration.update(0.0, 0.0)
-                    robot.commanded_velocity.update(0.0, 0.0)
-                    robot.observed_velocity.update(0.0, 0.0)
-                    robot.dmlst_command_velocity_local.update(0.0, 0.0)
-                    continue
-
-                # A completed Filter Formation is a physical landmark.  Its
-                # Filter-only members never join the moving target set; FRs
-                # retain this independent hold through Tree construction and
-                # release only once DMLST is ready below.
-                if (getattr(robot, 'recovery_filter_formation_hold', False)
-                        and not getattr(robot, 'role_frozen', False)):
+                # Initial-Shepherd and Filter-Formation holds are independent
+                # protocol facts, but a robot may hold both at once.  They
+                # share one physical stop path so the Initial-Shepherd gate
+                # cannot skip the Filter HOLD_READY observation.
+                initial_shepherd_hold = (
+                    getattr(robot, 'recovery_initial_shepherd_hold', False)
+                    and getattr(robot, 'recovery_initial_shepherd_session_id', None)
+                    == (recovery_marking_context.session_id
+                        if recovery_marking_context is not None else None)
+                )
+                filter_formation_hold = getattr(robot, 'recovery_filter_formation_hold', False)
+                if initial_shepherd_hold or filter_formation_hold:
                     hold_position = getattr(robot, 'recovery_filter_hold_position', None)
-                    # This branch runs inside Physics Integration.  A second
-                    # pass at the same latched position is the earliest point
-                    # at which HOLD_READY may be advertised.
-                    if not getattr(robot, 'recovery_filter_hold_physics_observed', False):
-                        robot.recovery_filter_hold_physics_observed = True
-                    elif (hold_position is not None
-                          and robot.position.distance_to(hold_position) <= 1.0e-6
-                          and robot.velocity.length_squared() <= 1.0e-12
-                          and robot.acceleration.length_squared() <= 1.0e-12):
-                        robot.recovery_filter_hold_ready = True
-                        robot.recovery_filter_formation_phase = int(RecoveryFormationPhase.HOLD_READY)
+                    # This is after SPH force calculation and before every
+                    # ordinary position integrator.  The first pass installs
+                    # a real stop; only a later pass that observes the same
+                    # position and zero physical state may advertise READY.
+                    if filter_formation_hold:
+                        if not getattr(robot, 'recovery_filter_hold_physics_observed', False):
+                            robot.recovery_filter_hold_physics_observed = True
+                        elif (hold_position is not None
+                              and robot.position.distance_to(hold_position) <= 1.0e-6
+                              and robot.velocity.length_squared() <= 1.0e-12
+                              and robot.acceleration.length_squared() <= 1.0e-12
+                              and robot.commanded_velocity.length_squared() <= 1.0e-12
+                              and robot.observed_velocity.length_squared() <= 1.0e-12):
+                            if not getattr(robot, 'recovery_filter_hold_ready', False):
+                                robot.recovery_filter_hold_ready = True
+                                robot.recovery_filter_formation_phase = int(
+                                    RecoveryFormationPhase.HOLD_READY)
+                                print('[RecoveryFilterHoldReady] '
+                                      f'id={robot.robot_id} '
+                                      f'attempt={getattr(robot, "recovery_filter_formation_attempt_id", None)}')
                     robot.previous_position.update(robot.position)
                     robot.velocity.update(0.0, 0.0)
                     robot.acceleration.update(0.0, 0.0)
