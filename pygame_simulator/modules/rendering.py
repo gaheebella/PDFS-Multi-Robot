@@ -7,6 +7,7 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_CENTRALIZED_BFS_RECOVERY,
     DMLST_DRAW_TREE_EDGES,
     DMLST_ROBOT_COLOR,
     LIDAR_MAX_RANGE,
@@ -21,7 +22,7 @@ from pygame_simulator.modules.map_geometry import (
 )
 
 from pygame_simulator.modules.perception import AnchorLidar
-from pygame_simulator.modules.robot_fsm import TreeState
+from pygame_simulator.modules.robot_fsm import RecoveryNavigationPhase, TreeState
 
 
 COLORS = {
@@ -44,6 +45,7 @@ COLORS = {
     "marker_border": (255, 245, 120),
 }
 
+BFS_RECOVERY_TARGET_COLOR = (147, 51, 234)
 DMLST_LEAF_COLOR = (147, 51, 234)
 DMLST_INTERNAL_COLOR = (22, 163, 74)
 DMLST_UNDECIDED_COLOR = (156, 163, 175)
@@ -98,6 +100,8 @@ def get_robot_body_color(robot, anchor):
     if robot.role == 'MARKER':
         return COLORS['marker']
     filter_active, rmm_received, fr, target, target_session = _current_recovery_state(robot)
+    if ENABLE_CENTRALIZED_BFS_RECOVERY and target:
+        return BFS_RECOVERY_TARGET_COLOR
     tree_session_matches_target = (
         target and getattr(robot, 'dmlst_active', False)
         and getattr(robot, 'dmlst_session_id', None) == target_session
@@ -293,6 +297,15 @@ def draw_robots(
 
         # Recovery/DMLST/role priority is represented by one body color only.
         body_color = get_robot_body_color(robot, anchor)
+
+        if ENABLE_CENTRALIZED_BFS_RECOVERY:
+            navigating = (getattr(robot, 'recovery_navigation_phase', None)
+                          is RecoveryNavigationPhase.BOUNDARY_NAVIGATION)
+            boundary = getattr(robot, 'recovery_boundary_active', False)
+            if boundary:
+                pygame.draw.circle(surface, (35, 180, 185), center, ROBOT_DRAW_RADIUS + 3, width=1)
+            if navigating:
+                pygame.draw.circle(surface, (245, 172, 55), center, ROBOT_DRAW_RADIUS + 5, width=1)
 
         # NORMAL: 회색 또는 current Recovery/DMLST body color.
         if robot.role == "NORMAL":

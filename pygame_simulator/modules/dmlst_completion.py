@@ -121,6 +121,7 @@ def evaluate_local_junction_arrival(
         return LocalJunctionArrival(False, 'NOT_FROZEN_RECOVERY_TARGET')
     for jam in tuple(jam_messages):
         if (getattr(jam, 'message_type', None) is not RecoveryMessageType.JAM
+                or getattr(jam, 'sender_id', None) != anchor_id
                 or not is_recovery_broadcast_message_valid(
                     jam, current_time, timeout, anchor_id=anchor_id, marker_id=marker_id,
                     branch_id=branch_id, filter_epoch=filter_epoch,

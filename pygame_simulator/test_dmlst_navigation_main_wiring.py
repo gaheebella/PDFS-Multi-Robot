@@ -10,15 +10,15 @@ class DMLSTNavigationMainWiringTests(unittest.TestCase):
         self.swarm = Path(__file__).with_name('modules').joinpath('swarm_control.py').read_text()
 
     def test_recovery_runs_dynamic_cycle_and_mid_angle_factory(self):
-        start = self.source.index("elif anchor_motion_mode == 'DMLST_RECOVERY':")
-        end = self.source.index('elif anchor_motion_mode == "BACKTRACK_WAIT_SHEPHERD":', start)
+        start = self.source.index("if (recovery_active_at_start and dmlst_recovery_runtime_active")
+        end = self.source.index("state_filter_context =", start)
         recovery = self.source[start:end]
         self.assertIn('run_dynamic_dmlst_round(', recovery)
         self.assertIn('build_dmlst_mid_angle_command_factory(', recovery)
         self.assertIn('line_of_sight=_marker_sensor_line_of_sight', recovery)
 
     def test_recovery_physics_bypasses_sph_and_following(self):
-        start = self.source.index("and anchor_motion_mode == 'DMLST_RECOVERY'")
+        start = self.source.index("# Dynamic DMLST owns the entire physical update")
         end = self.source.index('# 초기화·실패·Recovery 대기', start)
         physics = self.source[start:end]
         self.assertIn('integrate_dmlst_local_command(', physics)

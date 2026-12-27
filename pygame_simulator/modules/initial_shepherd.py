@@ -601,6 +601,7 @@ def form_initial_junction_shepherd_boundaries(
         # 해당 Branch의 Initial Shepherd ID와 봉쇄 완료 상태 저장
         state["initial_shepherd_ids"] = set(frozen_ids)
         state["initial_sealed"] = True
+        state["opened"] = False
 
         print(
             "[InitialShepherdBoundaryLocked] "

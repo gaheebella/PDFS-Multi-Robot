@@ -1119,6 +1119,13 @@ class RecoveryMessageType(IntEnum):
     RECOVERY_STATUS = 12
     RECOVERY_START_ACK = 13
     FILTER_FORMATION_CONTROL = 14
+    FILTER_CONTROL_RELAY = 15
+    FILTER_STATUS_RELAY = 16
+
+
+# RECOVERY_STATE uses the existing filter_hop slot. None is an unknown
+# membership report, while 3 explicitly denotes outside a finalized 2-hop Filter.
+RECOVERY_STATE_OUTSIDE_FILTER = 3
 
 
 class RecoveryFormationPhase(IntEnum):
@@ -1198,7 +1205,7 @@ class RecoveryBroadcastMessage:
 # sender/anchor/marker/exploration/recovery/epoch/sequence: 7 uint32,
 # branch: 16 bytes, timestamp: float64, type/rmm-received: 2 uint8, and three
 # optional hops: 3 uint32, optional origin sender: uint32, and four uint8
-# local-state codes. Total 74 bytes, fixed independently of swarm size.
+# local-state codes. Total 84 bytes, fixed independently of swarm size.
 _RECOVERY_BROADCAST_FORMAT = '!IIIIIIId16sBIIIBIBBBBfIBB'
 RECOVERY_BROADCAST_SIZE = struct.calcsize(_RECOVERY_BROADCAST_FORMAT)
 _RECOVERY_MESSAGE_TYPE_CODES = {item.value for item in RecoveryMessageType}
@@ -1276,11 +1283,19 @@ def _validate_recovery_broadcast_message(message):
         # Older direct status packets omit origin; a relayed status must retain
         # it, but schema compatibility is preserved for recorded runs.
         pass
+    elif message.message_type in (RecoveryMessageType.FILTER_CONTROL_RELAY,
+                                  RecoveryMessageType.FILTER_STATUS_RELAY):
+        if message.origin_sender_id is None:
+            raise ValueError('Filter relay requires an origin sender')
+        if (message.message_type is RecoveryMessageType.FILTER_CONTROL_RELAY
+                and message.origin_sender_id != message.marker_id):
+            raise ValueError('Filter control relay requires Marker origin')
     elif message.origin_sender_id is not None:
         raise ValueError('only Recruitment-start control or Recovery Status may carry an origin sender')
     if message.message_type is RecoveryMessageType.RECOVERY_STATE:
-        # A state packet reports exactly the sender's own RMM receipt; it must
-        # not smuggle recruitment, membership, boundary, or completion state.
+        # The sender reports its RMM receipt and optional finalized Filter scope.
+        if message.filter_hop not in (None, 0, 1, 2, RECOVERY_STATE_OUTSIDE_FILTER):
+            raise ValueError('invalid Recovery State Filter code')
         if (message.recruitment_phase is not RecoveryRecruitmentPhaseCode.INACTIVE
                 or message.target_member or message.boundary_active
                 or message.recovery_status is not RecoveryStatusCode.UNKNOWN):
@@ -1386,7 +1401,8 @@ def is_new_recovery_broadcast_message(incoming_message, previous_message):
                 incoming_message.recovery_session_id,
                 incoming_message.formation_attempt_id,
                 (incoming_message.origin_sender_id
-                 if incoming_message.message_type is RecoveryMessageType.RECOVERY_STATUS else None)) != (
+                 if incoming_message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
+                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)) != (
                 previous_message.sender_id, previous_message.message_type,
                 previous_message.anchor_id, previous_message.marker_id,
                 previous_message.branch_id, previous_message.filter_epoch,
@@ -1394,7 +1410,8 @@ def is_new_recovery_broadcast_message(incoming_message, previous_message):
                 previous_message.recovery_session_id,
                 previous_message.formation_attempt_id,
                 (previous_message.origin_sender_id
-                 if previous_message.message_type is RecoveryMessageType.RECOVERY_STATUS else None)):
+                 if previous_message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
+                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)):
             return False
         return incoming_message.sequence > previous_message.sequence
     except (ValueError, TypeError, OverflowError):
@@ -1446,7 +1463,12 @@ def relay_recovery_broadcast_round(
                 continue
             key = (message.sender_id, message.message_type,
                    message.origin_sender_id
-                   if message.message_type is RecoveryMessageType.RECOVERY_STATUS else None)
+                   if message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
+                       RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)
+            if message.message_type in (RecoveryMessageType.FILTER_FORMATION,
+                    RecoveryMessageType.FILTER_FORMATION_CONTROL,
+                    RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY):
+                key += (message.formation_attempt_id,)
             previous = None if store is None else store.get(key)
             if store is not None and not is_new_recovery_broadcast_message(message, previous):
                 continue

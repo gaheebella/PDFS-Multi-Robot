@@ -511,6 +511,11 @@ HEADING_ALIGN_TOLERANCE_DEG = 2.0
 # Mid-angle 물리 적분을 실행한다. UNVERIFIED_SCOPE에서는 Recovery로 전환하지 않는다.
 ENABLE_DMLST_BACKTRACKING = True
 
+# Experimental centralized recovery backend; existing DMLST remains the default.
+ENABLE_CENTRALIZED_BFS_RECOVERY = True
+# Optional comparison mode; False permits connected internal and leaf nodes.
+CENTRALIZED_BFS_LEAF_ONLY = False
+
 # Recovery Filter는 기존 DMLST 복귀 경로와 분리된 선택 기능이다. 기본값을
 # 비활성으로 두어 비교 실험 시 기존 알고리즘의 동작을 그대로 재현한다.
 ENABLE_RECOVERY_FILTER = True
@@ -518,8 +523,8 @@ ENABLE_RECOVERY_FILTER = True
 RECOVERY_FILTER_MIN_CONFIDENCE = 0.55
 RECOVERY_FILTER_STABLE_TIME = 0.5
 # Marker-rooted Filter Formation에 허용하는 최대 통신 Hop 수.
-# Final design starts with a one-hop Filter; larger values remain experiments.
-RECOVERY_FILTER_MAX_HOPS = 1
+# Use the two-hop formation path; set to 1 to select the legacy one-hop path.
+RECOVERY_FILTER_MAX_HOPS = 2
 # Marker-local Filter Formation FSM.  These values govern only the
 # post-Marker-detection Formation attempt, never Branch exploration.
 RECOVERY_FILTER_FORMATION_TIMEOUT = 5.0

@@ -9,13 +9,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from types import SimpleNamespace
 
 from .communication import (
     RecoveryBroadcastMessage,
     RecoveryMessageType,
+    RECOVERY_STATE_OUTSIDE_FILTER,
     is_recovery_broadcast_message_valid,
 )
 from .robot_fsm import RecruitmentPhase, TreeState, RecoveryNavigationPhase
+from .recovery_target_evidence import classify_recovery_target
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,137 @@ def compute_recovery_boundary_direction(neighbors, context, *, current_time, tim
         return BoundaryDirectionResult(False, None, 'AMBIGUOUS_LOCAL_BEARING', len(vectors))
     return BoundaryDirectionResult(True, (x / length, y / length),
                                    'DIRECT_RMM_GAP_BEARING', len(vectors))
+
+
+def finalized_filter_state_code(robot, context, *, completed_attempt):
+    """Describe local Filter membership without treating unfinished Formation as outside."""
+    if type(completed_attempt) is not int or completed_attempt <= 0:
+        return None
+    if robot.robot_id == context.root_marker_id:
+        return 0
+    current_attempt = getattr(robot, 'recovery_filter_formation_attempt_id', None) == completed_attempt
+    if (current_attempt
+            and getattr(robot, 'recovery_filter_membership_finalized', False)
+            and getattr(robot, 'recovery_filter_formation_complete', False)
+            and getattr(robot, 'recovery_filter_finalized_session_id', None) == context.recovery_session_id
+            and getattr(robot, 'recovery_filter_formation_session_id', None) == context.recovery_session_id
+            and getattr(robot, 'recovery_filter_epoch', None) == context.filter_epoch
+            and _filter_member_for_context(robot, context)
+            and getattr(robot, 'recovery_filter_hop', None) in (1, 2)):
+        return robot.recovery_filter_hop
+    if current_attempt and _filter_member_for_context(robot, context):
+        return None  # Active local membership without a matching commit is uncertain.
+    return RECOVERY_STATE_OUTSIDE_FILTER
+
+
+def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt, current_time, timeout):
+    """Refresh the interface classification independently of Target selection."""
+    boundary = (finalized_filter_state_code(robot, context, completed_attempt=completed_attempt) in (1, 2)
+                and _self_rmm_received(robot, context)
+                and any(_explicit_direct_rmm_missing(item, context, current_time=current_time,
+                                                     timeout=timeout) for item in neighbors))
+    robot.recovery_boundary_active = robot.recovery_boundary_detected = boundary
+    robot.recovery_boundary_session_id = context.recovery_session_id if boundary else None
+    robot.recovery_boundary_hold = False
+    return boundary
+
+
+def compute_region_navigation_direction(neighbors, context, *, current_time, timeout,
+                                        prefer_outside=False):
+    """Use direct local bearings of RMM-negative peers only, grouped by Filter state."""
+    inside, outside = [], []
+    for item in neighbors:
+        if not _explicit_direct_rmm_missing(item, context, current_time=current_time, timeout=timeout):
+            continue
+        if item.message.filter_hop in (1, 2):
+            inside.append(item)
+        elif item.message.filter_hop == RECOVERY_STATE_OUTSIDE_FILTER:
+            outside.append(item)
+    preferred, other = (outside, inside) if prefer_outside else (inside, outside)
+    return compute_recovery_boundary_direction(preferred or other, context,
+                                                current_time=current_time, timeout=timeout)
+
+
+def compute_filter_target_jam_direction(robot, context, jam_messages, *,
+                                        anchor_relative_position, current_time, timeout,
+                                        expected_attempt):
+    """Use a fresh direct JAM and locally observed Anchor as direction evidence.
+
+    JAM is emitted only after the Anchor's existing Junction-centering gate.
+    An RMM-negative neighbor by itself does not identify a Junction direction,
+    especially for a Filter-only robot. This helper neither releases a hold nor
+    changes a Tree, Target, RMM, or completion state.
+    """
+    _context_valid(context)
+    recovery_context = SimpleNamespace(
+        anchor_id=context.anchor_id, root_id=context.root_marker_id,
+        branch_id=context.branch_id, session_id=context.recovery_session_id)
+    decision = classify_recovery_target(robot, recovery_context, context)
+    frozen_basis = getattr(robot, 'recovery_target_basis', frozenset())
+    direct_rmm_target = (frozen_basis == {'BRANCH_RMM'} and 'BRANCH_RMM' in decision.basis)
+    confirmed_filter = ('FILTER' in decision.basis and type(expected_attempt) is int
+                        and expected_attempt > 0 and expected_attempt ==
+                        getattr(robot, 'recovery_filter_formation_attempt_id', None))
+    if (not (confirmed_filter or direct_rmm_target)
+            or not getattr(robot, 'recovery_target_member', False)
+            or getattr(robot, 'recovery_target_session_id', None) != context.recovery_session_id):
+        return BoundaryDirectionResult(False, None, 'NOT_CONFIRMED_FILTER_TARGET', 0)
+    if anchor_relative_position is None:
+        return BoundaryDirectionResult(False, None, 'ANCHOR_NOT_DIRECTLY_OBSERVED', 0)
+    x, y = anchor_relative_position
+    if not _finite(x, y) or math.hypot(x, y) <= 1e-9:
+        return BoundaryDirectionResult(False, None, 'INVALID_LOCAL_ANCHOR_DIRECTION', 0)
+    for message in tuple(jam_messages or ()):
+        if (getattr(message, 'message_type', None) is RecoveryMessageType.JAM
+                and getattr(message, 'sender_id', None) == context.anchor_id
+                and is_recovery_broadcast_message_valid(
+                    message, current_time, timeout, anchor_id=context.anchor_id,
+                    marker_id=context.root_marker_id, branch_id=context.branch_id,
+                    filter_epoch=context.filter_epoch,
+                    exploration_session_id=context.exploration_session_id,
+                    recovery_session_id=context.recovery_session_id)):
+            length = math.hypot(x, y)
+            return BoundaryDirectionResult(True, (x / length, y / length),
+                                           'DIRECT_CENTERED_ANCHOR_JAM', 1)
+    return BoundaryDirectionResult(False, None, 'NO_VALID_DIRECT_JAM', 0)
+
+
+def check_filter_target_boundary_exit(robot, context, snapshot, graph_input,
+                                      jam_messages, *, anchor_relative_position,
+                                      current_time, timeout, expected_attempt):
+    """Check a Filter target's local direction and centralized leaf exit.
+
+    The caller must supply an already validated current connectivity snapshot;
+    this function does not publish, actuate, or change membership. A leaf
+    removal preserves the paths of all other currently connected tree nodes.
+    """
+    from .centralized_bfs_recovery import BFSNodeState, validate_bfs_snapshot
+
+    direction = compute_filter_target_jam_direction(
+        robot, context, jam_messages, anchor_relative_position=anchor_relative_position,
+        current_time=current_time, timeout=timeout, expected_attempt=expected_attempt)
+    if not direction.valid:
+        return direction
+    if (getattr(robot, 'recovery_filter_formation_hold', False)
+            or getattr(robot, 'recovery_initial_shepherd_hold', False)
+            or getattr(robot, 'role_frozen', False)
+            or getattr(robot, 'dmlst_recovery_complete', False)
+            or getattr(robot, 'recovery_junction_return_complete', False)):
+        return BoundaryDirectionResult(False, None, 'RECOVERY_HOLD_OR_COMPLETE', 0)
+    try:
+        validate_bfs_snapshot(graph_input, snapshot)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return BoundaryDirectionResult(False, None, 'INVALID_TREE', 0)
+    if ((snapshot.recovery_session_id, snapshot.branch_id, snapshot.root_id)
+            != (context.recovery_session_id, context.branch_id, context.root_marker_id)):
+        return BoundaryDirectionResult(False, None, 'TREE_CONTEXT_MISMATCH', 0)
+    rid = robot.robot_id
+    if (snapshot.node_state_by_id.get(rid) is not BFSNodeState.LEAF
+            or rid not in snapshot.connected_ids or snapshot.children_by_id.get(rid)
+            or snapshot.parent_by_id.get(rid) not in snapshot.connected_ids
+            or snapshot.parent_by_id[rid] not in graph_input.connectivity_graph[rid]):
+        return BoundaryDirectionResult(False, None, 'NOT_CONNECTED_TREE_LEAF', 0)
+    return direction
 
 
 def evaluate_recovery_boundary(robot, neighbors, context, *, current_time, timeout):

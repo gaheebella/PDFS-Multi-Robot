@@ -118,7 +118,14 @@ from pygame_simulator.modules.dmlst import (
 from pygame_simulator.modules.dmlst_handover import run_initial_handover_round
 from pygame_simulator.modules.robot_fsm import TreeState
 from pygame_simulator.modules.robot_fsm import RecoveryNavigationPhase
+from pygame_simulator.modules.robot_fsm import RecruitmentPhase
 from pygame_simulator.modules.dmlst_dynamic import run_dynamic_dmlst_round
+from pygame_simulator.modules.centralized_bfs_runtime import (
+    CentralizedBFSRuntime, check_bfs_motion_eligibility,
+)
+from pygame_simulator.modules.centralized_bfs_recovery import BFSNodeState, BFSRecoveryInput, build_bfs_tree
+from pygame_simulator.modules.centralized_bfs_navigation import ParentObservation, combine_bfs_sph_velocity
+from pygame_simulator.modules.centralized_bfs_avoidance import compute_bfs_local_avoidance
 from pygame_simulator.modules.dmlst_navigation import (
     DirectNavigationNeighbor,
     compute_mid_angle_navigation,
@@ -158,16 +165,25 @@ from pygame_simulator.modules.recovery_filter import (
     start_filter_formation_attempt,
     update_recovery_filter_round,
 )
+from pygame_simulator.modules.recovery_filter_two_hop_scheduler import TwoHopFormationScheduler
+from pygame_simulator.modules.recovery_target_evidence import classify_recovery_target
 from pygame_simulator.modules.recovery_boundary import (
     RecoveryBoundaryContext,
     DirectRecoveryBoundaryNeighbor,
     DirectBoundaryNavigationNeighbor,
     can_enter_recovery_boundary_navigation,
     compute_recovery_boundary_direction,
+    compute_filter_target_jam_direction,
+    compute_region_navigation_direction,
+    finalized_filter_state_code,
+    update_dynamic_boundary,
     compute_recovery_gap_navigation,
     compute_recovery_boundary_navigation,
     evaluate_recovery_boundary,
     release_recovery_boundary_hold,
+)
+from pygame_simulator.modules.centralized_bfs_local_safety import (
+    LocalSafetyObservation, motion_safe_radio_graph, validate_local_joint_commands,
 )
 from pygame_simulator.modules.dmlst_recruitment import (
     DirectRecruitmentNeighbor, LocalRecruitmentContext, RecruitmentPolicy,
@@ -789,7 +805,7 @@ def log_recovery_recruitment_ground_truth(swarm_robots, context):
 
 def run_recovery_state_and_boundary_round(
         anchor, swarm_robots, context, filter_context, received_messages, *,
-        sequence, current_time):
+        sequence, current_time, filter_attempt=None):
     """Broadcast each Robot's own RMM receipt and update Boundary holds locally.
 
     The swarm inventory is used only to emulate fixed-size one-hop delivery and
@@ -804,6 +820,8 @@ def run_recovery_state_and_boundary_round(
     )
     outgoing = {}
     for robot in swarm_robots:
+        if ENABLE_CENTRALIZED_BFS_RECOVERY and robot.role == "MARKER":
+            continue
         own_rmm = (getattr(robot, 'recovery_marked', False)
                    and getattr(robot, 'recovery_marking_session_id', None) == context.session_id)
         outgoing[robot.robot_id] = build_recovery_broadcast(
@@ -813,7 +831,9 @@ def run_recovery_state_and_boundary_round(
             recovery_session_id=context.session_id,
             filter_epoch=filter_context.filter_epoch, sequence=sequence,
             timestamp=current_time, message_type=RecoveryMessageType.RECOVERY_STATE,
-            filter_hop=None, recruitment_hop=None, recovery_hop=None,
+            filter_hop=(finalized_filter_state_code(robot, boundary_context, completed_attempt=filter_attempt)
+                        if ENABLE_CENTRALIZED_BFS_RECOVERY else None),
+            recruitment_hop=None, recovery_hop=None,
             rmm_received=own_rmm,
         )
     deliveries = relay_recovery_broadcast_round(
@@ -825,6 +845,8 @@ def run_recovery_state_and_boundary_round(
         recovery_session_id=context.session_id,
         received_messages_by_robot=received_messages,
     )
+    if ENABLE_CENTRALIZED_BFS_RECOVERY:
+        return deliveries, boundary_context
     for robot in swarm_robots:
         observation = build_individual_observation(
             robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
@@ -1009,6 +1031,437 @@ def build_dmlst_mid_angle_command_factory(anchor, swarm_robots, context,
     return command_for
 
 
+def open_next_recovery_branch(branch_order, branch_states, active_branch_id, robots_by_id,
+                              next_exploration_session):
+    next_id = find_next_unvisited_branch(branch_order, branch_states)
+    if next_id is None or next_id == active_branch_id or branch_states[next_id]['opened']:
+        return None
+    print(f'[RecoveryNextBranchSelected] [RecoveryNextBranchOpening] branch={next_id}')
+    open_selected_branch(next_id, branch_states, robots_by_id,
+                         exploration_session_id=next_exploration_session)
+    print(f'[RecoveryNextBranchOpened] branch={next_id}')
+    return next_id
+
+
+def prepare_swarm_sph(robots, reference_density):
+    grid = environment.build_physics_grid(robots)
+    environment.compute_densities(robots, grid)
+    environment.compute_pressures(robots, reference_density)
+    compute_sph_only_forces(robots, grid, reference_density)
+
+
+def recovery_sph_metrics(swarm, target_ids, tracking_accelerations):
+    """Measure crowding for pairs involving a recovery target, without steering."""
+    targets = [robot for robot in swarm if robot.robot_id in target_ids]
+    if not targets:
+        return {}
+    closest = []
+    overlaps = []
+    for robot in targets:
+        nearest = float('inf')
+        for peer in swarm:
+            if peer is robot:
+                continue
+            distance = robot.position.distance_to(peer.position)
+            nearest = min(nearest, distance)
+            if peer.robot_id in target_ids and peer.robot_id < robot.robot_id:
+                continue
+            depth = robot.radius + peer.radius - distance
+            if depth > 0:
+                overlaps.append(depth)
+        if math.isfinite(nearest):
+            closest.append(nearest)
+
+    def average(values):
+        return sum(values) / len(values) if values else 0.0
+
+    return dict(
+        min_center=min(closest, default=0.0), mean_nearest=average(closest),
+        overlap_pairs=len(overlaps), mean_depth=average(overlaps), max_depth=max(overlaps, default=0.0),
+        mean_density=average([r.density for r in targets]),
+        mean_pressure_accel=average([getattr(r, 'last_sph_pressure_force', 0.0) for r in targets]),
+        mean_viscosity_accel=average([getattr(r, 'last_sph_viscosity_force', 0.0) for r in targets]),
+        mean_candidate_tracking_accel=average(list(tracking_accelerations.values())),
+    )
+
+
+def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
+                                       boundary_context, state_deliveries, current_time, dt,
+                                       jam_deliveries=None, filter_attempt=None,
+                                       sph_accelerations=None):
+    """Build one physics-substep BFS snapshot and independent local commands."""
+    context = runtime.context
+    by_id = {robot.robot_id: robot for robot in robots}
+    root = by_id.get(context.root_id)
+    tree = runtime.refresh(robots, root=root, anchor_id=anchor.robot_id,
+                           comm_range=environment.COMM_RANGE,
+                           line_of_sight=_marker_sensor_line_of_sight)
+    commands = {}
+    nodes = (anchor, *swarm_robots)
+    jam_deliveries = jam_deliveries or {}
+    # Each sensor adapter exposes only observer-local information to the
+    # centralized safety calculation. The graph remains a separate input.
+    local_observations = {}
+    for node in nodes:
+        if node.robot_id not in runtime.active_ids | runtime.boundary_ids | {context.root_id}:
+            continue
+        individual = build_individual_observation(node, nodes, anchor, ROBOT_SENSING_RANGE)
+        # Cover a full radio link and one possible endpoint displacement.
+        obstacles = replace(build_local_obstacle_observation(
+            node, nodes, anchor, sensing_range=environment.COMM_RANGE + dt * DMLST_MAX_SPEED),
+            robot_neighbors=())
+        neighbors = {item.robot_id: item for item in individual.neighbors}
+        for item in obstacles.robot_neighbors:
+            neighbors[item.robot_id] = item
+        own_velocity = node.velocity.rotate(-node.heading_deg)
+        local_observations[node.robot_id] = (individual, LocalSafetyObservation(
+            node.robot_id, node.radius, neighbors, obstacles, tuple(own_velocity)))
+    for rid in sorted(runtime.active_ids):
+        robot = by_id[rid]
+        if runtime.exit_arrived(robot):
+            robot.recovery_boundary_active = robot.recovery_boundary_detected = False
+            robot.recovery_boundary_direction_local = None
+            robot.recovery_boundary_direction_valid = False
+            if robot.role == 'SHEPHERD':
+                release_robot_to_normal(robot)
+                if sph_accelerations is not None:
+                    robot.acceleration.update(sph_accelerations[rid])
+            robot.mode = RobotMode.EXPLORATION
+            print(f'[BFSBoundaryExited] id={rid} session={context.session_id}')
+    tree = runtime.tree.snapshot
+
+    directions = {}
+    if (ENABLE_RECOVERY_BOUNDARY_NAVIGATION and boundary_context is not None
+            and (boundary_context.recovery_session_id, boundary_context.branch_id,
+                 boundary_context.root_marker_id, boundary_context.anchor_id)
+            == (context.session_id, context.branch_id, context.root_id, context.anchor_id)):
+        for rid in sorted(runtime.active_ids):
+            robot = by_id[rid]
+            local, local_safety = local_observations[rid]
+            neighbors = []
+            for message in state_deliveries.get(rid, ()):
+                item = local_safety.neighbors.get(message.sender_id)
+                other = by_id.get(message.sender_id)
+                if (item is None or other is None or other is root
+                        or item.distance > environment.COMM_RANGE):
+                    continue
+                x, y = item.relative_position
+                neighbors.append(DirectRecoveryBoundaryNeighbor(
+                    message, x, y, math.degrees(math.atan2(y, x)),
+                    _marker_sensor_line_of_sight(other, robot)))
+            update_dynamic_boundary(robot, neighbors, boundary_context, completed_attempt=filter_attempt,
+                                    current_time=current_time, timeout=DMLST_MESSAGE_TIMEOUT)
+            if getattr(robot, 'recovery_junction_return_complete', False):
+                robot.recovery_boundary_direction_local = None
+                robot.recovery_boundary_direction_valid = False
+                continue
+            direction = compute_region_navigation_direction(
+                neighbors, boundary_context, current_time=current_time, timeout=DMLST_MESSAGE_TIMEOUT,
+                prefer_outside=(rid in runtime.boundary_ids or not getattr(robot, 'recovery_marked', False)))
+            # Local states guide entry. Once navigating, a fresh centered
+            # Anchor JAM takes precedence for the final approach.
+            if not direction.valid or rid in runtime.boundary_ids:
+                anchor_pos = local.anchor_relative_position if local.anchor_visible else None
+                jam_direction = compute_filter_target_jam_direction(
+                    robot, boundary_context, jam_deliveries.get(rid, ()),
+                    anchor_relative_position=tuple(anchor_pos) if anchor_pos is not None else None,
+                    current_time=current_time, timeout=DMLST_MESSAGE_TIMEOUT, expected_attempt=filter_attempt)
+                if jam_direction.valid:
+                    direction = jam_direction
+            robot.recovery_boundary_direction_local = direction.direction_local
+            robot.recovery_boundary_direction_valid = direction.valid
+            robot.recovery_boundary_reason = direction.reason
+            if direction.valid:
+                directions[rid] = direction
+            marker = local_safety.neighbors.get(context.root_id)
+            marker_nearby = (marker is not None
+                             and marker.distance <= DMLST_MARKER_GOAL_RADIUS_FACTOR * environment.ROBOT_RADIUS
+                             and context.root_id in runtime.graph_input.connectivity_graph[rid])
+            if marker_nearby:
+                robot.dmlst_marker_goal_reached = True
+            if (rid not in runtime.boundary_ids and direction.valid and marker_nearby
+                    and not getattr(robot, 'recovery_initial_shepherd_hold', False)
+                    and not getattr(robot, 'recovery_filter_formation_hold', False)
+                    and not getattr(robot, 'role_frozen', False)
+                    and runtime.enter_boundary(rid)):
+                robot.recovery_navigation_phase = RecoveryNavigationPhase.BOUNDARY_NAVIGATION
+                print(f'[BFSBoundaryEntered] id={rid} session={context.session_id} source={direction.reason}')
+
+    tracking_accelerations = {}
+
+    def command_velocity(robot, target, parent=None):
+        if sph_accelerations is None:
+            return tuple(target)
+        velocity, tracking = combine_bfs_sph_velocity(
+            robot.velocity.rotate(-robot.heading_deg), target,
+            sph_accelerations[robot.robot_id].rotate(-robot.heading_deg),
+            dt=dt, max_speed=DMLST_MAX_SPEED, max_acceleration=environment.MAX_ACCELERATION,
+            parent=parent, robot_radius=robot.radius)
+        tracking_accelerations[robot.robot_id] = tracking
+        return velocity
+
+    def follow(rid, tree, graph_input):
+        robot = by_id[rid]
+        parent_id = tree.parent_by_id.get(rid)
+        parent = by_id.get(parent_id)
+        link = bool(parent is not None and parent_id in graph_input.connectivity_graph[rid])
+        eligible = check_bfs_motion_eligibility(robot, root, context, runtime.target_ids,
+                                                graph_input, tree, link_valid=link,
+                                                leaf_only=CENTRALIZED_BFS_LEAF_ONLY,
+                                                filter_context=boundary_context)
+        if not eligible.allowed:
+            return None
+        if rid in runtime.boundary_ids:
+            direction = directions.get(rid)
+            if direction is None or dt > DMLST_AVOIDANCE_PREDICTION_TIME:
+                return (0.0, 0.0), 'NO_BOUNDARY_DIRECTION'
+            result = choose_local_avoidance_velocity(
+                pygame.Vector2(direction.direction_local) * DMLST_MAX_SPEED,
+                local_observations[rid][1].obstacles, robot_radius=robot.radius,
+                communication_range=environment.COMM_RANGE,
+                safe_communication_range=environment.COMM_RANGE * DMLST_COMM_SAFETY_RATIO)
+            if not result.movement_allowed:
+                return (0.0, 0.0), result.stop_reason
+            return command_velocity(robot, result.corrected_velocity_local), 'BOUNDARY_NAVIGATION'
+        local = local_observations[rid][0]
+        observed = next((item for item in local.neighbors if item.robot_id == parent_id), None)
+        if observed is None:
+            return None
+        parent_observation = ParentObservation(
+            parent_id, (observed.relative_position.x, observed.relative_position.y),
+            parent.radius, tree.generation, link)
+        obstacles = local_observations[rid][1].obstacles
+        command = compute_bfs_local_avoidance(
+            tree, graph_input, rid, parent_observation, obstacles,
+            observation_generation=tree.generation, robot_radius=robot.radius,
+            recovery_speed=DMLST_MAX_SPEED, dt=dt, communication_range=environment.COMM_RANGE,
+            safe_communication_range=environment.COMM_RANGE * DMLST_COMM_SAFETY_RATIO)
+        target = command.velocity_local
+        if target != (0, 0) or command.reason in ('PARENT_STOP_DISTANCE', 'ZERO_PARENT_DIRECTION'):
+            target = command_velocity(robot, target, parent_observation)
+        return target, command.reason
+
+    risks = {}
+    for rid in sorted(runtime.active_ids):
+        plan = follow(rid, tree, runtime.graph_input)
+        if plan is not None:
+            commands[rid], reason = plan
+            if reason.startswith('AVOIDANCE') or 'SAFE_CANDIDATE' in reason:
+                risks[rid] = 'LinkRisk' if 'PARENT' in reason else 'WallRisk'
+
+    observations = {rid: item[1] for rid, item in local_observations.items()}
+    def check(candidate, velocities):
+        return validate_local_joint_commands(candidate, observations, velocities, dt=dt,
+            comm_range=environment.COMM_RANGE, safe_comm_range=environment.COMM_RANGE * DMLST_COMM_SAFETY_RATIO,
+            collision_margin=DMLST_AVOIDANCE_COLLISION_MARGIN)
+
+    runtime.last_bfs_tracking_acceleration = tracking_accelerations
+    live = runtime.graph_input
+    joint = check(tree, commands)
+    safe_edges, edge_rejections = motion_safe_radio_graph(
+        live.connectivity_graph, observations, commands, dt=dt, comm_range=environment.COMM_RANGE)
+
+    # Rebuild shortest hops on the viable edge set. If it splits, retain only
+    # original tree edges needed to give the disconnected portions a trial
+    # route. Those edges still have to pass the joint check after replanning.
+    proposed = BFSRecoveryInput(context.session_id, context.branch_id, tree.root_id,
+                                live.recovery_target_ids, safe_edges)
+    trial = build_bfs_tree(proposed, generation=tree.generation, preferred_parents=tree.parent_by_id)
+    if trial.connected_ids != tree.connected_ids:
+        outside = tree.connected_ids - trial.connected_ids
+        for rid in tree.connected_ids - {tree.root_id}:
+            parent = tree.parent_by_id[rid]
+            if rid in outside or parent in outside:
+                safe_edges[rid].add(parent)
+                safe_edges[parent].add(rid)
+        proposed = BFSRecoveryInput(context.session_id, context.branch_id, tree.root_id,
+                                    live.recovery_target_ids, safe_edges)
+        trial = build_bfs_tree(proposed, generation=tree.generation, preferred_parents=tree.parent_by_id)
+
+    def moving(result):
+        return sum(v != (0, 0) for rid, v in result.commands.items() if rid in runtime.active_ids)
+
+    graph_changed = trial.parent_by_id != tree.parent_by_id
+    if graph_changed or joint.blocked_ids:
+        replanned = {}
+        for rid in sorted(runtime.active_ids):
+            plan = follow(rid, trial, proposed)
+            if plan is not None:
+                replanned[rid] = plan[0]
+        # The configured margin guides candidate selection. The physical
+        # radio range is the hard bound, including every sequential substep.
+        checked = validate_local_joint_commands(
+            trial, observations, replanned, dt=dt, comm_range=environment.COMM_RANGE,
+            safe_comm_range=environment.COMM_RANGE, collision_margin=DMLST_AVOIDANCE_COLLISION_MARGIN)
+        if moving(checked) > moving(joint):
+            changes = sum(trial.parent_by_id[rid] != tree.parent_by_id[rid] for rid in tree.participant_ids)
+            runtime.tree.publish_reparent(proposed, trial)
+            runtime.parent_switches += changes
+            runtime.graph_input = proposed
+            runtime.last_motion_diagnostics = (len(checked.blocked_ids), sorted(checked.reasons), edge_rejections)
+            if tree.generation % 60 == 1:
+                print(f'[BFSGraphReplanned] session={context.session_id} changes={changes} '
+                      f'movers_before={moving(joint)} movers_after={moving(checked)}')
+            return trial, checked.commands
+    for rid in joint.blocked_ids:
+        risks.setdefault(rid, 'LinkRisk')
+        for child in tree.children_by_id.get(rid, ()):
+            risks.setdefault(child, 'LinkRisk')
+    for rid, risk in sorted(risks.items())[:12]:
+        if rid not in runtime.active_ids or rid not in tree.connected_ids:
+            continue
+        old = tree.parent_by_id[rid]
+        neighbors = observations[rid].neighbors
+        candidates = sorted((pid for pid in runtime.graph_input.connectivity_graph[rid]
+                             if pid != old and pid in neighbors and tree.hop_by_id[pid] == tree.hop_by_id[rid]-1),
+                            key=lambda pid: (neighbors[pid].distance, pid))
+        for pid in candidates:
+            parents = dict(tree.parent_by_id)
+            parents[rid] = pid
+            trial = build_bfs_tree(runtime.graph_input, generation=tree.generation, preferred_parents=parents)
+            plan = follow(rid, trial, runtime.graph_input)
+            if not plan or plan[1] not in ('FOLLOW_PARENT', 'BOUNDARY_NAVIGATION') or plan[0] == (0, 0):
+                continue
+            velocities = dict(commands)
+            velocities[rid] = plan[0]
+            checked = check(trial, velocities)
+            if rid in checked.blocked_ids or checked.blocked_ids - joint.blocked_ids:
+                continue
+            runtime.tree.publish_reparent(runtime.graph_input, trial)
+            runtime.parent_switches += 1
+            tree, commands, joint = trial, velocities, checked
+            print(f'[BFSParentSwitch{risk}] [BFSAlternativeParentSelected] [BFSParentChanged] '
+                  f'[BFSMotionRecomputed] session={context.session_id} robot={rid} old={old} new={pid}')
+            break
+        else:
+            if tree.generation % 60 == 1:
+                print(f'[BFSNoSafeParent] session={context.session_id} robot={rid} reason={risk}')
+    if joint.blocked_ids:
+        for ratio in (0.5, 0.25):
+            slower = dict(commands)
+            for rid in joint.blocked_ids:
+                # Slow the upstream mover first to preserve downstream progress.
+                if tree.children_by_id.get(rid):
+                    slower[rid] = tuple(v * ratio for v in commands[rid])
+            checked = check(tree, slower)
+            if checked.blocked_ids < joint.blocked_ids:
+                joint = checked
+                break
+    if joint.blocked_ids and tree.generation % 60 == 1:
+        tag = '[BFSWallCollisionBlocked]' if 'WALL_COLLISION' in joint.reasons else '[BFSLinkRiskDetected]'
+        print(f'{tag} [BFSJointSafety] blocked={sorted(joint.blocked_ids)} reasons={sorted(joint.reasons)}')
+    runtime.last_motion_diagnostics = (len(joint.blocked_ids), sorted(joint.reasons), edge_rejections)
+    return tree, joint.commands
+
+
+def finalize_two_hop_filter_targets(swarm, context, filter_context, formation, *, bfs_enabled):
+    """Freeze the union of confirmed Filter members and current-session RMM recipients.
+
+    RMM transmission ends at Marker detection. Receipt is not proof of
+    physical Branch coverage. Preserve the legacy non-BFS path.
+    """
+    if (formation is None or formation.context != filter_context
+            or formation.tracker.stage != 'COMPLETE'):
+        raise ValueError('two-hop Filter completion is not verified')
+    index = {robot.robot_id: robot for robot in swarm}
+    expected = formation.tracker.expected
+    if len(index) != len(swarm) or not expected <= index.keys() or not expected:
+        raise ValueError('missing or empty confirmed Filter')
+    decisions = {}
+    for rid in expected:
+        robot = index[rid]
+        decision = classify_recovery_target(robot, context, filter_context)
+        if ('FILTER' not in decision.basis
+                or getattr(robot, 'recovery_filter_formation_attempt_id', None) != formation.tracker.attempt
+                or not getattr(robot, 'recovery_filter_formation_hold', False)
+                or not getattr(robot, 'recovery_filter_hold_ready', False)):
+            raise ValueError('confirmed Filter state or physical hold is missing')
+        if not bfs_enabled and not (getattr(robot, 'recovery_marked', False)
+                                    and getattr(robot, 'recovery_marking_session_id', None) == context.session_id):
+            raise ValueError('DMLST does not support Filter-only targets')
+        decisions[rid] = decision
+    if bfs_enabled:
+        for rid, robot in index.items():
+            if rid in decisions:
+                continue
+            decision = classify_recovery_target(robot, context, filter_context)
+            # Only the tracker-confirmed set may contribute Filter membership.
+            # An unconfirmed Filter flag must not expand the finalized set.
+            if 'BRANCH_RMM' in decision.basis:
+                decisions[rid] = replace(decision, basis=frozenset({'BRANCH_RMM'}))
+    for robot in swarm:
+        if robot.robot_id in decisions:
+            robot.recovery_target_member = True
+            robot.recovery_target_session_id = context.session_id
+            robot.recovery_target_basis = decisions[robot.robot_id].basis
+            robot.recovery_recruitment_phase = RecruitmentPhase.RECRUITED
+    return [index[rid] for rid in sorted(decisions)]
+
+
+def apply_centralized_bfs_physics(robot, runtime, commands, robots_by_id, anchor, swarm_robots, dt):
+    """Apply one BFS-owned substep through the existing collision integrator."""
+    rid = robot.robot_id
+    velocity = commands.get(rid, (0.0, 0.0))
+    if (getattr(robot, 'dmlst_recovery_complete', False)
+            or getattr(robot, 'recovery_boundary_hold', False)
+            or getattr(robot, 'role_frozen', False)):
+        velocity = (0.0, 0.0)
+    snapshot = runtime.tree.snapshot
+    if (rid not in runtime.target_ids
+            or (rid in runtime.active_ids and snapshot.node_state_by_id.get(rid) not in
+                ((BFSNodeState.LEAF,) if CENTRALIZED_BFS_LEAF_ONLY else
+                 (BFSNodeState.LEAF, BFSNodeState.INTERNAL)))
+            or rid not in runtime.active_ids
+            or not getattr(robot, 'recovery_target_member', False)
+            or getattr(robot, 'recovery_target_session_id', None) != runtime.context.session_id):
+        velocity = (0.0, 0.0)
+    parent_id = snapshot.parent_by_id.get(rid) if rid in runtime.active_ids else None
+    parent = robots_by_id.get(parent_id)
+    def observed_tree_links():
+        observation = build_individual_observation(
+            robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+        seen = {item.robot_id: item for item in observation.neighbors}
+        linked_ids = set(snapshot.children_by_id.get(rid, ()))
+        if parent_id is not None:
+            linked_ids.add(parent_id)
+        for linked_id in linked_ids:
+            peer, neighbor = robots_by_id.get(linked_id), seen.get(linked_id)
+            if (peer is None or neighbor is None or neighbor.distance > environment.COMM_RANGE
+                    or not _marker_sensor_line_of_sight(robot, peer)
+                    or not _marker_sensor_line_of_sight(peer, robot)):
+                return False
+        return parent_id is not None
+    check_links = observed_tree_links if rid in runtime.active_ids and parent_id is not None else None
+    already_lost = False
+    if check_links is not None and velocity != (0.0, 0.0) and not check_links():
+        already_lost = True
+        velocity = (0.0, 0.0)
+    robot.following_velocity_local.update(0.0, 0.0)
+    robot.following_type = 'STOP'
+    if velocity != (0.0, 0.0):
+        retried = False
+        for scale in (1.0, 0.5, 0.25):
+            result = integrate_dmlst_local_command(
+                robot, tuple(component * scale for component in velocity), dt, (), DMLST_MAX_SPEED,
+                max_step_distance=max(environment.EPSILON,
+                                      (1.0 - DMLST_COMM_SAFETY_RATIO) * environment.COMM_RANGE),
+                accept_position=check_links)
+            if 'RADIO_LINK_ROLLBACK' not in result['reasons']:
+                if retried:
+                    result['link_step_reduced'] = True
+                return result, False
+            retried = True
+        return result, False
+    robot.previous_position.update(robot.position)
+    robot.velocity.update(0.0, 0.0)
+    robot.acceleration.update(0.0, 0.0)
+    robot.filtered_acceleration.update(0.0, 0.0)
+    robot.commanded_velocity.update(0.0, 0.0)
+    robot.observed_velocity.update(0.0, 0.0)
+    return {'moved': False, 'reasons': frozenset({'TREE_LINK_ALREADY_LOST'} if already_lost else ()),
+            'realized_velocity': pygame.Vector2()}, already_lost
+
+
 def register_marker_crossings(robots, anchor, marker, branch_id, exploration_session_id,
                               marker_axis_offset, previous_offsets, sensing_range, half_width,
                               *, mouth_offset_local=None):
@@ -1169,6 +1622,27 @@ class DMLSTInitializationRuntime:
     discovery_unknown_ids: frozenset[int] = frozenset()
     participant_scope_verified: bool = False
     allow_unverified_scope_recovery: bool = False
+
+
+def advance_centralized_bfs_initialization(runtime, bfs_runtime, robots, robots_by_id,
+                                           anchor, stationary, *, start_acknowledged):
+    """Initialize only after the existing ACK and finalized target ledger."""
+    if (bfs_runtime is None or start_acknowledged is not True
+            or bfs_runtime.context != runtime.context):
+        raise ValueError('BFS requires finalized targets and Recovery Start ACK')
+    if not all(stationary.get(rid) is True for rid in
+               bfs_runtime.target_ids | {runtime.context.root_id}):
+        return {'stage': 'BFS_WAIT', 'waiting': 'physical_stop'}
+    tree = bfs_runtime.refresh(
+        robots, root=robots_by_id.get(runtime.context.root_id), anchor_id=anchor.robot_id,
+        comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+    ready = bool(runtime.participant_scope_verified or runtime.allow_unverified_scope_recovery)
+    runtime.stage = ('READY' if runtime.participant_scope_verified else
+                     'READY_UNVERIFIED_EXPERIMENT' if ready else 'TREE_READY_SCOPE_UNVERIFIED')
+    return {'stage': runtime.stage, 'tree_ready': True, 'ready': ready, 'root_count': 1,
+            'internal_count': sum(s is BFSNodeState.INTERNAL for s in tree.node_state_by_id.values()),
+            'leaf_count': sum(s is BFSNodeState.LEAF for s in tree.node_state_by_id.values()),
+            'undecided_count': len(tree.disconnected_ids)}
 
 
 def advance_dmlst_initialization(runtime, robots, current_time, comm_range, stationary, rng):
@@ -1695,7 +2169,8 @@ def update_distributed_backtracking_states(
 # 및 physics substep을 수행한다. 아래 상태 이름은 중앙 anchor_motion_mode,
 # BacktrackingPhase는 개별 메시지에 전파되는 별도 진행 단계다.
 def main() -> None:
-
+    if ENABLE_CENTRALIZED_BFS_RECOVERY and (not ENABLE_DMLST_BACKTRACKING or not ENABLE_RECOVERY_FILTER):
+        raise ValueError('Centralized BFS requires the existing backtracking and Recovery Filter start/ACK path')
 
     # =========================================================
     # Pygame Simulation Initialization
@@ -1918,6 +2393,11 @@ def main() -> None:
     dmlst_mouth_offset_local = None
     dmlst_marker_offsets = {}
     dmlst_runtime = None
+    bfs_runtime = None
+    live_recovery_filter_context = None
+    live_recovery_marking_context = None
+    live_recovery_filter_attempt = None
+    bfs_commands = {}
     dmlst_stop_ids = set()
     dmlst_stationary_positions = {}
     dmlst_recruitment_context = None
@@ -1966,6 +2446,7 @@ def main() -> None:
     # observations retained by the Marker only; they are never serialized or
     # computed from a global swarm scan.
     recovery_filter_formation_attempt_id = 0
+    two_hop_formation = None
     recovery_filter_formation_started_at = None
     recovery_filter_formation_control_sequence = 0
     recovery_filter_formation_expected_ids = frozenset()
@@ -2318,6 +2799,9 @@ def main() -> None:
         # swarm_robots 순서로 수행된다. 특정 초기/이전 mode의 직접 이동 및 다음
         # 고정 처리 등은 별도 경로이므로 모든 역할의 물리 갱신이 동시라고 보장하지 않는다.
         for substep_index in range(0 if paused else 8):
+            swarm_sph_prepared = False
+            recovery_active_at_start = dmlst_recovery_runtime_active
+            bfs_commands = {}
 
             # 이번 substep에서 Backtracking Shepherd가 NORMAL과 접촉하여 전달한 물리적 가속도를 저장
             backtrack_contact_accelerations: dict[int, pygame.Vector2] = {}
@@ -2748,17 +3232,7 @@ def main() -> None:
                     print("[JunctionReferenceHeading] " f"yaw={junction_reference_yaw_deg:.2f}")
 
                 # 각 Branch의 Initial/Backtracking Shepherd, Marker 및 DFS visit state 초기화
-                branch_states = {
-                    branch["id"]: {
-                        "initial_shepherd_ids": set(),
-                        "backtrack_shepherd_ids": set(),
-                        "initial_sealed": False,
-                        "marker_id": None,
-                        "marker_state": "UNVISITED",
-                        "visit_state": "UNVISITED",
-                    }
-                    for branch in confirmed_branches
-                }
+                branch_states = initialize_runtime_branch_states(confirmed_branches)
 
                 # 등록된 각 Branch의 LiDAR angular sector 출력
                 if confirmed_branches:
@@ -3098,7 +3572,10 @@ def main() -> None:
                         # Swarm에서 가장 앞선 NORMAL을 기준으로 Anchor가 너무 멀리 앞서지 않도록 속도 제한
                         anchor_front_speed_cap, front_robot_id, front_gap, front_robot_speed = (
                             compute_branch_explore_anchor_speed_cap(
-                                observation, robots_by_id, KNOWN_CORRIDOR_WIDTH
+                                observation, robots_by_id, KNOWN_CORRIDOR_WIDTH,
+                                excluded_robot_ids=(bfs_runtime.target_ids - bfs_runtime.exited_ids
+                                                    if ENABLE_CENTRALIZED_BFS_RECOVERY and bfs_runtime is not None
+                                                    else frozenset()),
                             )
                         )
 
@@ -3349,6 +3826,35 @@ def main() -> None:
                                         'RECOVERY_INITIAL_HOLD_FAILED',
                                         'RECOVERY_FILTER_FORMATION_FAILED'):
                 stop_anchor(anchor)
+
+            elif anchor_motion_mode == 'RECOVERY_FILTER_FORMATION' and RECOVERY_FILTER_MAX_HOPS == 2:
+                stop_anchor(anchor)
+                if recovery_filter_context is None or recovery_marking_context is None:
+                    raise RuntimeError('FILTER_FORMATION requires Recovery contexts')
+                if two_hop_formation is None or two_hop_formation.context != recovery_filter_context:
+                    two_hop_formation = TwoHopFormationScheduler(
+                        recovery_filter_context, started_at=environment.simulation_time,
+                        timeout=RECOVERY_FILTER_FORMATION_TIMEOUT, message_timeout=DMLST_MESSAGE_TIMEOUT,
+                        stable_rounds=RECOVERY_FILTER_STABLE_ROUNDS,
+                        max_retries=RECOVERY_FILTER_FORMATION_MAX_RETRIES)
+                formation_state = two_hop_formation.step(
+                    anchor, swarm_robots, now=environment.simulation_time,
+                    comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+                if formation_state == 'COMPLETE':
+                    recovery_filter_formation_complete = True
+                    recovery_start_sequence = 0
+                    recovery_start_sent_count = 0
+                    recovery_start_next_broadcast_at = environment.simulation_time
+                    recovery_start_received.clear()
+                    recovery_start_ack_received.clear()
+                    recovery_start_acknowledged = False
+                    recovery_anchor_return_phase = 'WAIT_RSM_ACK'
+                    anchor_motion_mode = 'RECOVERY_START'
+                    print(f'[TwoHopFilterComplete] observed={sorted(two_hop_formation.tracker.expected)} '
+                          'coverage=UNVERIFIED anchor_received=True')
+                elif formation_state == 'FAILED':
+                    anchor_motion_mode = 'RECOVERY_FILTER_FORMATION_FAILED'
+                    print('[TwoHopFilterFailed] reason=TIMEOUT_OR_RELEASE_ACK_MISSING')
 
             elif anchor_motion_mode == 'RECOVERY_FILTER_FORMATION':
                 # Formation control is a Marker-local protocol.  The loop
@@ -3701,6 +4207,7 @@ def main() -> None:
                     # The Anchor issues only a fixed-size START and stays
                     # stopped until this Marker later broadcasts COMPLETE.
                     recovery_filter_formation_attempt_id = 1
+                    two_hop_formation = None
                     recovery_filter_formation_started_at = environment.simulation_time
                     recovery_filter_formation_control_sequence = 0
                     recovery_filter_formation_expected_ids = frozenset()
@@ -3943,12 +4450,33 @@ def main() -> None:
                     if elapsed >= DMLST_RECRUITMENT_WINDOW and stable < DMLST_RECRUITMENT_STABLE_TIME:
                         print('[FilterRecoveryRecruitmentTimeout] '
                               'status=UNVERIFIED_NO_TREE_INITIALIZATION')
-                    if len(active) > 0 and stable >= DMLST_RECRUITMENT_STABLE_TIME:
-                        targets = []
-                        for robot in swarm_robots:
-                            if finalize_recovery_target_membership(
-                                    robot, dmlst_recruitment_context):
-                                targets.append(robot)
+                    two_hop_ready = (RECOVERY_FILTER_MAX_HOPS == 2 and recovery_start_acknowledged
+                                     and two_hop_formation is not None
+                                     and two_hop_formation.tracker.stage == 'COMPLETE')
+                    can_finalize = two_hop_ready if RECOVERY_FILTER_MAX_HOPS == 2 else bool(active)
+                    if can_finalize and stable >= DMLST_RECRUITMENT_STABLE_TIME:
+                        if RECOVERY_FILTER_MAX_HOPS == 2:
+                            try:
+                                targets = finalize_two_hop_filter_targets(
+                                    swarm_robots, dmlst_recruitment_context, recovery_filter_context,
+                                    two_hop_formation, bfs_enabled=ENABLE_CENTRALIZED_BFS_RECOVERY)
+                            except ValueError as exc:
+                                anchor_motion_mode = 'RECOVERY_FILTER_FORMATION_FAILED'
+                                print(f'[TwoHopTargetFailed] reason={exc}')
+                                continue
+                            filter_count = sum('FILTER' in robot.recovery_target_basis for robot in targets)
+                            rmm_count = sum('BRANCH_RMM' in robot.recovery_target_basis for robot in targets)
+                            overlap = sum({'FILTER', 'BRANCH_RMM'} <= robot.recovery_target_basis for robot in targets)
+                            print(f'[TwoHopTargetScope] filter_targets={filter_count} '
+                                  f'branch_rmm={rmm_count} fr={overlap} '
+                                  f'rmm_only={rmm_count - overlap} filter_only={filter_count - overlap} '
+                                  f'total_targets={len(targets)} scope=UNVERIFIED')
+                        else:
+                            targets = []
+                            for robot in swarm_robots:
+                                if finalize_recovery_target_membership(
+                                        robot, dmlst_recruitment_context):
+                                    targets.append(robot)
                         target_ids = {robot.robot_id for robot in targets}
                         # A Dead-end Initial Shepherd remains held only when
                         # it is an immutable Recovery target.  A locally
@@ -3977,6 +4505,10 @@ def main() -> None:
                         recovery_completion_ledger = RecoveryCompletionLedger(
                             dmlst_recruitment_context.session_id,
                             (robot.robot_id for robot in targets))
+                        if ENABLE_CENTRALIZED_BFS_RECOVERY:
+                            bfs_runtime = CentralizedBFSRuntime(
+                                dmlst_recruitment_context, target_ids,
+                                start_acknowledged=recovery_start_acknowledged)
                         root_marker = robots_by_id.get(dmlst_recruitment_context.root_id)
                         if root_marker is not None:
                             root_marker.initialize_dmlst_recovery(
@@ -4433,8 +4965,13 @@ def main() -> None:
                         and robot.acceleration.length_squared() == 0)
                         for rid, robot in robots_by_id.items() if robot.dmlst_active}
                     try:
-                        status = advance_dmlst_initialization(dmlst_runtime, robots,
-                            environment.simulation_time, environment.COMM_RANGE, stationary, dmlst_rng)
+                        if ENABLE_CENTRALIZED_BFS_RECOVERY:
+                            status = advance_centralized_bfs_initialization(
+                                dmlst_runtime, bfs_runtime, robots, robots_by_id, anchor,
+                                stationary, start_acknowledged=recovery_start_acknowledged)
+                        else:
+                            status = advance_dmlst_initialization(dmlst_runtime, robots,
+                                environment.simulation_time, environment.COMM_RANGE, stationary, dmlst_rng)
                         report = (status.get('stage'), status.get('valid_hops'), status.get('selected_parents'),
                                   status.get('approved_parents'), status.get('undecided_count'), status.get('waiting'),
                                   status.get('failure'), status.get('ready'))
@@ -4471,13 +5008,20 @@ def main() -> None:
                                     robot.recovery_initial_shepherd_hold = False
                             distributed_backtracking_phase = BacktrackingPhase.DMLST_RECOVERY
                             anchor_motion_mode = 'DMLST_RECOVERY'
+                            live_recovery_filter_context = recovery_filter_context
+                            live_recovery_marking_context = recovery_marking_context
+                            live_recovery_filter_attempt = (two_hop_formation.tracker.attempt
+                                                            if two_hop_formation is not None else None)
                             dmlst_recovery_runtime_active = True
                             dmlst_recovery_started_at = environment.simulation_time
                             dmlst_recovery_last_progress_at = environment.simulation_time
+                            if ENABLE_CENTRALIZED_BFS_RECOVERY:
+                                open_next_recovery_branch(branch_order, branch_states, active_branch_id,
+                                                          robots_by_id, dmlst_exploration_session_id + 1)
                             recovery_jam_sequence = 0
                             recovery_jam_next_broadcast_at = None
                             print(f'[DMLSTReady] session={dmlst_runtime.context.session_id} '
-                                  f'motion=DYNAMIC_DMLST '
+                                  f'motion={"CENTRALIZED_BFS" if ENABLE_CENTRALIZED_BFS_RECOVERY else "DYNAMIC_DMLST"} '
                                   f'participant_scope_verified={dmlst_runtime.participant_scope_verified} '
                                   f'experimental_unverified={dmlst_runtime.stage == "READY_UNVERIFIED_EXPERIMENT"}')
                     except (ValueError, TypeError, OverflowError) as exc:
@@ -4553,9 +5097,9 @@ def main() -> None:
                             jam = build_recovery_broadcast(
                                 sender_id=anchor.robot_id, anchor_id=anchor.robot_id,
                                 marker_id=context.root_id, branch_id=context.branch_id,
-                                exploration_session_id=recovery_marking_context.exploration_session_id,
+                                exploration_session_id=live_recovery_marking_context.exploration_session_id,
                                 recovery_session_id=context.session_id,
-                                filter_epoch=recovery_filter_context.filter_epoch,
+                                filter_epoch=live_recovery_filter_context.filter_epoch,
                                 sequence=recovery_jam_sequence, timestamp=environment.simulation_time,
                                 message_type=RecoveryMessageType.JAM,
                                 filter_hop=None, recruitment_hop=None, recovery_hop=None,
@@ -4568,280 +5112,13 @@ def main() -> None:
                                 environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
                                 line_of_sight=_marker_sensor_line_of_sight,
                                 anchor_id=anchor.robot_id, marker_id=context.root_id,
-                                branch_id=context.branch_id, filter_epoch=recovery_filter_context.filter_epoch,
-                                exploration_session_id=recovery_marking_context.exploration_session_id,
+                                branch_id=context.branch_id, filter_epoch=live_recovery_filter_context.filter_epoch,
+                                exploration_session_id=live_recovery_marking_context.exploration_session_id,
                                 recovery_session_id=context.session_id,
                                 received_messages_by_robot=recovery_jam_received)
                             recovery_jam_sequence += 1
                             recovery_jam_next_broadcast_at = (environment.simulation_time
                                                               + RECOVERY_MARKING_BROADCAST_INTERVAL)
-                    # Anchor remains independently stopped.  The scheduler runs
-                    # every physics substep, while Leaf travel is speed/step
-                    # capped below; Tree updates therefore precede each move.
-                    context = dmlst_runtime.context
-                    active = [robot for robot in swarm_robots if robot.dmlst_active and
-                              (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) ==
-                              (context.session_id, context.branch_id, context.root_id)]
-                    # Boundary hold release is a local safety operation, not
-                    # a global-completion gate.  Once this Robot has no child
-                    # dependency/pending handover and retains a confirmed
-                    # Parent path, it may rejoin ordinary DMLST navigation.
-                    if recovery_boundary_context is not None:
-                        for robot in active:
-                            if not getattr(robot, 'recovery_boundary_hold', False):
-                                continue
-                            dependencies_resolved = (
-                                not getattr(robot, 'dmlst_confirmed_child_ids', set())
-                                and not getattr(robot, 'dmlst_pending_child_ids', set())
-                                and not any(record.unresolved for record in
-                                            getattr(robot, 'dmlst_child_dependency_records', {}).values()))
-                            handover_safe = (
-                                getattr(robot, 'dmlst_outgoing_transaction', None) is None
-                                and not getattr(robot, 'dmlst_handover_motion_blocked', False)
-                                and getattr(robot, 'dmlst_parent_valid', False)
-                                and getattr(robot, 'dmlst_parent_confirmation', None) is not None)
-                            if release_recovery_boundary_hold(
-                                    robot, recovery_boundary_context,
-                                    dependencies_resolved=dependencies_resolved,
-                                    handover_safe=handover_safe):
-                                print(f'[RecoveryBoundaryReleased] id={robot.robot_id} '
-                                      'reason=LOCAL_DEPENDENCIES_RESOLVED')
-                    stationary = {
-                        robot.robot_id: (robot.velocity.length_squared() <= 1.0e-12
-                                         and robot.acceleration.length_squared() <= 1.0e-12)
-                        for robot in active
-                    }
-                    direct_static_links = {}
-                    for robot in active:
-                        if robot.robot_id == context.root_id:
-                            direct_static_links[robot.robot_id] = True
-                            continue
-                        local = build_individual_observation(
-                            robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
-                        parent = next((item for item in local.neighbors
-                                       if item.robot_id == robot.dmlst_parent_id), None)
-                        parent_robot = robots_by_id.get(robot.dmlst_parent_id)
-                        direct_static_links[robot.robot_id] = bool(
-                            parent is not None and parent_robot is not None
-                            and _marker_sensor_line_of_sight(robot, parent_robot))
-                    try:
-                        status = run_dynamic_dmlst_round(
-                            robots, environment.COMM_RANGE, environment.simulation_time,
-                            DMLST_MESSAGE_TIMEOUT, context.session_id, context.branch_id,
-                            context.root_id, context.anchor_id,
-                            stationary_verified_by_robot=stationary,
-                            static_links_verified_by_robot=direct_static_links,
-                            tie_break_probability=DMLST_TIE_BREAK_PROBABILITY,
-                            rng=dmlst_rng, retry_interval=0.25,
-                            transaction_timeout=10.0, max_total_retries=10,
-                            navigation_command_factory=build_dmlst_mid_angle_command_factory(
-                                anchor, swarm_robots, context,
-                                recovery_state_deliveries=recovery_state_deliveries,
-                                boundary_context=recovery_boundary_context),
-                            line_of_sight=_marker_sensor_line_of_sight,
-                        )
-                        dmlst_recovery_motion_decisions = status['motion_decisions']
-                        root_marker = robots_by_id.get(context.root_id)
-                        if root_marker is not None:
-                            for robot in active:
-                                if robot.robot_id == context.root_id:
-                                    continue
-                                local = build_individual_observation(
-                                    robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
-                                root_seen = next((item for item in local.neighbors
-                                                  if item.robot_id == context.root_id), None)
-                                completion = evaluate_local_marker_completion(
-                                    robot,
-                                    direct_root_marker_visible=(root_seen is not None
-                                                                and _marker_sensor_line_of_sight(robot, root_marker)),
-                                    direct_root_marker_distance=(root_seen.distance
-                                                                 if root_seen is not None else float('inf')),
-                                    goal_radius=(DMLST_MARKER_GOAL_RADIUS_FACTOR
-                                                 * environment.ROBOT_RADIUS),
-                                    root_path_valid=getattr(robot, 'dmlst_dynamic_path_valid', False),
-                                    mark_recovery_complete=(
-                                        getattr(robot, 'conditional_recruitment_session_id', None)
-                                        != context.session_id
-                                    ),
-                                )
-                                if completion.complete and completion.reason != 'COMPLETE_RELAY':
-                                    dmlst_recovery_last_progress_at = environment.simulation_time
-                                    print(f'[DMLSTRecoveryComplete] id={robot.robot_id} '
-                                          'goal=MARKER_VICINITY relay=RETAINED '
-                                          'branch_return=NOT_PROVEN')
-                                elif completion.marker_goal_reached and substep_index == 0:
-                                    print(f'[FilterRecoveryMarkerGoal] id={robot.robot_id} '
-                                          'junction_return=UNVERIFIED '
-                                          'dfs_transition=BLOCKED')
-                        # A target can stop Recovery movement only after its
-                        # own direct JAM plus locally observed Anchor range.
-                        # Marker vicinity and Boundary state are deliberately
-                        # not inputs to this decision.
-                        for robot in active:
-                            if robot.robot_id == context.root_id:
-                                continue
-                            local = build_individual_observation(
-                                robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
-                            anchor_distance = (local.anchor_relative_position.length()
-                                               if local.anchor_visible else float('inf'))
-                            arrival = evaluate_local_junction_arrival(
-                                robot, recovery_jam_received.get(robot.robot_id, ()),
-                                current_time=environment.simulation_time,
-                                timeout=DMLST_MESSAGE_TIMEOUT, anchor_id=anchor.robot_id,
-                                marker_id=context.root_id, branch_id=context.branch_id,
-                                filter_epoch=recovery_filter_context.filter_epoch,
-                                exploration_session_id=recovery_marking_context.exploration_session_id,
-                                recovery_session_id=context.session_id,
-                                anchor_relative_distance=anchor_distance)
-                            if arrival.arrived and substep_index == 0:
-                                print(f'[RecoveryJunctionArrived] id={robot.robot_id} '
-                                      f'jam_sender={arrival.jam_sender_id}')
-
-                        # Status packets are fixed-size, sender-scoped facts.
-                        # The Root ledger de-duplicates sender IDs and is never
-                        # used as a Branch/VISITED transition in STEP 8.
-                        status_outgoing = {}
-                        for robot in active:
-                            outgoing = []
-                            if not (getattr(robot, 'recovery_target_member', False)
-                                    and getattr(robot, 'recovery_target_session_id', None) == context.session_id):
-                                pass
-                            else:
-                                status_code = (RecoveryStatusCode.JUNCTION_ARRIVED
-                                               if getattr(robot, 'dmlst_junction_return_complete', False)
-                                               else (RecoveryStatusCode.MARKER_REACHED
-                                                     if getattr(robot, 'dmlst_marker_goal_reached', False)
-                                                     else RecoveryStatusCode.IN_PROGRESS))
-                                outgoing.append(build_recovery_broadcast(
-                                    sender_id=robot.robot_id, anchor_id=anchor.robot_id,
-                                    marker_id=context.root_id, branch_id=context.branch_id,
-                                    exploration_session_id=recovery_marking_context.exploration_session_id,
-                                    recovery_session_id=context.session_id,
-                                    filter_epoch=recovery_filter_context.filter_epoch,
-                                    sequence=robot.recovery_status_sequence,
-                                    timestamp=environment.simulation_time,
-                                    message_type=RecoveryMessageType.RECOVERY_STATUS,
-                                    filter_hop=None, recruitment_hop=None, recovery_hop=None,
-                                    rmm_received=False, origin_sender_id=robot.robot_id,
-                                    target_member=True, recovery_status=status_code))
-                                robot.recovery_status_sequence += 1
-                            # Forward every locally retained target report as
-                            # its own fixed-size packet.  ``origin_sender_id``
-                            # makes this a set union rather than a count, so a
-                            # changed Parent cannot duplicate or erase it.
-                            for report in recovery_status_received.get(robot.robot_id, {}).values():
-                                if (report.message_type is not RecoveryMessageType.RECOVERY_STATUS
-                                        or report.recovery_status is not RecoveryStatusCode.JUNCTION_ARRIVED):
-                                    continue
-                                origin = (report.origin_sender_id if report.origin_sender_id is not None
-                                          else report.sender_id)
-                                if origin == robot.robot_id:
-                                    continue
-                                outgoing.append(build_recovery_broadcast(
-                                    sender_id=robot.robot_id, anchor_id=anchor.robot_id,
-                                    marker_id=context.root_id, branch_id=context.branch_id,
-                                    exploration_session_id=recovery_marking_context.exploration_session_id,
-                                    recovery_session_id=context.session_id,
-                                    filter_epoch=recovery_filter_context.filter_epoch,
-                                    sequence=robot.recovery_status_sequence,
-                                    timestamp=environment.simulation_time,
-                                    message_type=RecoveryMessageType.RECOVERY_STATUS,
-                                    filter_hop=None, recruitment_hop=None, recovery_hop=None,
-                                    rmm_received=False, origin_sender_id=origin,
-                                    target_member=True,
-                                    recovery_status=RecoveryStatusCode.JUNCTION_ARRIVED))
-                                robot.recovery_status_sequence += 1
-                            if outgoing:
-                                status_outgoing[robot.robot_id] = tuple(outgoing)
-                        status_deliveries = relay_recovery_broadcast_round(
-                            (anchor, *swarm_robots), status_outgoing, environment.COMM_RANGE,
-                            environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
-                            line_of_sight=_marker_sensor_line_of_sight,
-                            anchor_id=anchor.robot_id, marker_id=context.root_id,
-                            branch_id=context.branch_id, filter_epoch=recovery_filter_context.filter_epoch,
-                            exploration_session_id=recovery_marking_context.exploration_session_id,
-                            recovery_session_id=context.session_id,
-                            received_messages_by_robot=recovery_status_received)
-                        if recovery_completion_ledger is not None:
-                            root_reports = status_deliveries.get(context.root_id, ())
-                            for report in root_reports:
-                                recovery_completion_ledger.record(
-                                    (report.origin_sender_id if report.origin_sender_id is not None
-                                     else report.sender_id), session_id=report.recovery_session_id,
-                                    junction_arrived=(report.recovery_status
-                                                      is RecoveryStatusCode.JUNCTION_ARRIVED))
-                        safe_tree_exit = all(
-                            getattr(robot, 'dmlst_outgoing_transaction', None) is None
-                            and not getattr(robot, 'dmlst_pending_child_ids', set())
-                            and not getattr(robot, 'dmlst_handover_motion_blocked', False)
-                            for robot in active)
-                        recovery_complete_verified = (
-                            recovery_completion_ledger is not None
-                            and recovery_completion_ledger.completion_verified(
-                                participant_scope_verified=dmlst_runtime.participant_scope_verified)
-                            and safe_tree_exit
-                            and recovery_anchor_return_phase == 'JUNCTION_CENTERED')
-                        if recovery_complete_verified:
-                            # No legacy WAIT_SWARM_RETURN/pressure-push path:
-                            # the frozen target aggregate and safe tree exit
-                            # are the only new-Recovery reclosure authority.
-                            recovery_reclosure_authorized = True
-                            dmlst_recovery_runtime_active = False
-                            anchor_motion_mode = 'FINALIZE_BRANCH_RETURN'
-                            print('[RecoveryCompleteVerified] '
-                                  f'session={context.session_id} targets={len(recovery_completion_ledger.target_ids)}')
-                        marker_progress = marker_completion_progress(
-                            participant_scope_verified=dmlst_runtime.participant_scope_verified,
-                            direct_messages=status['root_direct_messages'])
-                        report = (status['leaf_count'], status['invalid_hop_count'],
-                                  status.get('invalid_hop_ids', ()),
-                                  status['handover_started'],
-                                  status['handover'].get('active_outgoing'),
-                                  status['handover'].get('failed_outgoing'),
-                                  marker_progress['state'])
-                        # No transition to WAIT_SWARM_RETURN/FINALIZE_BRANCH_RETURN is
-                        # permitted for the DMLST Filter route.  Those legacy
-                        # modes use Shepherd pressure-push membership, not a
-                        # distributed Recovery completion proof.
-                        junction_progress = junction_return_progress()
-                        if report != dmlst_recovery_last_status and substep_index == 0:
-                            print(f'[DMLSTDynamicRound] session={context.session_id} '
-                                  f'leaf_motion={status["leaf_count"]} '
-                                  f'invalid_hops={status["invalid_hop_count"]} '
-                                  f'invalid_hop_ids={status.get("invalid_hop_ids", ())} '
-                                  f'invalid_hop_reasons={status.get("invalid_hop_reasons", {})} '
-                                  f'handover={status["handover"]} '
-                                  f'completion={marker_progress} '
-                                  f'junction_return={junction_progress.state} '
-                                  f'missing={junction_progress.missing_requirements}')
-                            dmlst_recovery_last_status = report
-                        if status['handover_started_ids']:
-                            print(f'[DMLSTParentHandover] session={context.session_id} '
-                                  f'robots={status["handover_started_ids"]}')
-                        for robot_id, before_state, after_state in status['tree_state_transitions']:
-                            print(f'[DMLSTTreeStateTransition] id={robot_id} '
-                                  f'before={before_state.value} after={after_state.value}')
-                        elapsed = environment.simulation_time - dmlst_recovery_started_at
-                        stalled = environment.simulation_time - dmlst_recovery_last_progress_at
-                        if (not recovery_complete_verified
-                                and len(active) > 1 and status['invalid_hop_count'] >= len(active) - 1):
-                            dmlst_recovery_runtime_active = False
-                            anchor_motion_mode = 'DMLST_RECOVERY_COMMUNICATION_FAILURE'
-                            print('[DMLSTConnectivityFailure] result=COMMUNICATION_FAILURE')
-                        elif not recovery_complete_verified and elapsed >= DMLST_RECOVERY_TIMEOUT:
-                            dmlst_recovery_runtime_active = False
-                            anchor_motion_mode = 'DMLST_RECOVERY_TIMEOUT'
-                            print('[DMLSTRecoveryFailed] result=TIMEOUT')
-                        elif (not recovery_complete_verified and status['leaf_count'] == 0
-                              and stalled >= DMLST_RECOVERY_STALL_TIMEOUT):
-                            dmlst_recovery_runtime_active = False
-                            anchor_motion_mode = 'DMLST_RECOVERY_STALLED'
-                            print('[DMLSTRecoveryFailed] result=MOTION_STALLED')
-                    except (ValueError, TypeError, OverflowError) as exc:
-                        dmlst_recovery_motion_decisions = {}
-                        anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
-                        print(f'[DMLSTDynamicFailed] reason={exc}')
-
             elif anchor_motion_mode in ('DMLST_RECOVERY_TIMEOUT', 'DMLST_RECOVERY_STALLED',
                                         'DMLST_RECOVERY_COMMUNICATION_FAILURE'):
                 # These are explicit failure outcomes, never a Branch-complete
@@ -6094,9 +6371,7 @@ def main() -> None:
                 )
 
                 # 6-13-4. 탐색하면서 열었던 Branch 입구를 다시 Shepherd로 막을 수 있도록 상태 초기화
-                branch_states[active_branch_id]["initial_shepherd_ids"].clear()
-                branch_states[active_branch_id]["initial_sealed"] = False
-                branch_states[active_branch_id]["opened"] = False
+                prepare_branch_reclosure(branch_states[active_branch_id])
                 if recovery_reclosure_authorized:
                     # Re-run the existing physical Initial Shepherd algorithm
                     # for the returning Branch and re-arm the corresponding
@@ -6160,6 +6435,7 @@ def main() -> None:
                         # verified aggregate AND real reclosure.  Preserve
                         # Marker/Initial Shepherd roles while discarding all
                         # old session-local Filter/RMM/DMLST/JAM/status cache.
+                        print(f'[RecoveryBranchReclosed] branch={active_branch_id}')
                         mark_branch_visited(
                             active_branch_id, branch_states,
                             reason='RECOVERY_COMPLETE_AND_RECLOSURE_COMPLETE')
@@ -6195,6 +6471,9 @@ def main() -> None:
                         filter_recruitment_last_change_at = None
                         recovery_completion_ledger = None
                         recovery_boundary_context = None
+                        live_recovery_marking_context = None
+                        live_recovery_filter_attempt = None
+                        live_recovery_filter_context = None
                         recovery_marking_context = None
                         recovery_filter_context = None
                         recovery_anchor_return_phase = 'INACTIVE'
@@ -6233,6 +6512,7 @@ def main() -> None:
 
                 else:
                     # 6-15-3. 다음 Branch를 ACTIVE로 선택하고 해당 입구의 Shepherd를 열어 탐색 가능하게 함
+                    print(f'[NextBranchExplorationStart] branch={next_branch_id}')
                     active_branch_id = next_branch_id
                     select_runtime_branch(active_branch_id, branch_states)
                     # A new exploration session is established before opening
@@ -6241,12 +6521,14 @@ def main() -> None:
                     # history for audit, but make it unusable as a current seed.
                     if ENABLE_DMLST_BACKTRACKING:
                         dmlst_exploration_session_id += 1
-                        invalidate_former_initial_shepherd_seeds(swarm_robots)
+                        invalidate_former_initial_shepherd_seeds(
+                            robot for robot in swarm_robots
+                            if getattr(robot, "initial_shepherd_session_id", None) != dmlst_exploration_session_id
+                            or getattr(robot, "initial_shepherd_branch_id", None) != active_branch_id)
                     open_selected_branch(
                         active_branch_id, branch_states, robots_by_id,
                         exploration_session_id=(dmlst_exploration_session_id
-                                                if ENABLE_DMLST_BACKTRACKING else None),
-                    )
+                                                if ENABLE_DMLST_BACKTRACKING else None))
                     # Filter Formation is deliberately deferred until this
                     # Branch's Marker is reached during Recovery marking.
                     # Exploration must not create a Filter cohort or motion
@@ -6446,6 +6728,10 @@ def main() -> None:
                     if marker_id is not None:
                         release_robot_to_normal(robots_by_id[marker_id])
 
+                # The final return releases every remaining entrance guard.
+                for state in branch_states.values():
+                    state["opened"] = True
+
                 # 6-17-5. Side Branch에서 풀린 NORMAL들의 합류 안정성을 확인하기 위한 count 초기화
                 final_side_merge_stable_count = 0
 
@@ -6587,22 +6873,361 @@ def main() -> None:
 
 
 
+            # Run the Recovery session once per substep, after Anchor control.
+            # Starting a session here takes effect on the following substep.
+            if (recovery_active_at_start and dmlst_recovery_runtime_active
+                    and dmlst_runtime is not None):
+                context = dmlst_runtime.context
+                active = [robot for robot in swarm_robots if robot.dmlst_active and
+                          (robot.dmlst_session_id, robot.dmlst_branch_id, robot.dmlst_root_id) ==
+                          (context.session_id, context.branch_id, context.root_id)]
+                # Boundary hold release is a local safety operation, not
+                # a global-completion gate.  Once this Robot has no child
+                # dependency/pending handover and retains a confirmed
+                # Parent path, it may rejoin ordinary DMLST navigation.
+                if not ENABLE_CENTRALIZED_BFS_RECOVERY and recovery_boundary_context is not None:
+                    for robot in active:
+                        if not getattr(robot, 'recovery_boundary_hold', False):
+                            continue
+                        dependencies_resolved = (
+                            not getattr(robot, 'dmlst_confirmed_child_ids', set())
+                            and not getattr(robot, 'dmlst_pending_child_ids', set())
+                            and not any(record.unresolved for record in
+                                        getattr(robot, 'dmlst_child_dependency_records', {}).values()))
+                        handover_safe = (
+                            getattr(robot, 'dmlst_outgoing_transaction', None) is None
+                            and not getattr(robot, 'dmlst_handover_motion_blocked', False)
+                            and getattr(robot, 'dmlst_parent_valid', False)
+                            and getattr(robot, 'dmlst_parent_confirmation', None) is not None)
+                        if release_recovery_boundary_hold(
+                                robot, recovery_boundary_context,
+                                dependencies_resolved=dependencies_resolved,
+                                handover_safe=handover_safe):
+                            print(f'[RecoveryBoundaryReleased] id={robot.robot_id} '
+                                  'reason=LOCAL_DEPENDENCIES_RESOLVED')
+                stationary = {
+                    robot.robot_id: (robot.velocity.length_squared() <= 1.0e-12
+                                     and robot.acceleration.length_squared() <= 1.0e-12)
+                    for robot in active
+                }
+                direct_static_links = {}
+                for robot in active:
+                    if robot.robot_id == context.root_id:
+                        direct_static_links[robot.robot_id] = True
+                        continue
+                    local = build_individual_observation(
+                        robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                    parent = next((item for item in local.neighbors
+                                   if item.robot_id == robot.dmlst_parent_id), None)
+                    parent_robot = robots_by_id.get(robot.dmlst_parent_id)
+                    direct_static_links[robot.robot_id] = bool(
+                        parent is not None and parent_robot is not None
+                        and _marker_sensor_line_of_sight(robot, parent_robot))
+                try:
+                    if ENABLE_CENTRALIZED_BFS_RECOVERY:
+                        if bfs_runtime is None:
+                            raise ValueError('BFS runtime is unavailable')
+                        prepare_swarm_sph(swarm_robots, reference_density)
+                        swarm_sph_prepared = True
+                        bfs_tree, bfs_commands = run_centralized_bfs_recovery_round(
+                            bfs_runtime, robots, anchor, swarm_robots,
+                            boundary_context=recovery_boundary_context,
+                            state_deliveries=recovery_state_deliveries,
+                            current_time=environment.simulation_time, dt=substep_dt,
+                            jam_deliveries={rid: tuple(packets.values())
+                                            for rid, packets in recovery_jam_received.items()},
+                            filter_attempt=live_recovery_filter_attempt,
+                            sph_accelerations={robot.robot_id: robot.acceleration.copy()
+                                               for robot in swarm_robots})
+                        if substep_index == 0:
+                            print(f'[BFSRuntime] generation={bfs_tree.generation} '
+                                  f'updates={bfs_runtime.update_count} parents={bfs_runtime.parent_switches} '
+                                  f'roles={bfs_runtime.role_switches} connected={len(bfs_tree.connected_ids)} '
+                                  f'disconnected={len(bfs_tree.disconnected_ids)} boundary={len(bfs_runtime.boundary_ids)}')
+                        status = {'motion_decisions': {},
+                                  'leaf_count': sum(s is BFSNodeState.LEAF for s in bfs_tree.node_state_by_id.values()),
+                                  'invalid_hop_count': len(bfs_tree.disconnected_ids),
+                                  'invalid_hop_ids': tuple(sorted(bfs_tree.disconnected_ids)),
+                                  'root_direct_messages': (), 'handover_started': 0,
+                                  'handover_started_ids': (), 'tree_state_transitions': (),
+                                  'handover': {'active_outgoing': 0, 'failed_outgoing': 0}}
+                    else:
+                        status = run_dynamic_dmlst_round(
+                            robots, environment.COMM_RANGE, environment.simulation_time,
+                            DMLST_MESSAGE_TIMEOUT, context.session_id, context.branch_id,
+                            context.root_id, context.anchor_id,
+                            stationary_verified_by_robot=stationary,
+                            static_links_verified_by_robot=direct_static_links,
+                            tie_break_probability=DMLST_TIE_BREAK_PROBABILITY,
+                            rng=dmlst_rng, retry_interval=0.25,
+                            transaction_timeout=10.0, max_total_retries=10,
+                            navigation_command_factory=build_dmlst_mid_angle_command_factory(
+                                anchor, swarm_robots, context,
+                                recovery_state_deliveries=recovery_state_deliveries,
+                                boundary_context=recovery_boundary_context),
+                            line_of_sight=_marker_sensor_line_of_sight,
+                        )
+                    dmlst_recovery_motion_decisions = status['motion_decisions']
+                    root_marker = robots_by_id.get(context.root_id)
+                    if ENABLE_CENTRALIZED_BFS_RECOVERY and root_marker is not None:
+                        for rid in bfs_runtime.active_ids:
+                            robot = robots_by_id[rid]
+                            parent_id = bfs_tree.parent_by_id.get(rid)
+                            parent = robots_by_id.get(parent_id)
+                            live_link = bool(parent is not None
+                                and parent_id in bfs_runtime.graph_input.connectivity_graph[rid]
+                                and _marker_sensor_line_of_sight(robot, parent))
+                            eligible = check_bfs_motion_eligibility(
+                                robot, root_marker, context, bfs_runtime.target_ids,
+                                bfs_runtime.graph_input, bfs_tree, link_valid=live_link,
+                                filter_context=live_recovery_filter_context)
+                            local = build_individual_observation(
+                                robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                            root_seen = next((item for item in local.neighbors
+                                              if item.robot_id == context.root_id), None)
+                            if (eligible.allowed and bfs_tree.node_state_by_id[rid] is BFSNodeState.LEAF
+                                    and root_seen is not None
+                                    and root_seen.distance <= DMLST_MARKER_GOAL_RADIUS_FACTOR * environment.ROBOT_RADIUS
+                                    and _marker_sensor_line_of_sight(robot, root_marker)):
+                                robot.dmlst_marker_goal_reached = True
+                    if root_marker is not None and not ENABLE_CENTRALIZED_BFS_RECOVERY:
+                        for robot in active:
+                            if robot.robot_id == context.root_id:
+                                continue
+                            local = build_individual_observation(
+                                robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                            root_seen = next((item for item in local.neighbors
+                                              if item.robot_id == context.root_id), None)
+                            completion = evaluate_local_marker_completion(
+                                robot,
+                                direct_root_marker_visible=(root_seen is not None
+                                                            and _marker_sensor_line_of_sight(robot, root_marker)),
+                                direct_root_marker_distance=(root_seen.distance
+                                                             if root_seen is not None else float('inf')),
+                                goal_radius=(DMLST_MARKER_GOAL_RADIUS_FACTOR
+                                             * environment.ROBOT_RADIUS),
+                                root_path_valid=getattr(robot, 'dmlst_dynamic_path_valid', False),
+                                mark_recovery_complete=(
+                                    getattr(robot, 'conditional_recruitment_session_id', None)
+                                    != context.session_id
+                                ),
+                            )
+                            if completion.complete and completion.reason != 'COMPLETE_RELAY':
+                                dmlst_recovery_last_progress_at = environment.simulation_time
+                                print(f'[DMLSTRecoveryComplete] id={robot.robot_id} '
+                                      'goal=MARKER_VICINITY relay=RETAINED '
+                                      'branch_return=NOT_PROVEN')
+                            elif completion.marker_goal_reached and substep_index == 0:
+                                print(f'[FilterRecoveryMarkerGoal] id={robot.robot_id} '
+                                      'junction_return=UNVERIFIED '
+                                      'dfs_transition=BLOCKED')
+                    # A target can stop Recovery movement only after its
+                    # own direct JAM plus locally observed Anchor range.
+                    # Marker vicinity and Boundary state are deliberately
+                    # not inputs to this decision.
+                    for robot in active:
+                        if robot.robot_id == context.root_id:
+                            continue
+                        local = build_individual_observation(
+                            robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                        anchor_distance = (local.anchor_relative_position.length()
+                                           if local.anchor_visible else float('inf'))
+                        arrival = evaluate_local_junction_arrival(
+                            robot, recovery_jam_received.get(robot.robot_id, {}).values(),
+                            current_time=environment.simulation_time,
+                            timeout=DMLST_MESSAGE_TIMEOUT, anchor_id=anchor.robot_id,
+                            marker_id=context.root_id, branch_id=context.branch_id,
+                            filter_epoch=live_recovery_filter_context.filter_epoch,
+                            exploration_session_id=live_recovery_marking_context.exploration_session_id,
+                            recovery_session_id=context.session_id,
+                            anchor_relative_distance=anchor_distance)
+                        if arrival.arrived and substep_index == 0:
+                            print(f'[RecoveryJunctionArrived] id={robot.robot_id} '
+                                  f'jam_sender={arrival.jam_sender_id}')
+
+                    # Status packets are fixed-size, sender-scoped facts.
+                    # The Root ledger de-duplicates sender IDs and is never
+                    # used as a Branch/VISITED transition in STEP 8.
+                    status_outgoing = {}
+                    for robot in active:
+                        outgoing = []
+                        if not (getattr(robot, 'recovery_target_member', False)
+                                and getattr(robot, 'recovery_target_session_id', None) == context.session_id):
+                            pass
+                        else:
+                            status_code = (RecoveryStatusCode.JUNCTION_ARRIVED
+                                           if getattr(robot, 'dmlst_junction_return_complete', False)
+                                           else (RecoveryStatusCode.MARKER_REACHED
+                                                 if getattr(robot, 'dmlst_marker_goal_reached', False)
+                                                 else RecoveryStatusCode.IN_PROGRESS))
+                            outgoing.append(build_recovery_broadcast(
+                                sender_id=robot.robot_id, anchor_id=anchor.robot_id,
+                                marker_id=context.root_id, branch_id=context.branch_id,
+                                exploration_session_id=live_recovery_marking_context.exploration_session_id,
+                                recovery_session_id=context.session_id,
+                                filter_epoch=live_recovery_filter_context.filter_epoch,
+                                sequence=robot.recovery_status_sequence,
+                                timestamp=environment.simulation_time,
+                                message_type=RecoveryMessageType.RECOVERY_STATUS,
+                                filter_hop=None, recruitment_hop=None, recovery_hop=None,
+                                rmm_received=False, origin_sender_id=robot.robot_id,
+                                target_member=True, recovery_status=status_code))
+                            robot.recovery_status_sequence += 1
+                        # Forward every locally retained target report as
+                        # its own fixed-size packet.  ``origin_sender_id``
+                        # makes this a set union rather than a count, so a
+                        # changed Parent cannot duplicate or erase it.
+                        for report in recovery_status_received.get(robot.robot_id, {}).values():
+                            if (report.message_type is not RecoveryMessageType.RECOVERY_STATUS
+                                    or report.recovery_status is not RecoveryStatusCode.JUNCTION_ARRIVED):
+                                continue
+                            origin = (report.origin_sender_id if report.origin_sender_id is not None
+                                      else report.sender_id)
+                            if origin == robot.robot_id:
+                                continue
+                            outgoing.append(build_recovery_broadcast(
+                                sender_id=robot.robot_id, anchor_id=anchor.robot_id,
+                                marker_id=context.root_id, branch_id=context.branch_id,
+                                exploration_session_id=live_recovery_marking_context.exploration_session_id,
+                                recovery_session_id=context.session_id,
+                                filter_epoch=live_recovery_filter_context.filter_epoch,
+                                sequence=robot.recovery_status_sequence,
+                                timestamp=environment.simulation_time,
+                                message_type=RecoveryMessageType.RECOVERY_STATUS,
+                                filter_hop=None, recruitment_hop=None, recovery_hop=None,
+                                rmm_received=False, origin_sender_id=origin,
+                                target_member=True,
+                                recovery_status=RecoveryStatusCode.JUNCTION_ARRIVED))
+                            robot.recovery_status_sequence += 1
+                        if outgoing:
+                            status_outgoing[robot.robot_id] = tuple(outgoing)
+                    status_deliveries = relay_recovery_broadcast_round(
+                        (anchor, *swarm_robots), status_outgoing, environment.COMM_RANGE,
+                        environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
+                        line_of_sight=_marker_sensor_line_of_sight,
+                        anchor_id=anchor.robot_id, marker_id=context.root_id,
+                        branch_id=context.branch_id, filter_epoch=live_recovery_filter_context.filter_epoch,
+                        exploration_session_id=live_recovery_marking_context.exploration_session_id,
+                        recovery_session_id=context.session_id,
+                        received_messages_by_robot=recovery_status_received)
+                    if recovery_completion_ledger is not None:
+                        root_reports = status_deliveries.get(context.root_id, ())
+                        for report in root_reports:
+                            recovery_completion_ledger.record(
+                                (report.origin_sender_id if report.origin_sender_id is not None
+                                 else report.sender_id), session_id=report.recovery_session_id,
+                                junction_arrived=(report.recovery_status
+                                                  is RecoveryStatusCode.JUNCTION_ARRIVED))
+                    safe_tree_exit = all(
+                        getattr(robot, 'dmlst_outgoing_transaction', None) is None
+                        and not getattr(robot, 'dmlst_pending_child_ids', set())
+                        and not getattr(robot, 'dmlst_handover_motion_blocked', False)
+                        for robot in active)
+                    if ENABLE_CENTRALIZED_BFS_RECOVERY:
+                        # BFS has no DMLST transactions: an empty active
+                        # Tree is the independently verified exit condition.
+                        safe_tree_exit = not bfs_runtime.active_ids
+                    recovery_complete_verified = (
+                        recovery_completion_ledger is not None
+                        and recovery_completion_ledger.completion_verified(
+                            participant_scope_verified=dmlst_runtime.participant_scope_verified)
+                        and safe_tree_exit
+                        and recovery_anchor_return_phase == 'JUNCTION_CENTERED')
+                    if ENABLE_CENTRALIZED_BFS_RECOVERY and recovery_completion_ledger:
+                        arrived = len(recovery_completion_ledger.arrived_ids)
+                        if getattr(bfs_runtime, 'last_arrival_count', None) != arrived:
+                            bfs_runtime.last_arrival_count = arrived
+                            print(f'[RecoveryProgress] session={context.session_id} arrived={arrived} '
+                                  f'targets={len(bfs_runtime.target_ids)}')
+                            if recovery_completion_ledger.complete:
+                                print(f'[RecoveryAllTargetsArrived] session={context.session_id}')
+                    if recovery_complete_verified:
+                        print(f'[RecoveryComplete] session={context.session_id}')
+                        # No legacy WAIT_SWARM_RETURN/pressure-push path:
+                        # the frozen target aggregate and safe tree exit
+                        # are the only new-Recovery reclosure authority.
+                        recovery_reclosure_authorized = True
+                        dmlst_recovery_runtime_active = False
+                        anchor_motion_mode = 'FINALIZE_BRANCH_RETURN'
+                        print('[RecoveryCompleteVerified] '
+                              f'session={context.session_id} targets={len(recovery_completion_ledger.target_ids)}')
+                    marker_progress = marker_completion_progress(
+                        participant_scope_verified=dmlst_runtime.participant_scope_verified,
+                        direct_messages=status['root_direct_messages'])
+                    report = (status['leaf_count'], status['invalid_hop_count'],
+                              status.get('invalid_hop_ids', ()),
+                              status['handover_started'],
+                              status['handover'].get('active_outgoing'),
+                              status['handover'].get('failed_outgoing'),
+                              marker_progress['state'])
+                    # No transition to WAIT_SWARM_RETURN/FINALIZE_BRANCH_RETURN is
+                    # permitted for the DMLST Filter route.  Those legacy
+                    # modes use Shepherd pressure-push membership, not a
+                    # distributed Recovery completion proof.
+                    junction_progress = junction_return_progress()
+                    if report != dmlst_recovery_last_status and substep_index == 0:
+                        print(f'[DMLSTDynamicRound] session={context.session_id} '
+                              f'leaf_motion={status["leaf_count"]} '
+                              f'invalid_hops={status["invalid_hop_count"]} '
+                              f'invalid_hop_ids={status.get("invalid_hop_ids", ())} '
+                              f'invalid_hop_reasons={status.get("invalid_hop_reasons", {})} '
+                              f'handover={status["handover"]} '
+                              f'completion={marker_progress} '
+                              f'junction_return={junction_progress.state} '
+                              f'missing={junction_progress.missing_requirements}')
+                        dmlst_recovery_last_status = report
+                    if status['handover_started_ids']:
+                        print(f'[DMLSTParentHandover] session={context.session_id} '
+                              f'robots={status["handover_started_ids"]}')
+                    for robot_id, before_state, after_state in status['tree_state_transitions']:
+                        print(f'[DMLSTTreeStateTransition] id={robot_id} '
+                              f'before={before_state.value} after={after_state.value}')
+                    elapsed = environment.simulation_time - dmlst_recovery_started_at
+                    stalled = environment.simulation_time - dmlst_recovery_last_progress_at
+                    if (not recovery_complete_verified
+                            and len(active) > 1 and status['invalid_hop_count'] >= len(active) - 1):
+                        dmlst_recovery_runtime_active = False
+                        anchor_motion_mode = 'DMLST_RECOVERY_COMMUNICATION_FAILURE'
+                        print('[DMLSTConnectivityFailure] result=COMMUNICATION_FAILURE')
+                    elif not recovery_complete_verified and elapsed >= DMLST_RECOVERY_TIMEOUT:
+                        dmlst_recovery_runtime_active = False
+                        anchor_motion_mode = 'DMLST_RECOVERY_TIMEOUT'
+                        print('[DMLSTRecoveryFailed] result=TIMEOUT')
+                    elif (not recovery_complete_verified and status['leaf_count'] == 0
+                          and stalled >= DMLST_RECOVERY_STALL_TIMEOUT):
+                        dmlst_recovery_runtime_active = False
+                        anchor_motion_mode = 'DMLST_RECOVERY_STALLED'
+                        print('[DMLSTRecoveryFailed] result=MOTION_STALLED')
+                except (ValueError, TypeError, OverflowError) as exc:
+                    dmlst_recovery_motion_decisions = {}
+                    dmlst_recovery_runtime_active = False
+                    anchor_motion_mode = 'DMLST_INITIALIZATION_FAILED'
+                    print(f'[DMLSTDynamicFailed] reason={exc}')
+
+            state_filter_context = (live_recovery_filter_context if dmlst_recovery_runtime_active
+                                    else recovery_filter_context)
+            state_marking_context = (live_recovery_marking_context if dmlst_recovery_runtime_active
+                                     else recovery_marking_context)
             # Recovery State is the only source for a neighbor's RMM receipt.
             # It is scheduled independently of RMM itself and never mutates a
             # receiver's own marking fact.  Boundary classification therefore
             # has fresh explicit False reports before DMLST motion begins.
             if (ENABLE_RECOVERY_FILTER
-                    and recovery_marking_context is not None
-                    and recovery_filter_context is not None
-                    and recovery_filter_context.recovery_session_id
-                    == recovery_marking_context.session_id
+                    and state_marking_context is not None
+                    and state_filter_context is not None
+                    and state_filter_context.recovery_session_id
+                    == state_marking_context.session_id
                     and environment.simulation_time >= recovery_state_next_broadcast_at):
                 recovery_state_deliveries, recovery_boundary_context = (
                     run_recovery_state_and_boundary_round(
-                        anchor, swarm_robots, recovery_marking_context,
-                        recovery_filter_context, recovery_state_received,
+                        anchor, swarm_robots, state_marking_context,
+                        state_filter_context, recovery_state_received,
                         sequence=recovery_state_sequence,
                         current_time=environment.simulation_time,
+                        filter_attempt=(live_recovery_filter_attempt if dmlst_recovery_runtime_active
+                                        else two_hop_formation.tracker.attempt
+                                        if two_hop_formation is not None and recovery_filter_formation_complete
+                                        else None),
                     )
                 )
                 recovery_state_sequence += 1
@@ -6650,24 +7275,8 @@ def main() -> None:
             # Anchor는 swarm에서 제외. 고정 Marker/Guard와 Shepherd도 swarm grid와
             # 압력/점성 가속도 계산에는 포함되나 그 가속도가 모두 이동에 쓰이는 것은
             # 아니다. 개별 관측의 local density는 일반 grid 밀도와 이웃 집합이 다르다.
-            # 7-1. 주변 로봇 탐색을 위한 physics spatial grid 생성
-            physics_grid = environment.build_physics_grid(swarm_robots)
-
-            # 각 로봇의 주변 밀도 ρ_i 계산
-            environment.compute_densities(
-                swarm_robots, physics_grid,
-            )
-
-            # 현재 밀도와 기준 밀도로부터 각 로봇의 압력 P_i 계산
-            environment.compute_pressures(
-                swarm_robots, reference_density,
-            )
-
-            # 7-2. 주변 로봇과의 상호작용으로 SPH pressure + viscosity force 계산
-            # NORMAL의 기본 운동은 f_SPH = f_press + f_vis만 사용
-            compute_sph_only_forces(
-                swarm_robots, physics_grid, reference_density,
-            )
+            if not swarm_sph_prepared:
+                prepare_swarm_sph(swarm_robots, reference_density)
 
             # 7-3. [UNVERIFIED: 이전 PUSH] 계산된 contact acceleration이 있을 때 추가
             # 별도의 goal/backtracking force가 아니라 실제 robot-to-robot contact response
@@ -6684,8 +7293,44 @@ def main() -> None:
                 )
                 robot.filtered_acceleration.update(robot.acceleration)
 
+            bfs_moved_count = 0
+            sph_moved_count = 0
             # 7-4. 역할에 따라 각 swarm robot의 실제 motion 처리
             for robot in swarm_robots:
+
+                # BFS owns its frozen recovery targets and root for this entire
+                # substep; none may fall through to SPH or DMLST integration.
+                if (ENABLE_CENTRALIZED_BFS_RECOVERY and bfs_runtime is not None
+                        and dmlst_recovery_runtime_active
+                        and anchor_motion_mode not in (
+                            'RECOVERY_INITIAL_RECRUITMENT', 'RECOVERY_INITIAL_HOLD',
+                            'RECOVERY_INITIAL_RECRUITMENT_FAILED', 'RECOVERY_INITIAL_HOLD_FAILED')
+                        and robot.robot_id in bfs_runtime.target_ids | {bfs_runtime.context.root_id}):
+                    rid = robot.robot_id
+                    if (rid in bfs_runtime.exited_ids and robot.role == 'NORMAL'
+                            and getattr(robot, 'recovery_junction_return_complete', False)):
+                        integrate_sph_only_robot(robot, substep_dt)
+                        continue
+                    snapshot = bfs_runtime.tree.snapshot
+                    result, link_lost = apply_centralized_bfs_physics(
+                        robot, bfs_runtime,
+                        bfs_commands,
+                        robots_by_id, anchor, swarm_robots, substep_dt)
+                    if result['moved']:
+                        bfs_moved_count += 1
+                        dmlst_recovery_last_progress_at = environment.simulation_time
+                        print(f'[BFSPhysicalMotion] id={rid} generation={snapshot.generation} '
+                              f'distance={(robot.position - robot.previous_position).length():.6f}')
+                    if snapshot.generation % 60 == 1 and (
+                            result.get('link_step_reduced') or 'RADIO_LINK_ROLLBACK' in result['reasons']):
+                        print(f'[BFSLinkStepLimited] id={rid} generation={snapshot.generation} '
+                              f'moved={result["moved"]}')
+                    if link_lost:
+                        bfs_commands = {}
+                        dmlst_recovery_runtime_active = False
+                        anchor_motion_mode = 'DMLST_RECOVERY_COMMUNICATION_FAILURE'
+                        print(f'[BFSLinkLost] id={rid} parent={snapshot.parent_by_id.get(rid)}')
+                    continue
 
                 # Dynamic DMLST owns the entire physical update for active
                 # participants. ROOT/UNDECIDED/INTERNAL receive the same hard
@@ -6695,7 +7340,7 @@ def main() -> None:
                 # Legacy gate was: and anchor_motion_mode == 'DMLST_RECOVERY'.
                 # The live runtime latch below supersedes it so Anchor transit
                 # cannot pause individual Recovery navigation.
-                if (ENABLE_DMLST_BACKTRACKING
+                if (ENABLE_DMLST_BACKTRACKING and not ENABLE_CENTRALIZED_BFS_RECOVERY
                         # Navigation is governed by the independently-live
                         # Recovery runtime, not the Anchor's current FSM mode.
                         # This keeps leaf motion valid while the Anchor moves.
@@ -7051,6 +7696,28 @@ def main() -> None:
                 # 다른 로봇과의 비관통 검사를 수행하지 않는다.
                 # 7-5. 위 특수 분기에 해당하지 않는 나머지 로봇의 SPH 속도·위치 적분
                 integrate_sph_only_robot(robot, substep_dt)
+                sph_moved_count += int(robot.position != robot.previous_position)
+
+            if bfs_runtime and dmlst_recovery_runtime_active and bfs_runtime.generation % 60 == 1:
+                snapshot = bfs_runtime.tree.snapshot
+                crowding = recovery_sph_metrics(
+                    swarm_robots, bfs_runtime.target_ids,
+                    getattr(bfs_runtime, 'last_bfs_tracking_acceleration', {}))
+                print(f'[BFSContact] generation={snapshot.generation} ' +
+                      ' '.join(f'{key}={value:.6g}' for key, value in crowding.items()))
+                blocked, reasons, edges = getattr(bfs_runtime, 'last_motion_diagnostics', (0, [], {}))
+                marker_reached = sum(bool(getattr(robots_by_id[rid], 'dmlst_marker_goal_reached', False))
+                                     for rid in bfs_runtime.target_ids)
+                arrived = sum(bool(getattr(robots_by_id[rid], 'recovery_junction_return_complete', False))
+                              for rid in bfs_runtime.target_ids)
+                print(f'[RecoverySPHConcurrent] session={bfs_runtime.context.session_id} '
+                      f'generation={snapshot.generation} targets={len(bfs_runtime.target_ids)} '
+                      f'bfs_moved={bfs_moved_count} sph_moved={sph_moved_count} '
+                      f'parents={bfs_runtime.parent_switches} blocked={blocked} reasons={reasons} '
+                      f'edge_rejections={edges} connected={len(snapshot.connected_ids)-1} '
+                      f'disconnected={len(snapshot.disconnected_ids)} boundary={len(bfs_runtime.boundary_ids)} '
+                      f'exited={len(bfs_runtime.exited_ids)} '
+                      f'marker={marker_reached} junction={arrived}')
 
             if recovery_initial_shepherd_substep_positions:
                 for robot_id, start_position in recovery_initial_shepherd_substep_positions.items():

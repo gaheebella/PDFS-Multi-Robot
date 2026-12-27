@@ -12,6 +12,7 @@ else:
 if PYGAME_AVAILABLE:
     from pygame_simulator.modules import single_junction_sph_dfs_environment as environment
     from pygame_simulator.modules.dfs_logic import (
+        initialize_runtime_branch_states,
         invalidate_former_initial_shepherd_seeds,
         open_selected_branch,
     )
@@ -28,7 +29,8 @@ class FormerInitialShepherdHistoryTests(unittest.TestCase):
         self.marker.role_branch = "B0"
         self.anchor = environment.Robot(0, 10, 99)
         self.anchor.role = "ANCHOR"
-        self.state = {"B0": {"initial_shepherd_ids": {1}, "marker_id": 2}}
+        self.state = initialize_runtime_branch_states([{"id": "B0"}])
+        self.state["B0"].update(initial_shepherd_ids={1}, marker_id=2)
         self.robots = {1: self.guard, 2: self.marker, 99: self.anchor}
 
     def test_release_records_and_preserves_former_guard_history(self):

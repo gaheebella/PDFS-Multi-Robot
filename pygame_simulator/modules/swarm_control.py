@@ -312,6 +312,7 @@ def compute_sph_only_forces(
             robot_i.acceleration.update(0.0, 0.0)
             robot_i.filtered_acceleration.update(0.0, 0.0)
             robot_i.last_sph_pressure_force = 0.0
+            robot_i.last_sph_viscosity_force = 0.0
             robot_i.last_goal_force = 0.0
             continue
         pressure_force = pygame.Vector2()
@@ -403,6 +404,7 @@ def compute_sph_only_forces(
         # 계산된 가속도와 디버깅용 SPH force 정보 저장
         robot_i.filtered_acceleration.update(robot_i.acceleration)
         robot_i.last_sph_pressure_force = pressure_force.length()
+        robot_i.last_sph_viscosity_force = viscosity_force.length()
         robot_i.last_goal_force = 0.0
 
 
@@ -449,23 +451,8 @@ def move_sph_by_axes(
     return robot.position - original, blocked, reasons
 
 
-def integrate_dmlst_local_command(
-    robot: environment.Robot,
-    velocity_local,
-    dt: float,
-    peers,
-    max_speed: float,
-    *,
-    max_step_distance: float | None = None,
-) -> dict:
-    """Integrate exactly one DMLST local command with conservative collision stops.
-
-    This is intentionally not SPH integration: acceleration/contact pressure is
-    discarded, and the caller invokes it only for an already-authorized LEAF.
-    World coordinates are used here solely for physical wall/disk collision
-    simulation.  Any prospective wall, robot-overlap, or step-budget failure
-    returns a zero realized velocity without moving the Robot.
-    """
+def recovery_step_displacement(velocity_local, heading_deg, dt, max_speed, max_step_distance):
+    """Convert one Recovery command to the capped displacement used by physics."""
     if dt <= 0 or not math.isfinite(dt) or not math.isfinite(max_speed) or max_speed < 0:
         raise ValueError('invalid DMLST integration timing or speed')
     try:
@@ -476,14 +463,53 @@ def integrate_dmlst_local_command(
         raise ValueError('invalid local DMLST velocity')
     if local.length() > max_speed:
         local.scale_to_length(max_speed)
-    world = local.rotate(robot.heading_deg)
+    world = local.rotate(heading_deg)
     requested = world * dt
     if max_step_distance is not None:
         if not math.isfinite(max_step_distance) or max_step_distance <= 0:
             raise ValueError('invalid DMLST step distance')
         if requested.length() > max_step_distance:
             requested.scale_to_length(max_step_distance)
-            world = requested / dt
+
+    return requested
+
+
+def preview_recovery_step_wall_risk(robot, velocity_local, dt, max_speed, max_step_distance):
+    """Query the physics mask, without committing motion or publishing collision logs."""
+    delta = recovery_step_displacement(velocity_local, robot.heading_deg, dt, max_speed,
+                                       max_step_distance)
+    target = robot.position + delta
+    if not physical_is_walkable(target, robot.radius, log_collision=False):
+        return 'PIXEL_WALL_ENDPOINT'
+    if delta.x and delta.y:
+        intermediate = robot.position + pygame.Vector2(delta.x, 0)
+        if not physical_is_walkable(intermediate, robot.radius, log_collision=False):
+            return 'PIXEL_WALL_AXIS'
+    return None
+
+
+def integrate_dmlst_local_command(
+    robot: environment.Robot,
+    velocity_local,
+    dt: float,
+    peers,
+    max_speed: float,
+    *,
+    max_step_distance: float | None = None,
+    accept_position=None,
+) -> dict:
+    """Integrate exactly one DMLST local command with conservative collision stops.
+
+    This is intentionally not SPH integration: acceleration/contact pressure is
+    discarded, and the caller invokes it only for an already-authorized LEAF.
+    World coordinates are used here solely for physical wall/disk collision
+    simulation. An optional sensor check can reject the tentative position
+    before it is committed. Any prospective wall, robot-overlap, or step-budget failure
+    returns a zero realized velocity without moving the Robot.
+    """
+    requested = recovery_step_displacement(velocity_local, robot.heading_deg, dt, max_speed,
+                                           max_step_distance)
+    world = requested / dt
 
     old_position = robot.position.copy()
     target = old_position + requested
@@ -523,6 +549,10 @@ def integrate_dmlst_local_command(
         realized.update(0.0, 0.0)
         robot.position.update(old_position)
         reasons.add('WALL')
+    elif accept_position is not None and not accept_position():
+        robot.position.update(old_position)
+        realized.update(0.0, 0.0)
+        reasons.add('RADIO_LINK_ROLLBACK')
     robot.previous_position.update(old_position)
     robot.velocity.update(realized)
     robot.acceleration.update(0.0, 0.0)

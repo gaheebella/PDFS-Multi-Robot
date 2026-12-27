@@ -496,6 +496,8 @@ def compute_branch_explore_anchor_speed_cap(
     observation: LocalObservation,
     robots_by_id: dict[int, environment.Robot],
     corridor_width: float,
+    *,
+    excluded_robot_ids: frozenset[int] = frozenset(),
 ) -> tuple[float, int | None, float, float]:
 
     # 현재 Branch corridor 폭에 여유 margin을 추가하여 선두 NORMAL 후보를 찾을 횡방향 범위 설정
@@ -512,7 +514,7 @@ def compute_branch_explore_anchor_speed_cap(
         observation.relative_positions,
         observation.velocities,
     ):
-        if robot_id == observation.lidar_robot_id:
+        if robot_id == observation.lidar_robot_id or robot_id in excluded_robot_ids:
             continue  # Anchor 자신 제외
 
         robot = robots_by_id[robot_id]

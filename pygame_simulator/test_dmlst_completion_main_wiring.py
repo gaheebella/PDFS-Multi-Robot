@@ -7,8 +7,8 @@ import unittest
 class CompletionMainWiringTests(unittest.TestCase):
     def test_recovery_uses_local_marker_completion_without_branch_success(self):
         source = Path(__file__).with_name('modules').joinpath('final_pdfs.py').read_text()
-        start = source.index("elif anchor_motion_mode == 'DMLST_RECOVERY':")
-        end = source.index("elif anchor_motion_mode in ('DMLST_RECOVERY_TIMEOUT'", start)
+        start = source.index("if (recovery_active_at_start and dmlst_recovery_runtime_active")
+        end = source.index("state_filter_context =", start)
         recovery = source[start:end]
         self.assertIn('evaluate_local_marker_completion(', recovery)
         self.assertIn('marker_completion_progress(', recovery)

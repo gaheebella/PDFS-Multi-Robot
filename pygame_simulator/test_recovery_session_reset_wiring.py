@@ -27,9 +27,9 @@ class RecoverySessionResetWiringTests(unittest.TestCase):
         self.assertIn('preserve_filter = self.recovery_filter_session_id == preserve_session_id', environment)
         self.assertIn('self.recovery_target_session_id == preserve_session_id', environment)
 
-    def test_initial_filter_hop_is_one(self):
+    def test_default_filter_hop_is_two(self):
         config = (ROOT / 'config.py').read_text()
-        self.assertIn('RECOVERY_FILTER_MAX_HOPS = 1', config)
+        self.assertIn('RECOVERY_FILTER_MAX_HOPS = 2', config)
 
 
 if __name__ == '__main__':

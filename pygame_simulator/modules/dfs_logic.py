@@ -26,7 +26,7 @@
 # Anchor-local 각도(도), mouth·입구 좌표(시뮬레이터 거리), axis/tangent를 담고,
 # 별도 junction_reference_yaw_deg는 world 기준 도 단위 heading이다. branch_states
 # 의 ID별 dict에는 initial_shepherd_ids, backtrack_shepherd_ids, initial_sealed,
-# marker_id, marker_state, visit_state가 초기화되며 opened는 입구 개방 시 추가된다.
+# marker_id, marker_state, visit_state 및 물리 입구 상태 opened가 초기화된다.
 # Junction ID/Parent Branch 저장은 이 경로에서 확인되지 않는다.
 # Anchor-local 위치는 world 시뮬레이터 상태에서 생성된 관측이며, 중심/복귀 이동은
 # local odometry와 등록된 local geometry를 사용한다. DFS dict를 각 로봇에
@@ -537,6 +537,27 @@ def create_initial_branch_markers(
 
 
 
+def initialize_runtime_branch_states(branches):
+    """Create independent branch records for a Junction's outgoing geometry.
+
+    opened tracks deliberate guard release until a boundary is locked again.
+    initial_sealed tracks completion of the current formation pass.
+    visit_state is the independent DFS lifecycle.
+    """
+    return {
+        branch["id"]: {
+            "initial_shepherd_ids": set(),
+            "backtrack_shepherd_ids": set(),
+            "initial_sealed": False,
+            "opened": False,
+            "marker_id": None,
+            "marker_state": "UNVISITED",
+            "visit_state": "UNVISITED",
+        }
+        for branch in branches
+    }
+
+
 # Runtime Branch Selection
 # DFS가 선택한 UNVISITED Branch를 ACTIVE로 전환하고, 해당 Branch 탐색 시작 명령을 출력한다.
 # [CURRENT] Main Loop의 선택 단계에서 ID와 중앙 상태 dict를 받는다. UNVISITED만
@@ -586,6 +607,9 @@ def open_selected_branch(
 
     # 선택된 Branch의 현재 상태 가져오기
     state = branch_states[branch_id]
+    if state["opened"]:
+        return
+
 
     # 해당 Branch 입구를 막고 있는 Initial Shepherd ID 집합
     shepherd_ids = set(state["initial_shepherd_ids"])
@@ -649,6 +673,12 @@ def open_selected_branch(
         f"branch={branch_id} "
         f"marker_retained={marker_id}"
     )
+
+
+def prepare_branch_reclosure(state):
+    """Rearm guard formation while preserving the last physical gate state."""
+    state["initial_shepherd_ids"].clear()
+    state["initial_sealed"] = False
 
 
 def invalidate_former_initial_shepherd_seeds(robots) -> None:

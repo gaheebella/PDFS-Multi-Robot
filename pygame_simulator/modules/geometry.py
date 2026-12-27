@@ -134,6 +134,8 @@ def anchor_local_to_world(
 def physical_is_walkable(
     position: pygame.Vector2,
     radius: float,
+    *,
+    log_collision: bool = True,
 ) -> bool:
 
     # 검사할 로봇 중심 위치를 pixel 좌표의 정수값으로 변환
@@ -188,13 +190,14 @@ def physical_is_walkable(
             return False
 
         if mask.get_at((px, py)) == 0:
-            print(
-                "[WallCollisionPixel] "
-                f"position=({position.x:.4f}, {position.y:.4f}) "
-                f"center_pixel=({x}, {y}) "
-                f"blocked_pixel=({px}, {py}) "
-                f"radius={pixel_radius}"
-            )
+            if log_collision:
+                print(
+                    "[WallCollisionPixel] "
+                    f"position=({position.x:.4f}, {position.y:.4f}) "
+                    f"center_pixel=({x}, {y}) "
+                    f"blocked_pixel=({px}, {py}) "
+                    f"radius={pixel_radius}"
+                )
             return False
 
     # 로봇 중심과 외곽의 모든 검사점이 이동 가능한 영역이면

@@ -966,17 +966,7 @@ def main() -> None:
                     print("[JunctionReferenceHeading] " f"yaw={junction_reference_yaw_deg:.2f}")
 
                 # 각 Branch의 Initial/Backtracking Shepherd, Marker 및 DFS visit state 초기화
-                branch_states = {
-                    branch["id"]: {
-                        "initial_shepherd_ids": set(),
-                        "backtrack_shepherd_ids": set(),
-                        "initial_sealed": False,
-                        "marker_id": None,
-                        "marker_state": "UNVISITED",
-                        "visit_state": "UNVISITED",
-                    }
-                    for branch in confirmed_branches
-                }
+                branch_states = initialize_runtime_branch_states(confirmed_branches)
 
                 # 등록된 각 Branch의 LiDAR angular sector 출력
                 if confirmed_branches:
@@ -1863,9 +1853,7 @@ def main() -> None:
                 )
 
                 # 6-13-4. 탐색하면서 열었던 Branch 입구를 다시 Shepherd로 막을 수 있도록 상태 초기화
-                branch_states[active_branch_id]["initial_shepherd_ids"].clear()
-                branch_states[active_branch_id]["initial_sealed"] = False
-                branch_states[active_branch_id]["opened"] = False
+                prepare_branch_reclosure(branch_states[active_branch_id])
 
                 # 6-13-5. 현재 Branch에서 사용한 Backtracking runtime 상태 초기화
                 backtrack_event_valid = False
@@ -2076,6 +2064,9 @@ def main() -> None:
                     marker_id = state["marker_id"]
                     if marker_id is not None:
                         release_robot_to_normal(robots_by_id[marker_id])
+
+                for state in branch_states.values():
+                    state["opened"] = True
 
                 # 6-17-5. Side Branch에서 풀린 NORMAL들의 합류 안정성을 확인하기 위한 count 초기화
                 final_side_merge_stable_count = 0
