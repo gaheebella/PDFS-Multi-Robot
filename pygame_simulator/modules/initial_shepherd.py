@@ -8,17 +8,15 @@
 # Branch 목록 순서대로 미봉쇄 입구를 검사하고, 모든 Branch가 봉쇄되면 각
 # 그룹에서 Marker 1대를 선택해 UNVISITED 표시로 고정한다. 이후 Branch 역순으로
 # DFS 순서를 정하고 선택 Branch의 Shepherd만 NORMAL로 해제하며 Marker를 남긴다.
-# 기존 복귀 뒤 재봉쇄 분기도 있으나 현재 final_pdfs 호출은 이 함수의 필수
-# junction_message_received_ids 인자를 생략하므로 해당 호출에 도달하면 TypeError가
-# 발생한다. 도달 여부는 별도이며 이를 정상적인 재봉쇄로 단정하지 않는다.
+# BFS 재봉쇄는 별도의 Junction-local 슬롯 정착 조건을 만족한 기존 Recovery
+# cohort를 이 함수에 전달하여 기존 입구 커버리지 및 역할 고정을 재사용한다.
 #
 # Branch의 entrance_a/b, midpoint, branch_axis, entrance_tangent는 perception의
 # register_outgoing_branches()에서 Anchor-local로 생성된다. center각 θ에서
 # axis=(cosθ,sinθ), tangent=(-sinθ,cosθ), midpoint=axis×(Junction 깊이/2),
 # 끝점=midpoint±tangent×(기준 통로 폭/2). 거리 단위는 시뮬레이터 거리다.
 # 실제 입구 관측 mouth 끝점과 등록 시 기준 폭으로 만든 entrance 끝점은 구별한다.
-# 이 파일은 목표 slot·행/열·slot 간격, 목표 위치 이동, settled/span/edge/internal
-# gap 또는 complete-row READY 지표를 계산하지 않는다. 중앙에서 현재 관측을 보고
+# 초기 형성 경로는 목표 슬롯 없이 현재 관측에서 후보를 선별한다. 중앙에서
 # 후보를 선별해 Robot 객체를 직접 변경하며, 개별 slot 선택이나 고정 크기 메시지로
 # 역할 명령을 전달하는 구현은 없다. broadcast 수신 ID 인자는 현재 판정에 미사용이다.
 #
@@ -32,6 +30,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pygame
 
@@ -52,15 +51,16 @@ from pygame_simulator.modules.perception import (
 from pygame_simulator.modules.utils import role_debug
 
 
-# 로봇이 특정 Branch 입구 영역에 들어왔는지 판단하여 Initial Shepherd 후보로 선택한다.
-# Branch 입구 폭 안에 있으면서 입구보다 너무 뒤쪽에 있지 않으면 True를 반환한다.
-# 한 번 입구를 지나 Branch 안쪽으로 깊게 들어간 로봇도 계속 후보로 인정한다.
-# ① 입구 폭 안에 있는가(lateral) → ② 입구에 도달했거나 안쪽으로 들어갔는가(depth) → 둘 다 만족하면 Initial Shepherd 후보
-# [CURRENT] form_initial_junction_shepherd_boundaries()의 후보 필터. 입력은
-# Anchor-local 위치와 등록 Branch geometry, 반환은 입구 영역 포함 여부다.
-# offset=p-midpoint, depth=offset·axis, lateral=offset·tangent, 폭=|b-a|.
-# |lateral|<=폭/2+반경+측방 margin 및 depth>=-(반경+깊이 margin)을 요구한다.
-# 깊이에 상한은 없으므로 입구 단면 위에 실제로 모였는지까지 확인하지 않는다.
+def branch_entrance_capture_limits(branch: dict) -> tuple[float, float]:
+    """Return the lateral half-extent and minimum recruitment depth."""
+    half_width = 0.5 * branch["entrance_a"].distance_to(branch["entrance_b"])
+    radius = environment.ROBOT_RADIUS
+    return (
+        half_width + radius + ENTRANCE_CAPTURE_MARGIN,
+        -(radius + ENTRANCE_DEPTH_CAPTURE_MARGIN),
+    )
+
+
 def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) -> bool:
 
     # Branch 입구의 중심점
@@ -72,12 +72,6 @@ def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) ->
     # Branch 입구를 가로지르는 좌우 방향
     tangent = branch["entrance_tangent"].normalize()
 
-    # Branch 입구의 실제 폭과 절반 폭
-    entrance_width = (branch["entrance_b"] - branch["entrance_a"]).length()
-    half_width = 0.5 * entrance_width
-
-    radius = environment.ROBOT_RADIUS
-
     # 입구 중심을 기준으로 현재 로봇이 어디에 있는지 나타내는 상대 벡터
     offset = local_position - entrance_midpoint
 
@@ -87,15 +81,8 @@ def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) ->
     # 로봇이 입구 중심에서 좌우로 얼마나 벗어나 있는지
     lateral = offset.dot(tangent)
 
-    # 로봇이 Branch 입구 폭 안에 들어와 있는지 검사
-    inside_width = abs(lateral) <= half_width + radius + ENTRANCE_CAPTURE_MARGIN
-
-    if not inside_width:
-        return False
-
-    # 입구보다 너무 뒤쪽에 있는 로봇은 제외한다.
-    # 허용 경계를 통과한 이후에는 Branch 안쪽으로 아무리 깊게 들어가도 후보로 유지한다.
-    return depth >= -(radius + ENTRANCE_DEPTH_CAPTURE_MARGIN)
+    lateral_limit, min_depth = branch_entrance_capture_limits(branch)
+    return abs(lateral) <= lateral_limit and depth >= min_depth
 
 
 # Anchor에서 로봇 방향으로 LiDAR를 쐈을 때, 벽을 만나기 전에 로봇이 있는가?”를 검사
@@ -257,8 +244,7 @@ def collect_initial_shepherd_hop_region(
 
     # 이전 Hop의 로봇들과 COMM_RANGE 이내에 있는 새로운 후보 로봇들을
     # 다음 Hop으로 추가하여 robot-to-robot communication chain을 확장한다.
-    for _hop in range(1, INITIAL_SHEPHERD_HOPS + 1):
-
+    for _ in range(INITIAL_SHEPHERD_HOPS):
         previous_layer = layers[-1]
         next_layer: set[int] = set()
 
@@ -285,16 +271,11 @@ def collect_initial_shepherd_hop_region(
 
         layers.append(next_layer)
         visited.update(next_layer)
-
-        # 더 이상 연결되는 새로운 로봇이 없으면 Hop 확장을 조기 종료
         if not next_layer:
             break
 
-    # Hop 0부터 마지막 Hop까지 포함된 모든 로봇 ID를 하나의 집합으로 통합
-    hop_region_ids = set().union(*layers)
-
     # 전체 multi-hop 영역과 Hop별 로봇 집합을 함께 반환
-    return hop_region_ids, layers
+    return visited, layers
 
 
 # [Initial Shepherd 부분_2]
@@ -438,8 +419,8 @@ def shepherd_hop_layer_is_fully_covered(
 # 후보는 Anchor 제외 현재 NORMAL이면서 입구 영역에 있는 로봇이다. 수신 ID와 LOS는
 # 실제 조건에 포함되지 않는다. 앞서 봉쇄한 Branch 로봇은 SHEPHERD로 바뀌므로
 # 다음 Branch의 NORMAL 후보에서 제외된다. 중앙에서 집단 전체를 선정한다.
-# required_hop_ready는 계산되지만 sealed에는 사용되지 않는다. 정확한 Branch READY는
-# cohort_covered, 즉 투영 최대 gap<=직경이다. 미충족이면 역할을 바꾸지 않고
+# 초기 형성과 재폐쇄 모두 Hop 확장 후 전체 모집 집합의 Coverage를 검사한다.
+# Branch READY의 Coverage 기준은 투영 최대 gap<=직경이다. 미충족이면 역할을 바꾸지 않고
 # 다음 호출에서 재평가한다. 충족 시 cohort 전체를 SHEPHERD로 바꿔 현재 world
 # 위치에 고정하고 initial_sealed=True; 전체 Branch가 sealed일 때만 True 반환.
 # 고정 전 NORMAL 이동은 Main Loop의 SPH 적분과 벽 검사에 의존하며 이 함수는
@@ -450,6 +431,9 @@ def form_initial_junction_shepherd_boundaries(
     branches: list[dict],
     branch_states: dict,
     junction_message_received_ids: set[int],
+    *,
+    required_cohort: set[int] | None = None,
+    reclosure: bool = False,
 ) -> bool:
 
     # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
@@ -466,6 +450,13 @@ def form_initial_junction_shepherd_boundaries(
         # 이미 Initial Shepherd wall이 완성된 Branch는 다시 처리하지 않는다.
         if state["initial_sealed"]:
             continue
+
+        if not reclosure and "initial_formation_started_at" not in state:
+            state["initial_formation_started_at"] = environment.simulation_time
+            print(
+                "[InitialShepherdFormationStarted] "
+                f"branch={branch_id} started_at={environment.simulation_time:.6f}"
+            )
 
         # =================================================
         # 1. Branch entrance에 진입한 NORMAL 후보 수집
@@ -484,27 +475,6 @@ def form_initial_junction_shepherd_boundaries(
             if robot.role != "NORMAL":
                 continue
 
-            # Branch-local 위치 및 통신/LOS 상태 확인
-            entrance_midpoint = branch["entrance_midpoint"]
-            axis = branch["branch_axis"].normalize()
-            tangent = branch["entrance_tangent"].normalize()
-
-            offset = local_position - entrance_midpoint
-            depth = offset.dot(axis)          # Branch 안쪽으로 진입한 깊이
-            lateral = offset.dot(tangent)     # Branch centerline 기준 좌우 위치
-
-            entrance_width = (branch["entrance_b"] - branch["entrance_a"]).length()
-            half_width = 0.5 * entrance_width
-
-            # print(
-            #     "[InitialShepherdCandidateDebug] "
-            #     f"id={robot_id} branch={branch_id} "
-            #     f"depth={depth:.2f} lateral={lateral:.2f} "
-            #     f"limit={half_width + environment.ROBOT_RADIUS + ENTRANCE_CAPTURE_MARGIN:.2f} "
-            #     f"received={robot_id in junction_message_received_ids} "
-            #     f"los={robot_has_direct_anchor_los(robot_id, observation)}"
-            # )
-
             # 실제 Branch entrance 영역에 진입한 로봇만 후보로 인정
             if not robot_is_at_branch_entrance(local_position, branch):
                 continue
@@ -513,12 +483,6 @@ def form_initial_junction_shepherd_boundaries(
 
         # 현재 Branch entrance에 존재하는 NORMAL 로봇들을 multi-hop 모집 후보로 사용
         candidate_ids = set(current_ids)
-
-        candidate_positions = [
-            local_position_by_id[robot_id]
-            for robot_id in candidate_ids
-            if robot_id in local_position_by_id
-        ]
 
         # =================================================
         # 2. Multi-hop Initial Shepherd cohort 구성
@@ -529,16 +493,7 @@ def form_initial_junction_shepherd_boundaries(
         # hop_region_ids = 모든 Hop을 합친 전체 cohort
         # =================================================
         hop_region_ids, hop_layers = collect_initial_shepherd_hop_region(
-            observation, branch, candidate_ids
-        )
-
-        # Hop 0을 포함하므로 필요한 전체 layer 수 = 최대 Hop 수 + 1
-        required_layer_count = INITIAL_SHEPHERD_HOPS + 1
-
-        # 설정된 Hop까지 모든 layer가 실제로 존재하는지 확인
-        required_hop_ready = (
-            len(hop_layers) >= required_layer_count
-            and all(len(hop_layers[hop_index]) > 0 for hop_index in range(required_layer_count))
+            observation, branch, candidate_ids,
         )
 
         # DEBUG용 Hop별 로봇 수
@@ -553,11 +508,7 @@ def form_initial_junction_shepherd_boundaries(
         cohort_covered, max_gap = shepherd_hop_layer_is_fully_covered(
             observation, branch, hop_region_ids
         )
-
-        # 계산한 required_hop_ready는 이 대입에 사용되지 않는다. 투영 gap 기준만
-        # 사용하므로 실제 공간에서 완전한 비관통 차단이 증명되는 것은 아니다.
-        # 현재 구현의 최종 봉쇄 조건은 전체 cohort의 physical coverage
-        sealed = cohort_covered
+        sealed = cohort_covered and (required_cohort is None or hop_region_ids == required_cohort)
 
         role_debug(
             f"initial-shepherd-{branch_id}",
@@ -610,11 +561,74 @@ def form_initial_junction_shepherd_boundaries(
             f"ids={sorted(frozen_ids)}"
         )
 
+        if not reclosure:
+            midpoint = branch["entrance_midpoint"]
+            axis = branch["branch_axis"].normalize()
+            lateral_limit, min_depth = branch_entrance_capture_limits(branch)
+            depths = {rid: (local_position_by_id[rid] - midpoint).dot(axis) for rid in frozen_ids}
+            seed_id = next(iter(hop_layers[0]))
+            started_at = state["initial_formation_started_at"]
+            completed_at = environment.simulation_time
+            print(
+                "[InitialShepherdFormationCompleted] "
+                f"branch={branch_id} entrance_midpoint_local=({midpoint.x:.3f},{midpoint.y:.3f}) "
+                f"recruitment_depth=[{min_depth:.3f},inf) "
+                f"recruitment_lateral=[{-lateral_limit:.3f},{lateral_limit:.3f}] "
+                f"seed_id={seed_id} seed_depth={depths[seed_id]:.3f} "
+                f"shepherd_min_depth={min(depths.values()):.3f} "
+                f"shepherd_max_depth={max(depths.values()):.3f} "
+                f"started_at={started_at:.6f} completed_at={completed_at:.6f}"
+            )
+
     # 모든 Branch의 Initial Shepherd boundary가 완성되어야 True
     return all(
         branch_states[branch["id"]]["initial_sealed"]
         for branch in branches
     )
+
+
+def plan_initial_shepherd_reclosure(branch, cohort_positions, robots_by_id, slots):
+    """Assign and verify one settled transverse row in the Junction frame."""
+    midpoint = branch["entrance_midpoint"]
+    tangent = branch["entrance_tangent"].normalize()
+    width = branch["entrance_a"].distance_to(branch["entrance_b"])
+    # Leave room for the simulator's rounded wall-contact footprint.
+    inset = math.ceil(max(WALL_CONTACT_RADIUS, environment.ROBOT_RADIUS)) + 0.5
+    usable_half = width / 2 - inset
+    if usable_half <= 0:
+        return {}, {}, False
+    tolerance = min(environment.FRONTIER_LINE_TARGET_TOLERANCE,
+                    0.1 * environment.ROBOT_RADIUS, 0.02 * usable_half)
+    coverage_radius = max(WALL_CONTACT_RADIUS, environment.ROBOT_RADIUS)
+    spacing = min(environment.FRONTIER_LINE_MAX_INTERNAL_GAP,
+                  2 * (coverage_radius + environment.ROBOT_RADIUS)) - 2 * tolerance
+    count = math.ceil(2 * usable_half / spacing) + 1
+    if not slots.keys() <= cohort_positions.keys():
+        slots = {}
+    if not slots:
+        targets = [midpoint + tangent * (-usable_half + 2 * usable_half * i / (count - 1))
+                   for i in range(count)]
+        candidates = [SimpleNamespace(robot_id=rid, position=position)
+                      for rid, position in sorted(cohort_positions.items())]
+        slots = {candidate.robot_id: target for candidate, target, _ in
+                 environment.assign_shepherd_slots(candidates, targets)}
+    if len(slots) != count:
+        return {}, {}, False
+
+    errors = {rid: target - cohort_positions[rid] for rid, target in slots.items()}
+    settled = all(error.length() <= tolerance
+                  and robots_by_id[rid].velocity.length_squared() <= environment.EPSILON ** 2
+                  for rid, error in errors.items())
+    laterals = sorted((cohort_positions[rid] - midpoint).dot(tangent) for rid in slots)
+    left_gap = max(0.0, laterals[0] + usable_half)
+    right_gap = max(0.0, usable_half - laterals[-1])
+    internal_gap = max(b - a for a, b in zip(laterals, laterals[1:]))
+    ready = (settled and laterals[-1] - laterals[0] >= 2 * usable_half * environment.FRONTIER_LINE_MIN_SPAN_RATIO
+             and max(left_gap, right_gap) <= environment.FRONTIER_LINE_MAX_EDGE_GAP
+             and internal_gap <= environment.FRONTIER_LINE_MAX_INTERNAL_GAP)
+    corrections = {rid: error if error.length() > tolerance else pygame.Vector2()
+                   for rid, error in errors.items()}
+    return slots, corrections, ready
 
 
 

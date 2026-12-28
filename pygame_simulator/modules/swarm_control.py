@@ -408,6 +408,9 @@ def compute_sph_only_forces(
         robot_i.last_goal_force = 0.0
 
 
+_MIN_AXIS_DISPLACEMENT = 1e-12
+
+
 def move_sph_by_axes(
     robot: environment.Robot,
     requested_delta: pygame.Vector2,
@@ -431,7 +434,7 @@ def move_sph_by_axes(
 
     for axis in ("x", "y"):
         component = requested_delta.x if axis == "x" else requested_delta.y
-        if abs(component) <= 1e-12:
+        if abs(component) <= _MIN_AXIS_DISPLACEMENT:
             continue
         axis_delta = (pygame.Vector2(component, 0.0) if axis == "x"
                       else pygame.Vector2(0.0, component))
@@ -481,9 +484,14 @@ def preview_recovery_step_wall_risk(robot, velocity_local, dt, max_speed, max_st
     target = robot.position + delta
     if not physical_is_walkable(target, robot.radius, log_collision=False):
         return 'PIXEL_WALL_ENDPOINT'
-    if delta.x and delta.y:
-        intermediate = robot.position + pygame.Vector2(delta.x, 0)
-        if not physical_is_walkable(intermediate, robot.radius, log_collision=False):
+    # Match the integrator's X-then-Y positions, including skipped tiny axes.
+    intermediate = robot.position.copy()
+    for dx, dy in ((delta.x, 0), (0, delta.y)):
+        if max(abs(dx), abs(dy)) <= _MIN_AXIS_DISPLACEMENT:
+            continue
+        intermediate += pygame.Vector2(dx, dy)
+        if tuple(intermediate) != tuple(target) and not physical_is_walkable(
+                intermediate, robot.radius, log_collision=False):
             return 'PIXEL_WALL_AXIS'
     return None
 

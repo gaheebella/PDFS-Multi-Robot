@@ -17,7 +17,8 @@ class BFSMotionEligibility:
 
 
 def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, snapshot,
-                                 *, link_valid, leaf_only=False, filter_context=None):
+                                 *, link_valid, leaf_only=False, filter_context=None,
+                                 snapshot_validator=None):
     """Validate the published tree and common recovery motion restrictions.
 
     ``link_valid`` must be a fresh direct connectivity observation; none of
@@ -36,7 +37,7 @@ def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, 
             or context.anchor_id == context.root_id):
         return stop('INVALID_CONTEXT_OR_ROOT')
     try:
-        validate_bfs_snapshot(graph_input, snapshot)
+        (snapshot_validator or validate_bfs_snapshot)(graph_input, snapshot)
     except (TypeError, ValueError, KeyError):
         return stop('INVALID_TREE')
     rid = robot.robot_id
@@ -138,11 +139,49 @@ class CentralizedBFSRuntime:
         self.boundary_ids.add(robot_id)
         return True
 
+    @property
+    def junction_approach_ids(self):
+        """Boundary navigators released from the Tree but still in Recovery."""
+        return self.boundary_ids & self.exited_ids
+
+    @property
+    def tree_exit_complete(self):
+        snapshot = self.tree.snapshot
+        context = self.context
+        return (not self.active_ids and not self.junction_approach_ids
+                and self.exited_ids == self.target_ids and snapshot is not None
+                and (snapshot.recovery_session_id, snapshot.branch_id, snapshot.root_id)
+                == (context.session_id, context.branch_id, context.root_id)
+                and snapshot.participant_ids == {context.root_id})
+
+    def matches_completion_ledger(self, ledger):
+        return (ledger is not None and ledger.session_id == self.context.session_id
+                and ledger.target_ids == self.target_ids)
+
+    def release_boundary(self, robot):
+        """Release a connected navigator once the caller has fresh exit guidance."""
+        rid = robot.robot_id
+        snapshot = self.tree.snapshot
+        if snapshot is None or rid not in self.boundary_ids or rid not in snapshot.connected_ids:
+            return False
+        return self._exit_tree(robot)
+
     def exit_arrived(self, robot):
         """Commit a Tree without this arrived relay only if reachability is preserved."""
+        if (not getattr(robot, 'recovery_junction_return_complete', False)
+                or not getattr(robot, 'recovery_target_member', False)
+                or getattr(robot, 'recovery_target_session_id', None) != self.context.session_id):
+            return False
+        rid = robot.robot_id
+        if rid not in self.junction_approach_ids and not self._exit_tree(robot):
+            return False
+        self.boundary_ids.discard(rid)
+        return True
+
+    def _exit_tree(self, robot):
         rid = robot.robot_id
         if (self.tree.snapshot is None or self.graph_input is None or rid not in self.active_ids
-                or not getattr(robot, 'recovery_junction_return_complete', False)
+                or not getattr(robot, 'recovery_target_member', False)
                 or getattr(robot, 'recovery_target_session_id', None) != self.context.session_id):
             return False
         before = self.tree.snapshot
@@ -152,12 +191,12 @@ class CentralizedBFSRuntime:
                                 remaining, {node: neighbors - {rid}
                                             for node, neighbors in graph.items() if node != rid})
         candidate = build_bfs_tree(data, generation=before.generation, preferred_parents=before.parent_by_id)
-        if not (before.connected_ids - {rid}) <= candidate.connected_ids:
+        if (not before.children_by_id[rid] <= candidate.connected_ids
+                or not (before.connected_ids - {rid}) <= candidate.connected_ids):
             return False
         self.tree.publish_reparent(data, candidate)
         self.graph_input = data
         self.active_ids.remove(rid)
-        self.boundary_ids.discard(rid)
         self.exited_ids.add(rid)
         self.parent_switches += sum(before.parent_by_id[node] != candidate.parent_by_id[node]
                                     for node in remaining)

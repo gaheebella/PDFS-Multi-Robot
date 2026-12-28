@@ -13,6 +13,26 @@ class JointSafetyResult:
     reasons_by_id: dict = field(default_factory=dict)
 
 
+def bfs_risk_categories(reasons):
+    """Classify concrete local and joint safety rejection reasons for diagnostics."""
+    categories = set()
+    for reason in reasons:
+        if reason in {'WALL_COLLISION', 'WALL_CONTACT_WORSENS',
+                      'PIXEL_WALL_ENDPOINT', 'PIXEL_WALL_AXIS'}:
+            categories.add('WallRisk')
+        elif reason in {'ROBOT_COLLISION', 'ROBOT_CONTACT_WORSENS'}:
+            categories.add('RobotCollisionRisk')
+        elif reason in {'TREE_LINK', 'POSSIBLE_LINK_OCCLUSION', 'INVALID_PARENT_LINK',
+                        'PARENT_LINK_INVALID', 'PARENT_OUT_OF_RANGE', 'PARENT_RANGE_EXCEEDED',
+                        'PARENT_RECONNECT_REQUIRED', 'PARENT_CONNECTIVITY'}:
+            categories.add('LinkRisk')
+        elif reason.startswith(('MISSING_', 'INVALID_', 'LINK_LOS_OUTSIDE_SENSOR',
+                                'OBSTACLE_OBSERVATION_INVALID', 'PARENT_OBSERVATION_INVALID',
+                                'COLLISION_SENSOR_RANGE', 'TIMESTEP_EXCEEDS_PREDICTION')):
+            categories.add('ObservationRisk')
+    return categories
+
+
 def _origin_segment_distance(p, q):
     dx, dy = q[0] - p[0], q[1] - p[1]
     denom = dx * dx + dy * dy
@@ -113,16 +133,18 @@ def swept_link_risk(child, parent, observations, commands, dt, comm_range, safe_
     return None
 
 
-def motion_safe_radio_graph(graph, observations, commands, *, dt, comm_range):
+def motion_safe_radio_graph(graph, observations, commands, *, dt, comm_range,
+                            link_risk=None):
     """Filter the live radio graph to links safe for the proposed substep."""
+    link_risk = link_risk or swept_link_risk
     safe = {rid: set() for rid in graph}
     reasons = {}
     for first, neighbors in graph.items():
         for second in neighbors:
             if first >= second:
                 continue
-            reason = swept_link_risk(first, second, observations, commands,
-                                     dt, comm_range, comm_range)
+            reason = link_risk(first, second, observations, commands,
+                               dt, comm_range, comm_range)
             if reason:
                 reasons[reason] = reasons.get(reason, 0) + 1
             else:
@@ -132,7 +154,8 @@ def motion_safe_radio_graph(graph, observations, commands, *, dt, comm_range):
 
 
 def validate_local_joint_commands(snapshot, observations, commands, *, dt, comm_range,
-                                  safe_comm_range, collision_margin, physical_wall_risk=None):
+                                  safe_comm_range, collision_margin, physical_wall_risk=None,
+                                  link_risk=None):
     """Validate candidate combinations in each observer's own coordinate frame.
 
     Observed relative headings transform *commanded* peers into the observer's
@@ -146,6 +169,7 @@ def validate_local_joint_commands(snapshot, observations, commands, *, dt, comm_
         raise ValueError('invalid joint safety inputs')
     if not set(commands) <= observations.keys():
         raise ValueError('missing local observation')
+    link_risk = link_risk or swept_link_risk
     result = dict(commands)
     for rid, command in result.items():
         if len(command) != 2 or not all(math.isfinite(v) for v in command):
@@ -162,8 +186,8 @@ def validate_local_joint_commands(snapshot, observations, commands, *, dt, comm_
             reasons.add(reason)
         for child in snapshot.connected_ids - {snapshot.root_id}:
             parent = snapshot.parent_by_id[child]
-            reason = swept_link_risk(child, parent, observations, result, dt,
-                                     comm_range, safe_comm_range)
+            reason = link_risk(child, parent, observations, result, dt,
+                               comm_range, safe_comm_range)
             if reason:
                 reject((child, parent), reason)
         for rid, command in tuple(result.items()):

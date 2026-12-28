@@ -56,6 +56,20 @@ class FilterJamEvidenceTests(unittest.TestCase):
         self.robot.recovery_filter_formation_attempt_id = 1
         self.assertFalse(self.direction([self.jam()]).valid)
 
+    def test_departure_uses_witness_direction_instead_of_a_cached_anchor_jam(self):
+        witness = self.jam(message_type=RecoveryMessageType.JUNCTION_WITNESS,
+                           sender_id=12, origin_sender_id=0)
+        def direction(messages, now=1):
+            return compute_filter_target_jam_direction(
+                self.robot, self.ctx, messages, anchor_relative_position=(-3, 4),
+                current_time=now, timeout=.5, expected_attempt=2, witness_id=12)
+
+        self.assertFalse(direction([self.jam()]).valid)
+        self.assertFalse(direction([witness], now=2).valid)
+        result = direction([self.jam(), witness])
+        self.assertEqual(result.reason, 'DIRECT_JUNCTION_WITNESS')
+        self.assertEqual(result.direction_local, (-.6, .8))
+
     def test_only_connected_leaf_can_exit_and_holds_block(self):
         def check(graph):
             data = BFSRecoveryInput(4, 'B', 9, {1, 2}, graph)

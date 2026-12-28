@@ -1258,6 +1258,7 @@ def build_local_obstacle_observation(
         sensing_range=LOCAL_OBSTACLE_SENSING_RANGE,
         *,
         static_segments=None,
+        include_robot_neighbors=True,
 ) -> LocalObstacleObservation:
     """Simulate a 360° short-range local obstacle sensor for one robot.
 
@@ -1305,26 +1306,28 @@ def build_local_obstacle_observation(
             segment_end_local=end_local,
         ))
 
-    # Reuse the standard relative robot sensor and only expose its nearby
-    # subset through this short-range obstacle interface.
-    individual = build_individual_observation(
-        robot, robots, anchor, ROBOT_SENSING_RANGE)
-    nearby_robots = [neighbor for neighbor in individual.neighbors
-                     if neighbor.distance <= sensing_range]
-    # IndividualObservation intentionally keeps the Anchor in a separate
-    # field.  For physical obstacle prediction it is still a nearby body, so
-    # expose the same local measurement without changing the legacy API.
-    if (individual.anchor_visible
-            and individual.anchor_relative_position is not None
-            and individual.anchor_relative_position.length() <= sensing_range):
-        nearby_robots.append(NeighborObservation(
-            robot_id=anchor.robot_id,
-            relative_position=individual.anchor_relative_position.copy(),
-            distance=individual.anchor_relative_position.length(),
-            relative_heading=(individual.anchor_relative_heading or 0.0),
-            relative_velocity=world_offset_to_anchor_local(
-                anchor.velocity - robot.velocity, robot.heading_deg),
-        ))
+    nearby_robots = []
+    if include_robot_neighbors:
+        # Reuse the standard relative robot sensor and only expose its nearby
+        # subset through this short-range obstacle interface.
+        individual = build_individual_observation(
+            robot, robots, anchor, ROBOT_SENSING_RANGE)
+        nearby_robots = [neighbor for neighbor in individual.neighbors
+                         if neighbor.distance <= sensing_range]
+        # IndividualObservation intentionally keeps the Anchor in a separate
+        # field.  For physical obstacle prediction it is still a nearby body, so
+        # expose the same local measurement without changing the legacy API.
+        if (individual.anchor_visible
+                and individual.anchor_relative_position is not None
+                and individual.anchor_relative_position.length() <= sensing_range):
+            nearby_robots.append(NeighborObservation(
+                robot_id=anchor.robot_id,
+                relative_position=individual.anchor_relative_position.copy(),
+                distance=individual.anchor_relative_position.length(),
+                relative_heading=(individual.anchor_relative_heading or 0.0),
+                relative_velocity=world_offset_to_anchor_local(
+                    anchor.velocity - robot.velocity, robot.heading_deg),
+            ))
     return LocalObstacleObservation(
         robot_id=robot.robot_id,
         sensing_range=float(sensing_range),

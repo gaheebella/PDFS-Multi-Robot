@@ -5,8 +5,8 @@ undirected adjacency mapping scoped to those IDs and the marker. Tree state is
 independent of Robot instances and DMLST transaction state.
 """
 
-from collections import deque
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from dataclasses import dataclass, replace
 from enum import Enum
 import math
 from types import MappingProxyType
@@ -184,8 +184,23 @@ def build_connectivity_graph(robots, *, root_id, recovery_target_ids, anchor_id,
         positions[node] = _PositionSnapshot(node, position)
     graph = {node: set() for node in participants}
     ordered = sorted(participants)
-    for i, first in enumerate(ordered):
-        for second in ordered[i + 1:]:
+    # Broad-phase buckets only. Keep the original distance and directed LOS tests.
+    # A cell wider than the radio range also leaves room for rounding at its edge.
+    cell_size = 2.0 * max(1.0, comm_range)
+    cells = {}
+    buckets = defaultdict(list)
+    for node in ordered:
+        position = positions[node].position
+        cell = (math.floor(position.x / cell_size), math.floor(position.y / cell_size))
+        cells[node] = cell
+        buckets[cell].append(node)
+    for first in ordered:
+        x, y = cells[first]
+        nearby = sorted(second
+                        for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                        for second in buckets.get((x + dx, y + dy), ())
+                        if second > first)
+        for second in nearby:
             a, b = positions[first], positions[second]
             if (math.hypot(a.position.x - b.position.x, a.position.y - b.position.y)
                     <= comm_range and line_of_sight(a, b) and line_of_sight(b, a)):
@@ -245,6 +260,26 @@ def build_bfs_tree(recovery_input: BFSRecoveryInput, *, generation=None,
     return BFSTreeSnapshot(root, recovery_input.recovery_session_id,
                            recovery_input.branch_id, participants, parents, children,
                            hops, states, connected, disconnected, generation)
+
+
+def build_same_hop_reparent_candidate(snapshot, node, parent):
+    """Update the affected relationships for a live lower-hop neighbor."""
+    old_parent = snapshot.parent_by_id[node]
+    if snapshot.hop_by_id[parent] != snapshot.hop_by_id[node] - 1 or old_parent is None:
+        raise ValueError("expected a connected node and a lower-hop parent")
+    if parent == old_parent:
+        return snapshot
+    parents = dict(snapshot.parent_by_id)
+    parents[node] = parent
+    children = dict(snapshot.children_by_id)
+    children[old_parent] = children[old_parent] - {node}
+    children[parent] = children[parent] | {node}
+    states = dict(snapshot.node_state_by_id)
+    for changed in (old_parent, parent):
+        if changed != snapshot.root_id:
+            states[changed] = BFSNodeState.INTERNAL if children[changed] else BFSNodeState.LEAF
+    return replace(snapshot, parent_by_id=parents, children_by_id=children,
+                   node_state_by_id=states)
 
 
 def validate_bfs_snapshot(data: BFSRecoveryInput, snapshot: BFSTreeSnapshot):

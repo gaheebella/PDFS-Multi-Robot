@@ -68,6 +68,7 @@ from pygame_simulator.modules.initial_shepherd import (
 from pygame_simulator.modules.backtracking_shepherd import (
     release_shepherd_group,
 )
+from pygame_simulator.modules.utils import role_debug
 
 
 # [UNVERIFIED] Step 9 관리 기반이다. Main Loop와 무선 Broadcast에는 연결하지 않는다.
@@ -134,11 +135,14 @@ def register_exploration_membership(robots, participant_ids, branch_id, explorat
 
 
 def resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id):
-    """현재 ACTIVE Branch에 등록된 실제 Marker만 반환한다."""
+    """Resolve the Marker of an active or completed, still-open Branch."""
     index = _dmlst_robot_index(robots)
     if type(anchor_id) is not int or anchor_id not in index:
         raise ValueError('anchor must be present in robot inventory')
-    if active_branch_id not in branch_states or branch_states[active_branch_id].get('visit_state') != 'ACTIVE':
+    state = branch_states.get(active_branch_id, {})
+    if state.get('visit_state') != 'ACTIVE' and not (
+            state.get('visit_state') == 'VISITED' and state.get('opened')
+            and not state.get('recovery_reclosed')):
         raise ValueError('active branch is required')
     root_id = branch_states[active_branch_id].get('marker_id')
     if type(root_id) is not int or root_id == anchor_id or root_id not in index:
@@ -370,18 +374,47 @@ def find_branch_id_by_marker(
 
 # Branch 탐색이 완료되었을 때 해당 Branch의 상태를 VISITED로 변경하고,
 # 그 Branch에 Marker가 존재하면 Marker 상태도 함께 VISITED로 변경한다. (이미 탐색한 곳을 다시 선택하지 않도록 기록)
+def record_branch_marker_visit(branch_id: str, branch_states: dict) -> None:
+    """Record the physical Marker visit while preserving the DFS lifecycle."""
+    state = branch_states[branch_id]
+    if state.get("marker_id") is not None and state["marker_state"] != "VISITED":
+        state["marker_state"] = "VISITED"
+        print(f"[BranchMarkerVisited] branch={branch_id} marker={state['marker_id']}")
+
+
+def all_recovery_branches_reclosed(branch_states: dict) -> bool:
+    """Require each visited gate to be reclosed or to have stayed sealed."""
+    return bool(branch_states) and all(
+        (state.get("recovery_reclosed") is True or state.get("visited_from_opposite_side") is True)
+        and state["visit_state"] == "VISITED"
+        and state["initial_sealed"]
+        and not state["opened"]
+        for state in branch_states.values()
+    )
+
+
 # [CURRENT/SHARED] Branch ID·상태 dict·사유 문자열을 받아 visit_state를
 # 무조건 VISITED로 바꾸고 marker_id가 있으면 marker_state도 VISITED로 설정한다.
-# Main Loop는 다른 Branch Marker 감지 시 호출한다. 기존 복귀 완료 분기에도
-# 호출이 남아 있으나 현재 분산 ACTIVE에서 그 분기로의 연결은 미확인이다.
+# 탐색 상태만 기록한다. 물리 입구와 Recovery 소유권은 그대로 유지한다.
 def mark_branch_visited(
     branch_id: str,
     branch_states: dict,
     reason: str,
+    *,
+    from_opposite_side: bool = False,
 ) -> None:
 
     # 탐색이 완료된 Branch의 상태 정보 가져오기
     state = branch_states[branch_id]
+
+    if state["visit_state"] == "VISITED" and (
+            state.get("marker_id") is None or state["marker_state"] == "VISITED"):
+        return
+
+    # A previously unvisited gate that stayed sealed has no reclosure to await.
+    if (from_opposite_side and state["visit_state"] == "UNVISITED"
+            and state["initial_sealed"] and not state["opened"]):
+        state["visited_from_opposite_side"] = True
 
     # 해당 Branch 자체를 탐색 완료(VISITED) 상태로 변경
     state["visit_state"] = "VISITED"
@@ -391,7 +424,8 @@ def mark_branch_visited(
         state["marker_state"] = "VISITED"
 
     # 어떤 Branch가 어떤 이유로 VISITED 처리되었는지 로그 출력
-    print("[BranchVisited] " f"branch={branch_id} " f"reason={reason}")
+    print(f"[BranchVisited] branch={branch_id} marker={state.get('marker_id')} "
+          f"marker_state={state.get('marker_state')} reason={reason}")
 
 
 # 현재 Junction에 정의된 DFS 탐색 순서(branch_order)를 따라
@@ -424,6 +458,13 @@ def find_next_unvisited_branch(
 # [UNVERIFIED] 기존 FINAL_RETURN_PREP에서 중심각 절댓값이 최소인 Branch를
 # 반환한다. 빈 목록이면 min 예외; 기존 Coverage 본문 미실행이며 현재 분산
 # 복귀에서 이 단계까지의 연결은 확인되지 않았다.
+def find_next_recovery_exploration_branch(branch_order, branch_states):
+    """Use DFS ordering and skip Markers already recorded as visited."""
+    eligible = [branch_id for branch_id in branch_order
+                if branch_states[branch_id].get("marker_state") != "VISITED"]
+    return find_next_unvisited_branch(eligible, branch_states)
+
+
 def find_final_push_branch(branches: list[dict]) -> dict:
 
     # Junction 기준 정면 0°와 중심각 차이가 가장 작은 Branch 선택
@@ -532,7 +573,7 @@ def create_initial_branch_markers(
             f"marker_depth={marker_depth:.3f} "
             f"lateral_offset={marker_lateral:.3f} "
             f"deepest_candidates={len(deepest_candidates)} "
-            f"state=UNVISITED"
+            f"state=UNVISITED sim_t={environment.simulation_time:.6f}"
         )
 
 
@@ -553,6 +594,7 @@ def initialize_runtime_branch_states(branches):
             "marker_id": None,
             "marker_state": "UNVISITED",
             "visit_state": "UNVISITED",
+            "recovery_reclosed": False,
         }
         for branch in branches
     }
@@ -603,19 +645,28 @@ def open_selected_branch(
     robots_by_id: dict[int, environment.Robot],
     *,
     exploration_session_id: int | None = None,
-) -> None:
+    protected_ids: frozenset[int] = frozenset(),
+) -> bool:
+    """Open a gate once, refusing to release Guards owned by live Recovery."""
 
     # 선택된 Branch의 현재 상태 가져오기
     state = branch_states[branch_id]
     if state["opened"]:
-        return
-
-
+        return True
     # 해당 Branch 입구를 막고 있는 Initial Shepherd ID 집합
-    shepherd_ids = set(state["initial_shepherd_ids"])
-
-    # Branch에 남겨둘 Marker ID
     marker_id = state["marker_id"]
+    # The stored formation roster can outlive a robot's Guard role.
+    shepherd_ids = {
+        robot_id for robot_id in state["initial_shepherd_ids"]
+        if robot_id != marker_id and (robot := robots_by_id.get(robot_id)) is not None
+        and robot.role == "SHEPHERD" and getattr(robot, "role_branch", None) == branch_id
+    }
+    conflicts = shepherd_ids & protected_ids
+    if conflicts:
+        role_debug(f"branch-open-{branch_id}",
+                   f"[BranchOpenDeferred] branch={branch_id} protected_ids={sorted(conflicts)}")
+        return False
+
     if exploration_session_id is not None and (
             type(exploration_session_id) is not int or exploration_session_id < 0):
         raise ValueError("exploration session ID must be a nonnegative integer")
@@ -643,10 +694,7 @@ def open_selected_branch(
     seeded_ids = []
     if exploration_session_id is not None:
         for robot_id in sorted(shepherd_ids):
-            robot = robots_by_id.get(robot_id)
-            if (robot is None or robot_id == marker_id or robot.role != "SHEPHERD"
-                    or getattr(robot, "role_branch", None) != branch_id):
-                continue
+            robot = robots_by_id[robot_id]
             robot.was_initial_shepherd = True
             robot.initial_shepherd_branch_id = branch_id
             robot.initial_shepherd_session_id = exploration_session_id
@@ -673,6 +721,7 @@ def open_selected_branch(
         f"branch={branch_id} "
         f"marker_retained={marker_id}"
     )
+    return True
 
 
 def prepare_branch_reclosure(state):

@@ -237,8 +237,7 @@ def update_anchor_repositioning(
     # forward_speed는 전진 속도 상한(거리/초), dt는 시간(초), yaw_degrees는
     # world 기준 heading(도), corridor_observation은 LiDAR scan을 제공한다.
     # 반환값은 (이동 전 평가 status, 새 yaw, 실제 Anchor-local 이동량)이다.
-    # 이 함수는 LiDAR free-gap navigation을 사용하며 별도의 좌우 벽 거리 기반
-    # corridor-centering 제어 함수는 호출하지 않는다.
+    # free-gap 이동기가 직선 통로의 좌우 벽 거리 보정도 함께 처리한다.
 
 
     # 1. 이동 전 관측으로 완료 여부를 평가한다. 이동 후 결과는 다음 호출에 반영된다.
@@ -288,7 +287,7 @@ def update_anchor_repositioning(
     # 6. free gap 방향으로 회전 속도를 제한해 yaw를 갱신한다. 호출된 이동기는
     #    정면 LiDAR 거리와 목표 회전각으로 전진 속도를 정하고 forward_speed로
     #    상한을 둔다. 정면이 막히고 목표 각도가 30°보다 크면 제자리 회전한다.
-    #    local 속도 (v, 0)을 새 yaw로 world 변환해 v*dt만큼 이동 시도한다.
+    #    유효한 직선 통로에서는 횡속도를 더해 새 yaw로 한 번 이동을 시도한다.
     #    integrate_anchor_local_command()는 다음 위치의 벽 walkability를 검사해
     #    막히면 위치를 유지한다. 이 경로는 주변 로봇과의 충돌 검사를 호출하지 않는다.
     new_yaw, local_delta = (

@@ -187,6 +187,10 @@ def choose_local_avoidance_velocity(
     rejected = set()
 
     for angle_offset in _candidate_angles(max_angle, angle_step):
+        # Absolute turn is the first ranking key. Larger turns cannot win
+        # once a safe candidate exists, but equal-magnitude turns can tie.
+        if candidates and abs(angle_offset) > candidates[0][0]:
+            break
         bearing = _normalize(target_bearing + angle_offset)
         direction = (math.cos(math.radians(bearing)), math.sin(math.radians(bearing)))
         for ratio in ratios:

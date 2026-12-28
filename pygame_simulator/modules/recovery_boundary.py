@@ -100,8 +100,8 @@ def _self_rmm_received(robot, context):
             == context.recovery_session_id)
 
 
-def _explicit_direct_rmm_missing(neighbor, context, *, current_time, timeout):
-    """True only for a direct, fresh, context-matching explicit False report."""
+def _direct_recovery_state_valid(neighbor, context, *, current_time, timeout):
+    """Accept only a directly observed, fresh state from the same session."""
     if not isinstance(neighbor, DirectRecoveryBoundaryNeighbor):
         return False
     if not neighbor.direct_observation_valid:
@@ -114,7 +114,6 @@ def _explicit_direct_rmm_missing(neighbor, context, *, current_time, timeout):
     return (
         isinstance(message, RecoveryBroadcastMessage)
         and message.message_type is RecoveryMessageType.RECOVERY_STATE
-        and message.rmm_received is False
         and is_recovery_broadcast_message_valid(
             message, current_time, timeout, anchor_id=context.anchor_id,
             marker_id=context.root_marker_id, branch_id=context.branch_id,
@@ -123,6 +122,11 @@ def _explicit_direct_rmm_missing(neighbor, context, *, current_time, timeout):
             recovery_session_id=context.recovery_session_id,
         )
     )
+
+
+def _explicit_direct_rmm_missing(neighbor, context, *, current_time, timeout):
+    return (_direct_recovery_state_valid(neighbor, context, current_time=current_time, timeout=timeout)
+            and neighbor.message.rmm_received is False)
 
 
 def is_recovery_boundary_robot(robot, neighbors, context, *, current_time, timeout):
@@ -140,7 +144,7 @@ def is_recovery_boundary_robot(robot, neighbors, context, *, current_time, timeo
         for neighbor in tuple(neighbors or ()))
 
 
-def compute_recovery_boundary_direction(neighbors, context, *, current_time, timeout):
+def compute_recovery_boundary_direction(neighbors, context, *, current_time, timeout, min_coherence=0.0):
     """Return a normalized local bearing toward explicit direct RMM gaps.
 
     An absent/unknown/expired packet is not a gap.  A direction therefore
@@ -162,7 +166,7 @@ def compute_recovery_boundary_direction(neighbors, context, *, current_time, tim
     x = sum(vector[0] for vector in vectors)
     y = sum(vector[1] for vector in vectors)
     length = math.hypot(x, y)
-    if length <= 1.0e-9:
+    if length <= max(1.0e-9, min_coherence * len(vectors)):
         return BoundaryDirectionResult(False, None, 'AMBIGUOUS_LOCAL_BEARING', len(vectors))
     return BoundaryDirectionResult(True, (x / length, y / length),
                                    'DIRECT_RMM_GAP_BEARING', len(vectors))
@@ -217,9 +221,52 @@ def compute_region_navigation_direction(neighbors, context, *, current_time, tim
                                                 current_time=current_time, timeout=timeout)
 
 
+def compute_filter_only_junction_direction(neighbors, context, *, normal_neighbor_ids,
+                                           current_time, timeout):
+    """Infer the outward direction from direct Filter/RMM neighbor reports."""
+    _context_valid(context)
+    branch_x = branch_y = 0.0
+    overlap_count = 0
+    outside_neighbors = []
+    for item in neighbors:
+        if not _direct_recovery_state_valid(item, context, current_time=current_time, timeout=timeout):
+            continue
+        message = item.message
+        if message.filter_hop in (1, 2) and message.rmm_received is True:
+            length = math.hypot(item.relative_x, item.relative_y)
+            branch_x += item.relative_x / length
+            branch_y += item.relative_y / length
+            overlap_count += 1
+        elif (message.filter_hop == RECOVERY_STATE_OUTSIDE_FILTER
+              and message.rmm_received is False and message.sender_id in normal_neighbor_ids):
+            outside_neighbors.append(item)
+    if not overlap_count:
+        return BoundaryDirectionResult(False, None, 'NO_DIRECT_FILTER_AND_RMM_NEIGHBOR', 0)
+
+    branch_length = math.hypot(branch_x, branch_y)
+    if branch_length <= 0.5 * overlap_count:
+        return BoundaryDirectionResult(False, None, 'AMBIGUOUS_FILTER_AND_RMM_BEARING', overlap_count)
+    outward = (-branch_x / branch_length, -branch_y / branch_length)
+    if not outside_neighbors:
+        return BoundaryDirectionResult(True, outward, 'OPPOSITE_FILTER_AND_RMM', overlap_count)
+
+    outside = compute_recovery_boundary_direction(outside_neighbors, context,
+                                                   current_time=current_time, timeout=timeout,
+                                                   min_coherence=0.5)
+    evidence_count = overlap_count + len(outside_neighbors)
+    if not outside.valid:
+        return BoundaryDirectionResult(False, None, 'AMBIGUOUS_OUTSIDE_FILTER_BEARING', evidence_count)
+    # A strong outward inference must agree with the independent outside signal.
+    alignment = sum(a * b for a, b in zip(outward, outside.direction_local))
+    if alignment < math.sqrt(0.5):
+        return BoundaryDirectionResult(False, None, 'CONFLICTING_FILTER_JUNCTION_BEARINGS', evidence_count)
+    return BoundaryDirectionResult(True, outside.direction_local,
+                                   'FILTER_OUTSIDE_AGREEMENT', evidence_count)
+
+
 def compute_filter_target_jam_direction(robot, context, jam_messages, *,
                                         anchor_relative_position, current_time, timeout,
-                                        expected_attempt):
+                                        expected_attempt, witness_id=None):
     """Use a fresh direct JAM and locally observed Anchor as direction evidence.
 
     JAM is emitted only after the Anchor's existing Junction-centering gate.
@@ -247,8 +294,11 @@ def compute_filter_target_jam_direction(robot, context, jam_messages, *,
     if not _finite(x, y) or math.hypot(x, y) <= 1e-9:
         return BoundaryDirectionResult(False, None, 'INVALID_LOCAL_ANCHOR_DIRECTION', 0)
     for message in tuple(jam_messages or ()):
-        if (getattr(message, 'message_type', None) is RecoveryMessageType.JAM
-                and getattr(message, 'sender_id', None) == context.anchor_id
+        message_type = RecoveryMessageType.JAM if witness_id is None else RecoveryMessageType.JUNCTION_WITNESS
+        sender_id = context.anchor_id if witness_id is None else witness_id
+        if (getattr(message, 'message_type', None) is message_type
+                and getattr(message, 'sender_id', None) == sender_id
+                and (witness_id is None or message.origin_sender_id == context.anchor_id)
                 and is_recovery_broadcast_message_valid(
                     message, current_time, timeout, anchor_id=context.anchor_id,
                     marker_id=context.root_marker_id, branch_id=context.branch_id,
@@ -257,7 +307,8 @@ def compute_filter_target_jam_direction(robot, context, jam_messages, *,
                     recovery_session_id=context.recovery_session_id)):
             length = math.hypot(x, y)
             return BoundaryDirectionResult(True, (x / length, y / length),
-                                           'DIRECT_CENTERED_ANCHOR_JAM', 1)
+                                           ('DIRECT_CENTERED_ANCHOR_JAM' if witness_id is None
+                                            else 'DIRECT_JUNCTION_WITNESS'), 1)
     return BoundaryDirectionResult(False, None, 'NO_VALID_DIRECT_JAM', 0)
 
 

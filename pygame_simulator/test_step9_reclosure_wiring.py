@@ -22,13 +22,26 @@ class Step9ReclosureWiringTests(unittest.TestCase):
         self.assertLess(reform.index('form_initial_junction_shepherd_boundaries('),
                         reform.index('mark_branch_visited('))
 
-    def test_session_motion_releases_before_reclosure_and_caches_clear_after(self):
+    def test_sequential_path_releases_only_finished_recovery_before_formation(self):
         finalize = self.source.index('elif anchor_motion_mode == "FINALIZE_BRANCH_RETURN":')
         reform = self.source.index('elif anchor_motion_mode == "REFORM_VISITED_BRANCH_SHEPHERD":')
-        self.assertLess(self.source.index('robot.reset_dmlst_recovery()', finalize), reform)
+        self.assertLess(self.source.index('clear_finished_recovery(dmlst_runtime.context', finalize), reform)
         reform_tail = self.source[self.source.index('if resealed:', reform):]
         self.assertIn('recovery_jam_received.clear()', reform_tail)
         self.assertIn("anchor_motion_mode = \"SELECT_NEXT_BRANCH\"", reform_tail)
+
+    def test_bfs_reclosure_retires_session_only_after_slot_and_formation_ready(self):
+        start = self.source.index('            if (ENABLE_CENTRALIZED_BFS_RECOVERY and recovery_reclosure_authorized')
+        finish = self.source.index('# Run the Recovery session once per substep', start)
+        reclosure = self.source[start:finish]
+        self.assertIn('bfs_runtime.exited_ids & recovery_completion_ledger.arrived_ids', reclosure)
+        self.assertIn('if (row_ready', reclosure)
+        self.assertLess(reclosure.index('required_cohort=set(ids)'),
+                        reclosure.index("state['recovery_reclosed'] = True"))
+        self.assertLess(reclosure.index("state['recovery_reclosed'] = True"),
+                        reclosure.index('clear_finished_recovery('))
+        self.assertIn("if not departed:\n                            anchor_motion_mode = 'SELECT_NEXT_BRANCH'",
+                      reclosure)
 
 
 if __name__ == '__main__':

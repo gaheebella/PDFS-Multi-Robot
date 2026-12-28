@@ -55,6 +55,9 @@ FILTER_AND_RECEIVER_COLOR = (239, 68, 68)
 ROBOT_OUTLINE_COLOR = (0, 0, 0)
 ROBOT_OUTLINE_WIDTH = 1
 ROBOT_OUTLINE_OFFSET = 1
+MARKER_BODY_RADIUS = 3
+MARKER_VISITED_RADIUS = MARKER_BODY_RADIUS + 4
+MARKER_VISITED_COLOR = (255, 0, 60)
 
 WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
@@ -289,9 +292,10 @@ def draw_robots(
                 surface,
                 COLORS["marker"],
                 center,
-                3,
+                MARKER_BODY_RADIUS,
             )
-            pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center, 4,
+            pygame.draw.circle(surface, ROBOT_OUTLINE_COLOR, center,
+                               MARKER_BODY_RADIUS + ROBOT_OUTLINE_OFFSET,
                                width=ROBOT_OUTLINE_WIDTH)
             continue
 
@@ -376,6 +380,25 @@ def draw_robots(
 
 
 
+def draw_visited_marker_rings(
+    surface: pygame.Surface,
+    robots_by_id: dict[int, environment.Robot],
+    branch_states: dict,
+) -> None:
+    """Draw visit rings after the robots so the outlines stay visible."""
+    for branch in branch_states.values():
+        if branch.get("marker_state") != "VISITED":
+            continue
+        marker = robots_by_id.get(branch.get("marker_id"))
+        if marker is None or marker.role != "MARKER":
+            continue
+        pygame.draw.circle(
+            surface, MARKER_VISITED_COLOR,
+            (round(marker.position.x), round(marker.position.y)),
+            MARKER_VISITED_RADIUS, width=2,
+        )
+
+
 # Control / Anchor State Visualization
 # 조작키·실행/통신 상태와 현재 Anchor 상태 머신 단계, 탐색 중인 Branch를 화면에 표시하는 시각화 함수이다.
 def draw_controls(
@@ -385,6 +408,7 @@ def draw_controls(
     show_comm_links: bool,
     anchor_motion_mode: str,
     active_branch_id: str | None,
+    branch_states: dict,
 ) -> None:
 
     # 현재 실행 상태와 Communication 표시 상태
@@ -417,20 +441,26 @@ def draw_controls(
     if current_line:
         stage_lines.append(current_line)
 
-    # Anchor 상태를 표시할 왼쪽 패널 영역 생성
-    status_rect = pygame.Rect(12, 42, MAP_PANEL.left - 24, 132)
-
-    # 상태 패널의 배경과 테두리 표시
-    pygame.draw.rect(surface, COLORS["panel"], status_rect, border_radius=6)
-    pygame.draw.rect(surface, COLORS["wall"], status_rect, width=1, border_radius=6)
-
-    # 현재 Anchor stage와 ACTIVE Branch 정보 구성
+    # Reuse the left panel's small font and align all Branch rows beneath the Anchor state.
     status_font = pygame.font.Font(None, 16)
     status_rows = [
         "ANCHOR STAGE",
         *stage_lines,
         f"BRANCH: {active_branch_id or '-'}",
     ]
+    marker_rows = [
+        f"{branch_id}: {branch['marker_state']}"
+        for branch_id, branch in sorted(branch_states.items())
+        if branch.get("marker_id") is not None and branch.get("marker_state") is not None
+    ]
+    if marker_rows:
+        status_rows.extend(("", "Marker Status", *marker_rows))
+
+    row_height = 17
+    status_rect = pygame.Rect(12, 42, MAP_PANEL.left - 24,
+                              max(132, len(status_rows) * row_height + 16))
+    pygame.draw.rect(surface, COLORS["panel"], status_rect, border_radius=6)
+    pygame.draw.rect(surface, COLORS["wall"], status_rect, width=1, border_radius=6)
 
     # 상태 정보를 패널에 한 줄씩 표시
     for row_index, row in enumerate(status_rows):
@@ -438,5 +468,5 @@ def draw_controls(
         row_surface = status_font.render(row, True, row_color)
         surface.blit(
             row_surface,
-            (status_rect.left + 8, status_rect.top + 8 + row_index * 17),
+            (status_rect.left + 8, status_rect.top + 8 + row_index * row_height),
         )

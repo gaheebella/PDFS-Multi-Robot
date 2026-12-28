@@ -130,13 +130,18 @@ def evaluate_local_junction_arrival(
             continue
         if anchor_relative_distance > jam.junction_arrival_radius:
             return LocalJunctionArrival(False, 'OUTSIDE_JAM_ARRIVAL_RADIUS', jam.sender_id)
-        robot.dmlst_junction_return_complete = True
-        robot.recovery_junction_return_complete = True
-        robot.dmlst_recovery_complete = True
-        robot.dmlst_completion_reason = 'JUNCTION_ARRIVED'
-        robot.recovery_navigation_phase = RecoveryNavigationPhase.JUNCTION_APPROACH
+        record_junction_arrival(robot)
         return LocalJunctionArrival(True, 'JAM_AND_ANCHOR_RADIUS_CONFIRMED', jam.sender_id)
     return LocalJunctionArrival(False, 'NO_VALID_DIRECT_JAM')
+
+
+def record_junction_arrival(robot):
+    """Commit an arrival already verified by the local Recovery gate."""
+    robot.dmlst_junction_return_complete = True
+    robot.recovery_junction_return_complete = True
+    robot.dmlst_recovery_complete = True
+    robot.dmlst_completion_reason = 'JUNCTION_ARRIVED'
+    robot.recovery_navigation_phase = RecoveryNavigationPhase.JUNCTION_APPROACH
 
 
 def _finite(*values):

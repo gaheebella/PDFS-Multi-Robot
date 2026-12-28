@@ -23,3 +23,7 @@ debug.log
 # Debug logs
 *.log
 .DS_Store
+
+# Local simulator Recovery snapshot
+/recovery_checkpoint.pkl
+/backtracking_start_checkpoint.pkl

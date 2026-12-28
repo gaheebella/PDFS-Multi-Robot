@@ -6,7 +6,8 @@ import inspect
 import pygame
 
 from pygame_simulator.modules.centralized_bfs_local_safety import (
-    LocalSafetyObservation, motion_safe_radio_graph, swept_link_risk, validate_local_joint_commands,
+    LocalSafetyObservation, bfs_risk_categories, motion_safe_radio_graph, swept_link_risk,
+    validate_local_joint_commands,
 )
 from pygame_simulator.modules.centralized_bfs_recovery import BFSRecoveryInput, build_bfs_tree, validate_bfs_snapshot
 
@@ -107,6 +108,19 @@ class LocalJointSafetyTests(unittest.TestCase):
         self.assertIn('WALL_COLLISION', self.check({1: (-1, 0)}).reasons)
         self.obs[1] = observation(1, [neighbor(0, -1, 0), neighbor(2, .45, 0, 90)])
         self.assertIn('ROBOT_COLLISION', self.check({1: (1, 0)}).reasons)
+
+    def test_risks_keep_distinct_per_robot_reasons(self):
+        self.obs[1] = observation(1, [neighbor(0, -1, 0), neighbor(2, 1, 0, 90),
+                                      neighbor(7, -.45, 0)])
+        result = validate_local_joint_commands(
+            self.tree, self.obs, {1: (-1, 0), 2: (0, 1)}, dt=.1, comm_range=2,
+            safe_comm_range=1, collision_margin=0,
+            physical_wall_risk=lambda rid, velocity: 'PIXEL_WALL_AXIS' if rid == 2 else None)
+        self.assertEqual(result.reasons_by_id[1], {'ROBOT_COLLISION', 'TREE_LINK'})
+        self.assertEqual(result.reasons_by_id[2], {'PIXEL_WALL_AXIS', 'TREE_LINK'})
+        self.assertEqual(bfs_risk_categories(result.reasons_by_id[1]), {'RobotCollisionRisk', 'LinkRisk'})
+        self.assertEqual(bfs_risk_categories(result.reasons_by_id[2]), {'WallRisk', 'LinkRisk'})
+        self.assertEqual(bfs_risk_categories({'MISSING_TREE_OBSERVATION'}), {'ObservationRisk'})
 
     def test_uncommanded_neighbor_without_velocity_is_not_assumed_stationary(self):
         unknown = SimpleNamespace(robot_id=7, relative_position=pygame.Vector2(0, 2),

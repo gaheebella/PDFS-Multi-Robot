@@ -128,3 +128,35 @@ class BFSMotionEligibilityTests(unittest.TestCase):
         self.assertEqual(second.participant_ids, {0, 1})
         self.assertEqual(first.participant_ids, {0, 1, 2})
         self.assertEqual(runtime.update_count, 2)
+
+    def test_boundary_release_preserves_children_and_pending_arrival(self):
+        from pygame import Vector2
+
+        self.root.position = Vector2(0, 0)
+        middle = SimpleNamespace(robot_id=1, position=Vector2(1, 0),
+                                 recovery_target_member=True, recovery_target_session_id=7)
+        self.robot.position = Vector2(2, 0)
+        robots = [self.root, middle, self.robot]
+        runtime = CentralizedBFSRuntime(self.ctx, {1, 2}, start_acknowledged=True)
+
+        def refresh():
+            runtime.refresh(robots, root=self.root, anchor_id=9, comm_range=1,
+                            line_of_sight=lambda a, b: True)
+
+        refresh()
+        self.assertTrue(runtime.enter_boundary(1))
+        self.assertFalse(runtime.release_boundary(middle))
+        self.assertEqual(runtime.tree.snapshot.parent_by_id[2], 1)
+
+        self.robot.position.x = 1
+        refresh()
+        self.assertTrue(runtime.release_boundary(middle))
+        self.assertEqual(runtime.tree.snapshot.parent_by_id[2], 0)
+        self.assertEqual(runtime.target_ids, {1, 2})
+        self.assertEqual(runtime.junction_approach_ids, {1})
+        self.assertFalse(runtime.exit_arrived(middle))
+
+        middle.recovery_junction_return_complete = True
+        self.assertTrue(runtime.exit_arrived(middle))
+        self.assertFalse(runtime.junction_approach_ids)
+        self.assertEqual(runtime.exited_ids, {1})

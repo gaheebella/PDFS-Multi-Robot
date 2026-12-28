@@ -1121,6 +1121,7 @@ class RecoveryMessageType(IntEnum):
     FILTER_FORMATION_CONTROL = 14
     FILTER_CONTROL_RELAY = 15
     FILTER_STATUS_RELAY = 16
+    JUNCTION_WITNESS = 17
 
 
 # RECOVERY_STATE uses the existing filter_hop slot. None is an unknown
@@ -1290,8 +1291,13 @@ def _validate_recovery_broadcast_message(message):
         if (message.message_type is RecoveryMessageType.FILTER_CONTROL_RELAY
                 and message.origin_sender_id != message.marker_id):
             raise ValueError('Filter control relay requires Marker origin')
+    elif message.message_type is RecoveryMessageType.JUNCTION_WITNESS:
+        if (message.origin_sender_id != message.anchor_id
+                or message.sender_id in (message.anchor_id, message.marker_id)
+                or message.junction_arrival_radius <= 0):
+            raise ValueError('invalid stationary Junction witness')
     elif message.origin_sender_id is not None:
-        raise ValueError('only Recruitment-start control or Recovery Status may carry an origin sender')
+        raise ValueError('unexpected Recovery message origin sender')
     if message.message_type is RecoveryMessageType.RECOVERY_STATE:
         # The sender reports its RMM receipt and optional finalized Filter scope.
         if message.filter_hop not in (None, 0, 1, 2, RECOVERY_STATE_OUTSIDE_FILTER):

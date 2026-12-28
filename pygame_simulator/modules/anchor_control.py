@@ -10,8 +10,8 @@
 # ACTIVE_BACKTRACKING은 Main Loop가 같은 이동기와 별도 고정 속도 상한을 쓴다.
 # gap이 없으면 각각 호출 측에서 정지한다. Junction 중심은 잠근 목표와 누적
 # odometry로 move_anchor_to_locked_center()가 이동한다.
-# Free-gap 이동에는 좌우 벽 차이 기반 corridor-centering 횡속도를 더하지 않는다.
-# 직선/코너 모두 gap 방향에 맞추어 회전하지만 코너 통과 성공은 보장하지 않는다.
+# 접근, Branch 진입·탐색, Recovery 복귀는 유효한 직선 통로에서 같은
+# LiDAR 횡속도 보정을 사용한다.
 #
 # [SHARED] 정지·좌표 적분 등은 여러 단계에서 사용한다. [UNVERIFIED] 이전
 # Backtracking/코너 방식은 Main Loop에 분기가 남아 있거나 호출자가 미확인이다.
@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -43,6 +44,8 @@ from pygame_simulator.modules.config import (
     BACKTRACK_FLOW_EVAL_HOPS,
     BACKTRACK_CORNER_MIN_TURN_DEG,
     BACKTRACK_CORNER_EXIT_ANGLE_DEG,
+    BACKTRACK_CORNER_EXIT_STABLE_SCANS,
+    BACKTRACK_ANCHOR_FORWARD_SPEED,
     ANCHOR_CENTERING_SPEED,
     ANCHOR_CENTER_MAX_LATERAL_SPEED,
     ANCHOR_LOCAL_CENTER_GAIN,
@@ -236,33 +239,120 @@ def integrate_anchor_local_command(
 
 
 
-# Anchor가 통로를 전진하면서 좌·우 LiDAR 거리만 이용해 통로 중앙을 유지하도록 제어한다.
-# 좌우 벽 거리 차이를 lateral error로 계산하고, 그 차이에 비례해 좌우 보정 속도를 생성한다.
-# 최종적으로 일정한 전진 속도 + lateral 보정 속도를 Anchor-local 명령으로 전달한다.
-# [CURRENT] Junction 입구 검출 전 접근 및 FINAL_ANCHOR_RETURN에서 호출한다.
-# 좌·우 LiDAR 거리 L,R에서 e=R-L, vy=clip(ANCHOR_LATERAL_GAIN×e,
-# ±ANCHOR_MAX_LATERAL_SPEED), vx=forward_speed로 local 명령을 만든다.
-# yaw는 변경하지 않고 적분기의 벽 검사 후 실제 local 변위를 반환한다. 횡속도는
-# 별도 제한하지만 전체 속도 크기를 다시 제한하지 않으며 free gap은 사용하지 않는다.
+def corridor_lateral_speed(lateral_error: float) -> float:
+    return max(-ANCHOR_MAX_LATERAL_SPEED,
+               min(ANCHOR_MAX_LATERAL_SPEED, ANCHOR_LATERAL_GAIN * lateral_error))
+
+
+def corridor_centering_speed(
+    scan: LidarScan,
+    forward_speed: float,
+    *,
+    heading_change: float = 0.0,
+    stalled: bool = False,
+) -> tuple[float, str]:
+    """Return the lateral correction and its status for this LiDAR scan."""
+    if forward_speed <= 0.0:
+        return 0.0, 'NO_FORWARD_MOTION'
+    if stalled:
+        return 0.0, 'STALL_RECOVERY'
+
+    walls = _corridor_centering_walls(scan, heading_change)
+    if walls is None:
+        return 0.0, 'NO_VALID_CORRIDOR'
+    axis, left, right = walls
+    # Apply the corridor-normal correction along the command frame's lateral axis.
+    return (corridor_lateral_speed(right - left)
+            * math.cos(math.radians(axis - heading_change))), 'VALID_CORRIDOR'
+
+
+def _corridor_centering_walls(
+    scan: LidarScan, heading_change: float,
+) -> tuple[float, float, float] | None:
+    """Find opposing walls supported on both sides of the local cross section."""
+    angles = scan.angles_deg
+    if not angles:
+        return None
+    support = KNOWN_CORRIDOR_WIDTH / 10.0
+    tolerance = KNOWN_CORRIDOR_WIDTH / 100.0
+    max_axis_angle = 45.0
+
+    def hit(bearing: float) -> pygame.Vector2 | None:
+        # AnchorLidar returns sorted local bearings over a full revolution.
+        bearing = normalize_angle(bearing)
+        index = bisect_left(angles, bearing) % len(angles)
+        previous = (index - 1) % len(angles)
+        if abs(normalize_angle(angles[previous] - bearing)) < abs(normalize_angle(angles[index] - bearing)):
+            index = previous
+        distance = scan.ranges[index]
+        if not 0.0 < distance < scan.max_range - 1.0:
+            return None
+        return pygame.Vector2(distance, 0.0).rotate(angles[index])
+
+    def wall_axis(bearing: float) -> float | None:
+        half_probe = BACKTRACK_CORNER_EXIT_ANGLE_DEG / 2.0
+        first, last = hit(bearing - half_probe), hit(bearing + half_probe)
+        if first is None or last is None:
+            return None
+        direction = last - first
+        return (direction.as_polar()[1] + 90.0) % 180.0 - 90.0
+
+    def wall_distance(axis: float, side: int) -> float | None:
+        along = pygame.Vector2(1.0, 0.0).rotate(axis)
+        outward = pygame.Vector2(0.0, side).rotate(axis)
+        center = hit(axis + side * 90.0)
+        if center is None:
+            return None
+        distance = center.dot(outward)
+        # Probe a physical span on each side of the perpendicular foot. A side
+        # opening or corner breaks the constant perpendicular distance.
+        for offset in (-support, -support / 2, support / 2, support):
+            bearing = axis + math.degrees(math.atan2(side * distance, offset))
+            point = hit(bearing)
+            if (point is None or abs(point.dot(outward) - distance) > tolerance
+                    or point.dot(along) * offset <= 0.0):
+                return None
+        return distance
+
+    # Search around travel, then refine using the actual wall directions. The
+    # center ray is only used after finding a pair of parallel wall candidates.
+    for offset in (0, -12, 12, -24, 24, -36, 36, -45, 45):
+        trial = heading_change + offset
+        left_axis, right_axis = wall_axis(trial - 90.0), wall_axis(trial + 90.0)
+        if left_axis is None or right_axis is None:
+            continue
+        left_axis = trial + (left_axis - trial + 90.0) % 180.0 - 90.0
+        right_axis = trial + (right_axis - trial + 90.0) % 180.0 - 90.0
+        if (abs(left_axis - right_axis) > BACKTRACK_CORNER_EXIT_ANGLE_DEG
+                or max(abs(left_axis - trial), abs(right_axis - trial)) > BACKTRACK_CORNER_EXIT_ANGLE_DEG):
+            continue
+        axis = (left_axis + right_axis) / 2.0
+        if abs(axis - heading_change) > max_axis_angle:
+            continue
+        left, right = wall_distance(axis, -1), wall_distance(axis, 1)
+        if (left is not None and right is not None
+                and 0.75 * KNOWN_CORRIDOR_WIDTH <= left + right <= 1.25 * KNOWN_CORRIDOR_WIDTH):
+            return axis, left, right
+    return None
+
+
 def follow_corridor_locally(
     anchor: environment.Robot,
     observation: LocalObservation,
     yaw_degrees: float,
     dt: float,
     forward_speed: float = ANCHOR_FORWARD_SPEED,
+    *,
+    base_approach: bool = False,
 ) -> pygame.Vector2:
-    """Move forward while centring from only local left/right LiDAR returns."""
+    """Advance with LiDAR centering and return the realized local displacement."""
 
-    # 현재 LiDAR scan에서 Anchor 기준 좌측(-90°), 우측(+90°) 벽 거리 추출
-    left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
-
-    # 좌우 벽 거리 차이로 통로 중앙에서 얼마나 벗어났는지 계산
-    # 두 거리가 같으면 error=0이므로 중앙에 위치한 상태
-    lateral_error = right_range - left_range
-
-    # lateral error에 gain을 곱해 좌우 보정 속도를 계산하고,
-    # 너무 큰 횡방향 이동을 막기 위해 최대 속도 범위로 제한
-    lateral_speed = max(-ANCHOR_MAX_LATERAL_SPEED, min(ANCHOR_MAX_LATERAL_SPEED, ANCHOR_LATERAL_GAIN * lateral_error))
+    if base_approach:
+        # Preserve the original left/right correction until the first Junction entrance.
+        left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
+        lateral_speed = corridor_lateral_speed(right_range - left_range)
+    else:
+        lateral_speed, _ = corridor_centering_speed(observation.lidar_scan, forward_speed)
 
     # local x축으로 일정한 속도로 전진하면서,
     # local y축으로 lateral_speed만큼 보정하여 통로 중앙을 따라 이동
@@ -347,12 +437,7 @@ def follow_backtrack_corridor_with_comm_guard(
             follow_speed + 1.5 * (gap - desired_gap),
             follow_speed + (gap - minimum_clearance) / dt,
         ))
-        left_range, right_range = extract_lateral_wall_ranges(observation.lidar_scan)
-        lateral_speed = max(
-            -ANCHOR_MAX_LATERAL_SPEED,
-            min(ANCHOR_MAX_LATERAL_SPEED,
-                ANCHOR_LATERAL_GAIN * (right_range - left_range)),
-        )
+        lateral_speed, _ = corridor_centering_speed(observation.lidar_scan, forward_speed)
         lateral_speed = max(-0.25 * forward_speed, min(0.25 * forward_speed, lateral_speed))
         requested_velocity = return_axis * forward_speed + pygame.Vector2(0.0, lateral_speed)
         mode = 'FOLLOW_AHEAD'
@@ -569,18 +654,16 @@ def compute_branch_explore_anchor_speed_cap(
 # 정면 거리 f < traversable이고 |목표 각| > 30°면 전진속도는 0이다. 그 외에는
 # clearance=clip(f/traversable,0,1), turn=max(0.2,1-|각|/90),
 # ratio=min(clearance,turn), v=최소 탐색 속도+(기본 전진 속도-최소 속도)×ratio.
-# 상한이 주어지면 v=min(v,max(0,상한)); local (v,0)을 새 yaw로 적분한다.
-# 반환은 (새 yaw, 벽 검사 후 실제 local 변위). 이 함수는 gap 부재를 직접 판정하지
-# 않으며 좌우 wall 차이/횡 centering과 로봇 간 충돌 검사는 수행하지 않는다.
+# 상한이 주어지면 v=min(v,max(0,상한)); free_gap_motion은 (새 yaw, v)를 반환한다.
+# 이동기는 통로 횡속도를 결합해 새 yaw로 한 번 적분하고 실제 local 변위를 반환한다.
 # Branch 탐색, Repositioning, ACTIVE_BACKTRACKING 및 기존 대형 이동에서 호출.
-def move_anchor_through_free_gap(
-    anchor: environment.Robot,
+def free_gap_motion(
     scan: LidarScan,
     yaw_degrees: float,
     target_local_angle: float,
     dt: float,
     max_forward_speed: float | None = None,
-) -> tuple[float, pygame.Vector2]:
+) -> tuple[float, float]:
 
     # 한 step에서 Anchor가 회전할 수 있는 최대 각도 계산
     max_turn_this_step = ANCHOR_MAX_TURN_RATE_DEG * dt
@@ -616,16 +699,162 @@ def move_anchor_through_free_gap(
     if max_forward_speed is not None:
         forward_speed = min(forward_speed, max(0.0, max_forward_speed))
 
-    # 갱신된 yaw 방향으로 Anchor를 실제 전진시키고 실제 local 이동량을 얻음
+    return new_yaw, forward_speed
+
+
+def move_anchor_through_free_gap(
+    anchor: environment.Robot,
+    scan: LidarScan,
+    yaw_degrees: float,
+    target_local_angle: float,
+    dt: float,
+    max_forward_speed: float | None = None,
+    *,
+    center_in_corridor: bool = True,
+) -> tuple[float, pygame.Vector2]:
+
+    new_yaw, forward_speed = free_gap_motion(scan, yaw_degrees, target_local_angle, dt, max_forward_speed)
+    lateral_speed = 0.0
+    if center_in_corridor:
+        lateral_speed, _ = corridor_centering_speed(
+            scan, forward_speed, heading_change=normalize_angle(new_yaw - yaw_degrees))
     local_delta = integrate_anchor_local_command(
         anchor,
-        pygame.Vector2(forward_speed, 0.0),
+        pygame.Vector2(forward_speed, lateral_speed),
         new_yaw,
         dt,
     )
 
     # 갱신된 Anchor yaw와 실제 Anchor-local 이동량 반환
     return new_yaw, local_delta
+
+
+@dataclass
+class RecoveryAnchorMotion:
+    """LiDAR steering history for one active Anchor return leg."""
+
+    travel_heading: float | None = None
+    reacquire_heading: float | None = None
+    stopped_time: float = 0.0
+    stopped_steps: int = 0
+    max_stopped_time: float = 0.0
+    wall_rejections: int = 0
+    distance: float = 0.0
+
+    def step(
+        self, anchor: environment.Robot, lidar: AnchorLidar, yaw: float, dt: float,
+        *, sample: bool = False, phase: str = '',
+    ) -> float:
+        # The Main Loop has just scanned in yaw before reading Marker evidence.
+        scan = lidar.last_scan
+        if self.travel_heading is None:
+            self.travel_heading = yaw
+        left, right = extract_lateral_wall_ranges(scan)
+        corridor_angle = _recovery_corridor_angle(scan, left, right)
+        gap = find_branch_free_gap(scan)
+        stalled = self.stopped_steps >= BACKTRACK_CORNER_EXIT_STABLE_SCANS
+        if stalled and self.reacquire_heading is None:
+            escape = _recovery_gap_away_from_contact(scan, gap, yaw, self.travel_heading)
+            if escape is not None:
+                self.reacquire_heading = normalize_angle(yaw + escape)
+
+        turn_only = False
+        target = None if stalled else gap
+        if self.reacquire_heading is not None:
+            target = normalize_angle(self.reacquire_heading - yaw)
+            turn_only = abs(target) > ANCHOR_MAX_TURN_RATE_DEG * dt
+            if not turn_only:
+                self.reacquire_heading = None
+        elif gap is not None and not stalled:
+            # Keep an aligned approach through a side opening if it is clear.
+            aligned = corridor_angle if corridor_angle is not None else 0.0
+            if lidar_range_at_local_angle(scan, aligned) >= ANCHOR_TRAVERSABLE_RANGE:
+                target = aligned
+
+        if target is not None and not _recovery_preserves_direction(yaw + target, self.travel_heading):
+            target = None
+
+        forward = 0.0
+        if target is not None:
+            new_yaw, forward = free_gap_motion(scan, yaw, target, dt, BACKTRACK_ANCHOR_FORWARD_SPEED)
+            if abs(normalize_angle(new_yaw - yaw)) > 1e-9:
+                yaw = new_yaw
+                scan = lidar.scan(anchor.position, yaw)
+                left, right = extract_lateral_wall_ranges(scan)
+            if turn_only:
+                forward = 0.0
+
+        lateral, centering_status = corridor_centering_speed(scan, forward, stalled=stalled)
+        anchor.heading_deg = yaw
+        delta = integrate_anchor_local_command(anchor, pygame.Vector2(forward, lateral), yaw, dt)
+        distance = delta.length()
+        self.distance += distance
+        if distance <= 1e-9:
+            self.stopped_steps += 1
+            self.stopped_time += dt
+            self.max_stopped_time = max(self.max_stopped_time, self.stopped_time)
+            self.wall_rejections += int(forward != 0.0 or lateral != 0.0)
+        else:
+            self.stopped_steps = 0
+            self.stopped_time = 0.0
+            if delta.x > 0.0:
+                self.travel_heading = yaw
+        if sample:
+            print(f'[RecoveryAnchorMotion] t={environment.simulation_time:.6f} phase={phase} '
+                  f'yaw={yaw:.3f} left={left:.3f} right={right:.3f} error={right-left:.3f} '
+                  f'forward={forward:.3f} lateral={lateral:.3f} centering={centering_status} '
+                  f'odom=({delta.x:.6f},{delta.y:.6f}) distance={self.distance:.3f} '
+                  f'wall={self.wall_rejections} stopped={self.stopped_time:.6f} '
+                  f'max_stopped={self.max_stopped_time:.6f}')
+        return yaw
+
+
+def _recovery_corridor_angle(scan: LidarScan, left: float, right: float) -> float | None:
+    # Keep the original heading selection independent of the centering wall fit.
+    if (not 0.75 * KNOWN_CORRIDOR_WIDTH <= left + right <= 1.25 * KNOWN_CORRIDOR_WIDTH
+            or not all(0 < measured < scan.max_range - 1.0 for measured in (left, right))):
+        return None
+
+    def wall_angle(side):
+        offset = math.copysign(BACKTRACK_CORNER_EXIT_ANGLE_DEG, side)
+        forward, backward = side - offset, side + offset
+        a = lidar_range_at_local_angle(scan, forward)
+        b = lidar_range_at_local_angle(scan, backward)
+        if not all(0 < measured < scan.max_range - 1.0 for measured in (a, b)):
+            return None
+        direction = pygame.Vector2(a, 0.0).rotate(forward) - pygame.Vector2(b, 0.0).rotate(backward)
+        return math.degrees(math.atan2(direction.y, direction.x))
+
+    left_angle, right_angle = wall_angle(-90.0), wall_angle(90.0)
+    if (left_angle is None or right_angle is None
+            or abs(left_angle - right_angle) > BACKTRACK_CORNER_EXIT_ANGLE_DEG):
+        return None
+    return (left_angle + right_angle) * 0.5
+
+
+def _recovery_preserves_direction(heading: float, travel_heading: float) -> bool:
+    return abs(normalize_angle(heading - travel_heading)) <= 90.0 + BACKTRACK_CORNER_EXIT_ANGLE_DEG
+
+
+def _recovery_gap_away_from_contact(
+    scan: LidarScan, gap: float | None, yaw: float, travel_heading: float,
+) -> float | None:
+    # Discard the rejected forward bearing and keep the last travel hemisphere.
+    clearance = ANCHOR_TRAVERSABLE_RANGE
+    offset = BACKTRACK_CORNER_EXIT_ANGLE_DEG
+    if (gap is not None and abs(gap) >= offset
+            and _recovery_preserves_direction(yaw + gap, travel_heading)):
+        return gap
+    candidates = [
+        (distance, angle) for angle, distance in zip(scan.angles_deg, scan.ranges)
+        if offset <= abs(angle) <= 90.0 and distance >= clearance
+        and _recovery_preserves_direction(yaw + angle, travel_heading)
+        and min(lidar_range_at_local_angle(scan, angle - offset / 2),
+                lidar_range_at_local_angle(scan, angle + offset / 2)) >= clearance
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda candidate: (candidate[0], -abs(candidate[1])))[1]
 
 
 # Backtracking 중 코너를 돌 때 Anchor의 이동·회전을 현재 PUSH Shepherd들이 그대로 따라가도록 한다.
@@ -680,6 +909,7 @@ def move_anchor_with_backtracking_shepherds(
         old_yaw,
         target_local_angle,
         dt,
+        center_in_corridor=False,
     )
     new_anchor_position = anchor.position.copy()
 
