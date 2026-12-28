@@ -1201,13 +1201,21 @@ class RecoveryBroadcastMessage:
     formation_attempt_id: int = 0
     formation_phase: RecoveryFormationPhase = RecoveryFormationPhase.NONE
     formation_stable_rounds: int = 0
+    outside_normal: bool = False
+    boundary_ready: bool = False
+    boundary_bearing_deg: float | None = None
+    boundary_evidence_at: float = 0.0
+    boundary_predecessor_id: int | None = None
 
 
 # sender/anchor/marker/exploration/recovery/epoch/sequence: 7 uint32,
 # branch: 16 bytes, timestamp: float64, type/rmm-received: 2 uint8, and three
 # optional hops: 3 uint32, optional origin sender: uint32, and four uint8
-# local-state codes. Total 84 bytes, fixed independently of swarm size.
-_RECOVERY_BROADCAST_FORMAT = '!IIIIIIId16sBIIIBIBBBBfIBB'
+# local-state codes. The extension carries direct Boundary evidence and its
+# acknowledgement, at a fixed size independently of swarm size.
+_RECOVERY_LEGACY_FORMAT = '!IIIIIIId16sBIIIBIBBBBfIBB'
+_RECOVERY_BOUNDARY_EXTENSION = '!BBddI'
+_RECOVERY_BROADCAST_FORMAT = _RECOVERY_LEGACY_FORMAT + _RECOVERY_BOUNDARY_EXTENSION[1:]
 RECOVERY_BROADCAST_SIZE = struct.calcsize(_RECOVERY_BROADCAST_FORMAT)
 _RECOVERY_MESSAGE_TYPE_CODES = {item.value for item in RecoveryMessageType}
 _RECOVERY_RECRUITMENT_PHASE_CODES = {item.value for item in RecoveryRecruitmentPhaseCode}
@@ -1306,6 +1314,32 @@ def _validate_recovery_broadcast_message(message):
                 or message.target_member or message.boundary_active
                 or message.recovery_status is not RecoveryStatusCode.UNKNOWN):
             raise ValueError('Recovery State only carries local RMM receipt')
+    if type(message.outside_normal) is not bool or type(message.boundary_ready) is not bool:
+        raise ValueError('invalid Boundary evidence flag')
+    if message.outside_normal and (
+            message.message_type is not RecoveryMessageType.RECOVERY_STATE
+            or message.filter_hop != RECOVERY_STATE_OUTSIDE_FILTER or message.rmm_received
+            or message.sender_id in (message.anchor_id, message.marker_id)):
+        raise ValueError('invalid Outside NORMAL evidence')
+    if message.boundary_ready or message.boundary_bearing_deg is not None or message.boundary_predecessor_id is not None:
+        if (message.message_type is not RecoveryMessageType.BOUNDARY_STATE
+                or not message.target_member or message.sender_id in (message.anchor_id, message.marker_id)):
+            raise ValueError('invalid Boundary State sender')
+    if message.boundary_ready and message.boundary_active:
+        raise ValueError('active Boundary cannot request a role')
+    if message.boundary_bearing_deg is not None:
+        if (not message.boundary_active or not _finite_number(message.boundary_bearing_deg)
+                or not -180.0 <= message.boundary_bearing_deg <= 180.0
+                or not _finite_number(message.boundary_evidence_at)
+                or not 0.0 <= message.boundary_evidence_at <= message.timestamp):
+            raise ValueError('invalid Boundary bearing or evidence time')
+    elif message.boundary_evidence_at != 0.0:
+        raise ValueError('Boundary evidence requires a bearing')
+    if message.boundary_predecessor_id is not None:
+        _dmlst_uint(message.boundary_predecessor_id, 'Boundary predecessor ID')
+        if (not message.boundary_active
+                or message.boundary_predecessor_id in (message.sender_id, message.anchor_id, message.marker_id)):
+            raise ValueError('invalid Boundary predecessor')
 
 
 def build_recovery_broadcast(**fields):
@@ -1332,22 +1366,30 @@ def serialize_recovery_broadcast(message):
         int(message.boundary_active), int(message.recovery_status),
         float(message.junction_arrival_radius), message.formation_attempt_id,
         int(message.formation_phase), message.formation_stable_rounds,
+        int(message.outside_normal), int(message.boundary_ready),
+        360.0 if message.boundary_bearing_deg is None else message.boundary_bearing_deg,
+        message.boundary_evidence_at,
+        _DMLST_NONE if message.boundary_predecessor_id is None else message.boundary_predecessor_id,
     )
 
 
 def deserialize_recovery_broadcast(payload):
+    if len(payload) == struct.calcsize(_RECOVERY_LEGACY_FORMAT):
+        payload += struct.pack(_RECOVERY_BOUNDARY_EXTENSION, 0, 0, 360.0, 0.0, _DMLST_NONE)
     if len(payload) != RECOVERY_BROADCAST_SIZE:
         raise ValueError('invalid Recovery broadcast payload size')
     (sender, anchor, marker, exploration_session, recovery_session, filter_epoch,
      sequence, timestamp, branch, message_type, filter_hop, recruitment_hop, recovery_hop,
      rmm_received, origin_sender, recruitment_phase, target_member, boundary_active,
      recovery_status, junction_arrival_radius, formation_attempt_id, formation_phase,
-     formation_stable_rounds) = struct.unpack(_RECOVERY_BROADCAST_FORMAT, payload)
+     formation_stable_rounds, outside_normal, boundary_ready, boundary_bearing,
+     boundary_evidence_at, boundary_predecessor) = struct.unpack(_RECOVERY_BROADCAST_FORMAT, payload)
     if (message_type not in _RECOVERY_MESSAGE_TYPE_CODES or rmm_received not in (0, 1)
             or recruitment_phase not in _RECOVERY_RECRUITMENT_PHASE_CODES
             or target_member not in (0, 1) or boundary_active not in (0, 1)
             or recovery_status not in _RECOVERY_STATUS_CODES
-            or formation_phase not in _RECOVERY_FORMATION_PHASE_CODES):
+            or formation_phase not in _RECOVERY_FORMATION_PHASE_CODES
+            or outside_normal not in (0, 1) or boundary_ready not in (0, 1)):
         raise ValueError('invalid Recovery broadcast code')
     message = RecoveryBroadcastMessage(
         sender, anchor, marker, _dmlst_branch_decode(branch), exploration_session,
@@ -1361,6 +1403,9 @@ def deserialize_recovery_broadcast(payload):
         bool(boundary_active), RecoveryStatusCode(recovery_status),
         junction_arrival_radius, formation_attempt_id,
         RecoveryFormationPhase(formation_phase), formation_stable_rounds,
+        bool(outside_normal), bool(boundary_ready),
+        None if boundary_bearing == 360.0 else boundary_bearing, boundary_evidence_at,
+        None if boundary_predecessor == _DMLST_NONE else boundary_predecessor,
     )
     _validate_recovery_broadcast_message(message)
     return message

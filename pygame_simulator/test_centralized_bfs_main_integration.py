@@ -26,9 +26,6 @@ class BFSRuntimeIntegrationTests(unittest.TestCase):
         leaf.recovery_target_session_id = 7
         leaf.recovery_marked = True
         leaf.recovery_marking_session_id = 7
-        leaf.recovery_boundary_active = True
-        leaf.recovery_boundary_session_id = 7
-        leaf.recovery_boundary_hold = True
         leaf.recovery_filter_formation_hold = False
         leaf.recovery_initial_shepherd_hold = False
         ctx = SimpleNamespace(session_id=7, exploration_session_id=3,
@@ -38,10 +35,16 @@ class BFSRuntimeIntegrationTests(unittest.TestCase):
             sender_id=12, anchor_id=99, marker_id=10, branch_id='B',
             exploration_session_id=3, recovery_session_id=7, filter_epoch=5,
             sequence=1, timestamp=1, message_type=RecoveryMessageType.RECOVERY_STATE,
-            filter_hop=3, recruitment_hop=None, recovery_hop=None, rmm_received=False)
+            filter_hop=3, recruitment_hop=None, recovery_hop=None, rmm_received=False,
+            outside_normal=True)
         runtime = CentralizedBFSRuntime(ctx, {11}, start_acknowledged=True)
         robots, swarm = [anchor, root, leaf, other], [root, leaf, other]
         with patch.object(env, 'COMM_RANGE', 3.0):
+            _, commands = main.run_centralized_bfs_recovery_round(
+                runtime, robots, anchor, swarm, boundary_context=boundary,
+                state_deliveries={}, current_time=1, dt=.05)
+            self.assertIn(11, commands)
+            self.assertFalse(runtime.boundary_ids)
             tree, commands = main.run_centralized_bfs_recovery_round(
                 runtime, robots, anchor, swarm, boundary_context=boundary,
                 state_deliveries={11: (msg,)}, current_time=1, dt=.05)
@@ -50,6 +53,7 @@ class BFSRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(tree.connected_ids, {10, 11})
             self.assertIn(11, tree.participant_ids)
             self.assertFalse(leaf.recovery_boundary_hold)
+            self.assertFalse(leaf.recovery_boundary_active)
             self.assertEqual(leaf.recovery_navigation_phase, main.RecoveryNavigationPhase.BOUNDARY_NAVIGATION)
             self.assertIn(11, commands)
             next_tree, _ = main.run_centralized_bfs_recovery_round(

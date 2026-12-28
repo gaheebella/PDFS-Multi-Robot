@@ -1,13 +1,8 @@
-"""Robot-local Recovery Boundary classification and direction visualization.
-
-No navigation command, TreeState, RobotState, or physical position is changed
-here.  The caller supplies only direct-neighbor observations from its local
-sensor/communication round.
-"""
+"""Robot-local Recovery Boundary evidence, roles, and navigation guidance."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from types import SimpleNamespace
 
@@ -15,6 +10,7 @@ from .communication import (
     RecoveryBroadcastMessage,
     RecoveryMessageType,
     RECOVERY_STATE_OUTSIDE_FILTER,
+    build_recovery_broadcast,
     is_recovery_broadcast_message_valid,
 )
 from .robot_fsm import RecruitmentPhase, TreeState, RecoveryNavigationPhase
@@ -40,6 +36,7 @@ class DirectRecoveryBoundaryNeighbor:
     relative_y: float
     local_bearing_deg: float
     direct_observation_valid: bool
+    relative_heading_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -48,6 +45,7 @@ class BoundaryDirectionResult:
     direction_local: tuple[float, float] | None
     reason: str
     neighbor_count: int
+    evidence_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -130,7 +128,7 @@ def _explicit_direct_rmm_missing(neighbor, context, *, current_time, timeout):
 
 
 def is_recovery_boundary_robot(robot, neighbors, context, *, current_time, timeout):
-    """Classify only from local Filter/RMM facts and direct explicit reports."""
+    """Classify the distributed backend's conservative Boundary hold."""
     _context_valid(context)
     if not _filter_member_for_context(robot, context):
         return False
@@ -188,21 +186,9 @@ def finalized_filter_state_code(robot, context, *, completed_attempt):
             and _filter_member_for_context(robot, context)
             and getattr(robot, 'recovery_filter_hop', None) in (1, 2)):
         return robot.recovery_filter_hop
-    if current_attempt and _filter_member_for_context(robot, context):
+    if _filter_member_for_context(robot, context):
         return None  # Active local membership without a matching commit is uncertain.
     return RECOVERY_STATE_OUTSIDE_FILTER
-
-
-def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt, current_time, timeout):
-    """Refresh the interface classification independently of Target selection."""
-    boundary = (finalized_filter_state_code(robot, context, completed_attempt=completed_attempt) in (1, 2)
-                and _self_rmm_received(robot, context)
-                and any(_explicit_direct_rmm_missing(item, context, current_time=current_time,
-                                                     timeout=timeout) for item in neighbors))
-    robot.recovery_boundary_active = robot.recovery_boundary_detected = boundary
-    robot.recovery_boundary_session_id = context.recovery_session_id if boundary else None
-    robot.recovery_boundary_hold = False
-    return boundary
 
 
 def compute_region_navigation_direction(neighbors, context, *, current_time, timeout,
@@ -240,15 +226,8 @@ def compute_filter_only_junction_direction(neighbors, context, *, normal_neighbo
         elif (message.filter_hop == RECOVERY_STATE_OUTSIDE_FILTER
               and message.rmm_received is False and message.sender_id in normal_neighbor_ids):
             outside_neighbors.append(item)
-    if not overlap_count:
-        return BoundaryDirectionResult(False, None, 'NO_DIRECT_FILTER_AND_RMM_NEIGHBOR', 0)
-
-    branch_length = math.hypot(branch_x, branch_y)
-    if branch_length <= 0.5 * overlap_count:
-        return BoundaryDirectionResult(False, None, 'AMBIGUOUS_FILTER_AND_RMM_BEARING', overlap_count)
-    outward = (-branch_x / branch_length, -branch_y / branch_length)
     if not outside_neighbors:
-        return BoundaryDirectionResult(True, outward, 'OPPOSITE_FILTER_AND_RMM', overlap_count)
+        return BoundaryDirectionResult(False, None, 'NO_DIRECT_OUTSIDE_NORMAL', 0)
 
     outside = compute_recovery_boundary_direction(outside_neighbors, context,
                                                    current_time=current_time, timeout=timeout,
@@ -257,11 +236,210 @@ def compute_filter_only_junction_direction(neighbors, context, *, normal_neighbo
     if not outside.valid:
         return BoundaryDirectionResult(False, None, 'AMBIGUOUS_OUTSIDE_FILTER_BEARING', evidence_count)
     # A strong outward inference must agree with the independent outside signal.
-    alignment = sum(a * b for a, b in zip(outward, outside.direction_local))
-    if alignment < math.sqrt(0.5):
-        return BoundaryDirectionResult(False, None, 'CONFLICTING_FILTER_JUNCTION_BEARINGS', evidence_count)
-    return BoundaryDirectionResult(True, outside.direction_local,
-                                   'FILTER_OUTSIDE_AGREEMENT', evidence_count)
+    branch_length = math.hypot(branch_x, branch_y)
+    if branch_length > 0.5 * overlap_count:
+        outward = (-branch_x / branch_length, -branch_y / branch_length)
+        if sum(a * b for a, b in zip(outward, outside.direction_local)) < math.sqrt(0.5):
+            return BoundaryDirectionResult(False, None, 'CONFLICTING_FILTER_JUNCTION_BEARINGS', evidence_count)
+        return BoundaryDirectionResult(True, outside.direction_local,
+                                       'FILTER_OUTSIDE_AGREEMENT', evidence_count)
+    return BoundaryDirectionResult(True, outside.direction_local, 'DIRECT_OUTSIDE_NORMAL', evidence_count)
+
+
+@dataclass
+class RecoveryBoundaryHandover:
+    context: RecoveryBoundaryContext
+    active: bool = False
+    seeded: bool = False
+    retired: bool = False
+    ready: bool = False
+    predecessor_id: int | None = None
+    guidance: BoundaryDirectionResult | None = None
+    heading_deg: float = 0.0
+    evidence_at: float = 0.0
+    outward_reference: tuple[float, float] | None = None
+    reference_heading_deg: float = 0.0
+    request_at: float | None = None
+    request_expired: bool = False
+    requests: int = 0
+    successes: int = 0
+    failures: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def pending(self):
+        return self.active and self.request_at is not None and not self.request_expired
+
+
+def boundary_state_broadcast(robot, context, *, sequence, current_time, timeout):
+    state = getattr(robot, 'recovery_boundary_handover', None)
+    if (state is None or state.context != context
+            or (getattr(robot, 'recovery_junction_return_complete', False) and not state.pending)
+            or not (state.ready or state.active)
+            or getattr(robot, 'recovery_target_session_id', None) != context.recovery_session_id
+            or not getattr(robot, 'recovery_target_member', False)):
+        return None
+    guidance = _retained_guidance(robot, state, current_time, timeout) if state.active else None
+    return build_recovery_broadcast(
+        sender_id=robot.robot_id, anchor_id=context.anchor_id, marker_id=context.root_marker_id,
+        branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
+        recovery_session_id=context.recovery_session_id, filter_epoch=context.filter_epoch,
+        sequence=sequence, timestamp=current_time, message_type=RecoveryMessageType.BOUNDARY_STATE,
+        filter_hop=None, recruitment_hop=None, recovery_hop=None, rmm_received=False,
+        target_member=True, boundary_active=state.active, boundary_ready=state.ready,
+        boundary_bearing_deg=(None if guidance is None else
+                              math.degrees(math.atan2(guidance.direction_local[1],
+                                                      guidance.direction_local[0]))),
+        boundary_evidence_at=state.evidence_at if guidance is not None else 0.0,
+        boundary_predecessor_id=state.predecessor_id if state.active else None,
+    )
+
+
+def _rotate_direction(direction, heading_delta):
+    angle = math.atan2(direction[1], direction[0]) + math.radians(heading_delta)
+    return math.cos(angle), math.sin(angle)
+
+
+def _retained_guidance(robot, state, now, timeout):
+    if state.guidance is None or not 0 <= now - state.evidence_at <= timeout:
+        return None
+    local = _rotate_direction(state.guidance.direction_local, state.heading_deg - robot.heading_deg)
+    return BoundaryDirectionResult(True, local, state.guidance.reason, state.guidance.neighbor_count)
+
+
+def _aligned(first, second):
+    return sum(a * b for a, b in zip(first, second)) > 0.0
+
+
+def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
+                            current_time, timeout, can_navigate, jam_direction):
+    """Advance one receiver's role using only its own state and direct packets.
+
+    An active advertisement is an offer. A successor acknowledges after
+    activating locally, by publishing its predecessor ID. Retired robots
+    continue navigating and cannot reacquire a role in the same session.
+    """
+    if (not getattr(robot, 'recovery_target_member', False)
+            or getattr(robot, 'recovery_target_session_id', None) != context.recovery_session_id):
+        return None, False
+    arrived = getattr(robot, 'recovery_junction_return_complete', False)
+    state = getattr(robot, 'recovery_boundary_handover', None)
+    if state is None or state.context != context:
+        state = robot.recovery_boundary_handover = RecoveryBoundaryHandover(context)
+    if arrived and not state.pending:
+        state.active = state.ready = False
+        state.guidance = None
+        robot.recovery_boundary_active = robot.recovery_boundary_detected = False
+        robot.recovery_boundary_direction_valid = False
+        robot.recovery_boundary_direction_local = None
+        return None, False
+
+    outside_reports = [
+        item.message for item in neighbors
+        if _direct_recovery_state_valid(item, context, current_time=current_time, timeout=timeout)
+        and item.message.outside_normal
+    ]
+    outside_ids = {packet.sender_id for packet in outside_reports}
+    direct = compute_filter_only_junction_direction(
+        neighbors, context, normal_neighbor_ids=outside_ids,
+        current_time=current_time, timeout=timeout)
+    retained = _retained_guidance(robot, state, current_time, timeout)
+    # Remember the bearing for consistency even after it expires as guidance.
+    reference = (None if state.outward_reference is None else _rotate_direction(
+        state.outward_reference, state.reference_heading_deg - robot.heading_deg))
+    direct_valid = direct.valid and (reference is None or _aligned(reference, direct.direction_local))
+    if direct_valid:
+        direct_at = max(packet.timestamp for packet in outside_reports)
+    peers = []
+    offers = []
+    rejected_ack = None
+    for item in neighbors:
+        packet = item.message
+        if (not item.direct_observation_valid or not _finite(item.relative_heading_deg)
+                or packet.message_type is not RecoveryMessageType.BOUNDARY_STATE
+                or not packet.target_member
+                or not is_recovery_broadcast_message_valid(
+                    packet, current_time, timeout, anchor_id=context.anchor_id,
+                    marker_id=context.root_marker_id, branch_id=context.branch_id,
+                    filter_epoch=context.filter_epoch, exploration_session_id=context.exploration_session_id,
+                    recovery_session_id=context.recovery_session_id)):
+            continue
+        if packet.boundary_ready:
+            peers.append(packet.sender_id)
+        if (not packet.boundary_active or packet.boundary_bearing_deg is None
+                or not 0 <= current_time - packet.boundary_evidence_at <= timeout):
+            if packet.boundary_predecessor_id == robot.robot_id:
+                rejected_ack = 'EXPIRED_SUCCESSOR_DIRECTION'
+            continue
+        bearing = math.radians(packet.boundary_bearing_deg + item.relative_heading_deg)
+        direction = (math.cos(bearing), math.sin(bearing))
+        known = jam_direction.direction_local if jam_direction.valid else (
+            direct.direction_local if direct_valid else reference)
+        if known is not None and not _aligned(known, direction):
+            if packet.boundary_predecessor_id == robot.robot_id:
+                rejected_ack = 'CONFLICTING_SUCCESSOR_DIRECTION'
+            continue
+        offers.append((item, direction))
+
+    if state.active and any(item.message.boundary_predecessor_id == robot.robot_id
+                            for item, _ in offers):
+        if state.request_at is None:
+            state.requests += 1
+        state.active = False
+        state.retired = True
+        state.successes += 1
+    if not arrived and not state.active and not state.retired:
+        filter_only = (finalized_filter_state_code(robot, context, completed_attempt=completed_attempt) in (1, 2)
+                       and not _self_rmm_received(robot, context))
+        held = any(getattr(robot, name, False) for name in (
+            'recovery_filter_formation_hold', 'recovery_initial_shepherd_hold',
+            'recovery_boundary_hold', 'role_frozen', 'dmlst_recovery_complete'))
+        if filter_only and direct_valid and not held:
+            state.active = state.seeded = True
+        elif offers and can_navigate:
+            item, _ = min(offers, key=lambda offer: (math.hypot(offer[0].relative_x, offer[0].relative_y),
+                                                    offer[0].message.sender_id))
+            state.active = True
+            state.predecessor_id = item.message.sender_id
+    state.ready = can_navigate and not (state.active or state.retired or arrived)
+
+    direction, evidence_at = retained, state.evidence_at
+    if jam_direction.valid:
+        direction, evidence_at = jam_direction, jam_direction.evidence_at
+    elif direct_valid:
+        direction, evidence_at = direct, direct_at
+    elif offers:
+        # Prefer a current direct predecessor, then the freshest original evidence.
+        item, local = max(offers, key=lambda offer: (
+            offer[0].message.sender_id == state.predecessor_id, offer[0].message.boundary_evidence_at,
+            -offer[0].message.sender_id))
+        if direction is None or item.message.boundary_evidence_at >= evidence_at:
+            direction = BoundaryDirectionResult(True, local, 'DIRECT_BOUNDARY_GUIDANCE', 1)
+            evidence_at = item.message.boundary_evidence_at
+    if direction is not None and (can_navigate or state.active):
+        state.guidance, state.evidence_at = direction, evidence_at
+        state.heading_deg = robot.heading_deg
+        if state.outward_reference is None:
+            state.outward_reference = direction.direction_local
+            state.reference_heading_deg = robot.heading_deg
+
+    if not state.active or (not peers and state.request_expired):
+        state.request_at, state.request_expired = None, False
+    elif not arrived and peers and direction is not None and state.request_at is None:
+        state.request_at = current_time
+        state.requests += 1
+    elif (state.request_at is not None and not state.request_expired
+          and current_time - state.request_at > timeout):
+        state.request_expired = True
+        reason = rejected_ack or 'NO_FRESH_SUCCESSOR_ACK'
+        state.failures[reason] = state.failures.get(reason, 0) + 1
+    if arrived and not state.pending:
+        state.active = False
+    robot.recovery_boundary_active = robot.recovery_boundary_detected = state.active
+    robot.recovery_boundary_session_id = context.recovery_session_id
+    robot.recovery_boundary_direction_local = direction.direction_local if direction is not None else None
+    robot.recovery_boundary_direction_valid = direction is not None
+    robot.recovery_boundary_reason = direction.reason if direction is not None else direct.reason
+    return direction, state.pending
 
 
 def compute_filter_target_jam_direction(robot, context, jam_messages, *,
@@ -308,7 +486,7 @@ def compute_filter_target_jam_direction(robot, context, jam_messages, *,
             length = math.hypot(x, y)
             return BoundaryDirectionResult(True, (x / length, y / length),
                                            ('DIRECT_CENTERED_ANCHOR_JAM' if witness_id is None
-                                            else 'DIRECT_JUNCTION_WITNESS'), 1)
+                                            else 'DIRECT_JUNCTION_WITNESS'), 1, message.timestamp)
     return BoundaryDirectionResult(False, None, 'NO_VALID_DIRECT_JAM', 0)
 
 

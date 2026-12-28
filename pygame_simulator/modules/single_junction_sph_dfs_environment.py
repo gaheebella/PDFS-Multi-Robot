@@ -2312,6 +2312,7 @@ class Robot:
         self.recovery_boundary_active = False
         self.recovery_boundary_detected = False
         self.recovery_boundary_navigation_active = False
+        self.recovery_boundary_handover = None
         self.recovery_boundary_session_id = None
         self.recovery_boundary_reason = "NOT_EVALUATED"
         self.recovery_boundary_direction_local = None
@@ -2700,6 +2701,7 @@ class Robot:
             self.recovery_boundary_active = False
             self.recovery_boundary_detected = False
             self.recovery_boundary_navigation_active = False
+            self.recovery_boundary_handover = None
             self.recovery_boundary_session_id = None
             self.recovery_boundary_reason = "NOT_EVALUATED"
             self.recovery_boundary_direction_local = None
