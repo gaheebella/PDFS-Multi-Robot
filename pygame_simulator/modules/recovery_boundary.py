@@ -325,8 +325,11 @@ def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
     state = getattr(robot, 'recovery_boundary_handover', None)
     if state is None or state.context != context:
         state = robot.recovery_boundary_handover = RecoveryBoundaryHandover(context)
+    was_active = state.active
+    successor_id = None
     if arrived and not state.pending:
         state.active = state.ready = False
+        state.retired = True
         state.guidance = None
         robot.recovery_boundary_active = robot.recovery_boundary_detected = False
         robot.recovery_boundary_direction_valid = False
@@ -380,8 +383,10 @@ def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
             continue
         offers.append((item, direction))
 
-    if state.active and any(item.message.boundary_predecessor_id == robot.robot_id
-                            for item, _ in offers):
+    if state.active:
+        successor_id = min((item.message.sender_id for item, _ in offers
+                            if item.message.boundary_predecessor_id == robot.robot_id), default=None)
+    if successor_id is not None:
         if state.request_at is None:
             state.requests += 1
         state.active = False
@@ -422,7 +427,10 @@ def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
             state.outward_reference = direction.direction_local
             state.reference_heading_deg = robot.heading_deg
 
-    if not state.active or (not peers and state.request_expired):
+    if not state.active or not peers:
+        if state.pending:
+            reason = rejected_ack or 'SUCCESSOR_UNAVAILABLE'
+            state.failures[reason] = state.failures.get(reason, 0) + 1
         state.request_at, state.request_expired = None, False
     elif not arrived and peers and direction is not None and state.request_at is None:
         state.request_at = current_time
@@ -439,6 +447,18 @@ def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
     robot.recovery_boundary_direction_local = direction.direction_local if direction is not None else None
     robot.recovery_boundary_direction_valid = direction is not None
     robot.recovery_boundary_reason = direction.reason if direction is not None else direct.reason
+    session = context.recovery_session_id
+    if state.active and not was_active:
+        print(f'[DynamicBoundaryActivated] id={robot.robot_id} session={session} '
+              f'predecessor={state.predecessor_id}')
+    if successor_id is not None:
+        print(f'[DynamicBoundaryHandover] session={session} predecessor={robot.robot_id} successor={successor_id}')
+    if was_active and not state.active:
+        reason = 'HANDOVER_CONFIRMED' if successor_id is not None else 'JUNCTION_ARRIVED'
+        print(f'[DynamicBoundaryReleased] id={robot.robot_id} session={session} reason={reason}')
+        if successor_id is not None and can_navigate and not arrived:
+            print(f'[JunctionNavigationContinued] id={robot.robot_id} session={session} '
+                  f'direction_valid={direction is not None}')
     return direction, state.pending
 
 

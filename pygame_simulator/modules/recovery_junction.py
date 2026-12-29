@@ -9,6 +9,21 @@ from .communication import RecoveryMessageType, is_recovery_broadcast_message_va
 from .dmlst_completion import LocalJunctionArrival, record_junction_arrival
 
 
+def junction_interior_radius(center, corners, robot_radius):
+    """Bound a robot-center disk by the four locally measured Junction edges."""
+    distances = []
+    for start, end in zip(corners, (*corners[1:], corners[0])):
+        edge = end - start
+        length = edge.length()
+        if not length:
+            return 0.0
+        distances.append(edge.cross(center - start) / length)
+    if min(distances) <= 0 <= max(distances):
+        return 0.0
+    clearance = min(map(abs, distances)) - robot_radius
+    return max(0.0, math.floor(clearance * 65536) / 65536)
+
+
 @dataclass
 class JunctionHandoff:
     """A non-target held at a directly observed offset from the centered Anchor."""
@@ -23,6 +38,7 @@ class JunctionHandoff:
     sequence: int = 0
     departed: bool = False
     center_shift: pygame.Vector2 = field(default_factory=pygame.Vector2)
+    acknowledged: bool = False
 
     def certify(self, robot, relative_position, arrival_radius, frame_rotation, *, clearance=0.0):
         # Round down to an exactly representable float32 so encoding cannot
@@ -57,7 +73,7 @@ def valid_witness_message(messages, *, witness_id, current_time, timeout, anchor
                      recovery_session_id=recovery_session_id)), None)
 
 
-def evaluate_witness_arrival(robot, messages, *, witness_relative_distance, **session):
+def evaluate_witness_arrival(robot, messages, *, witness_relative_distance, defer_completion=False, **session):
     if not (getattr(robot, 'recovery_target_member', False)
             and getattr(robot, 'recovery_target_session_id', None) == session['recovery_session_id']):
         return LocalJunctionArrival(False, 'NOT_FROZEN_RECOVERY_TARGET')
@@ -66,7 +82,7 @@ def evaluate_witness_arrival(robot, messages, *, witness_relative_distance, **se
     packet = valid_witness_message(messages, **session)
     if packet is None or witness_relative_distance > packet.junction_arrival_radius:
         return LocalJunctionArrival(False, 'NO_WITNESS_ARRIVAL_PROOF')
-    record_junction_arrival(robot)
+    record_junction_arrival(robot, defer_completion=defer_completion)
     return LocalJunctionArrival(True, 'DIRECT_WITNESS_AND_CENTER_BOUND', packet.sender_id)
 
 

@@ -160,3 +160,11 @@ class BFSMotionEligibilityTests(unittest.TestCase):
         self.assertTrue(runtime.exit_arrived(middle))
         self.assertFalse(runtime.junction_approach_ids)
         self.assertEqual(runtime.exited_ids, {1})
+
+        self.robot.position.x = 3
+        refresh()
+        self.robot.recovery_junction_return_complete = True
+        self.assertIn(2, runtime.tree.snapshot.disconnected_ids)
+        self.assertFalse(runtime.exit_arrived(self.robot))
+        self.assertIn(2, runtime.active_ids)
+        self.assertFalse(runtime.tree_exit_complete)

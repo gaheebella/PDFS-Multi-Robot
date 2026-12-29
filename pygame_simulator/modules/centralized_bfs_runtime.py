@@ -173,8 +173,10 @@ class CentralizedBFSRuntime:
                 or getattr(robot, 'recovery_target_session_id', None) != self.context.session_id):
             return False
         rid = robot.robot_id
-        if rid not in self.junction_approach_ids and not self._exit_tree(robot):
-            return False
+        if rid not in self.junction_approach_ids:
+            snapshot = self.tree.snapshot
+            if snapshot is None or rid not in snapshot.connected_ids or not self._exit_tree(robot):
+                return False
         self.boundary_ids.discard(rid)
         return True
 

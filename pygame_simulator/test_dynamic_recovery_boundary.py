@@ -15,6 +15,7 @@ from pygame_simulator.modules.recovery_boundary import (
     BoundaryDirectionResult, DirectRecoveryBoundaryNeighbor, RecoveryBoundaryContext,
     boundary_state_broadcast, compute_region_navigation_direction, update_dynamic_boundary,
 )
+from pygame_simulator.modules import rendering
 
 
 class DynamicBoundaryTests(TestCase):
@@ -170,6 +171,7 @@ class DynamicBoundaryTests(TestCase):
             robot.recovery_marking_session_id = robot.recovery_target_session_id = 7
             robot.heading_deg = 0
         runtime = CentralizedBFSRuntime(self.context, {11, 12}, start_acknowledged=True)
+        ledger = sim.RecoveryCompletionLedger(7, runtime.target_ids)
         self.set_filter(middle)
         robots, swarm = [root, middle, child, other, anchor], [root, middle, child, other]
         packets = {11: (self.message(20, RECOVERY_STATE_OUTSIDE_FILTER, outside_normal=True),)}
@@ -177,7 +179,8 @@ class DynamicBoundaryTests(TestCase):
             def run(time):
                 return sim.run_centralized_bfs_recovery_round(
                     runtime, robots, anchor, swarm, boundary_context=self.boundary,
-                    state_deliveries=packets, current_time=time, dt=.04, filter_attempt=2)
+                    state_deliveries=packets, current_time=time, dt=.04, filter_attempt=2,
+                    completion_ledger=ledger)
             tree, commands = run(1)
             self.assertEqual(tree.parent_by_id[12], 11)
             self.assertEqual(runtime.boundary_ids, {11})
@@ -191,17 +194,41 @@ class DynamicBoundaryTests(TestCase):
             self.assertFalse(runtime.exit_arrived(middle))
             self.assertFalse(runtime.release_boundary(middle))
             self.assertIn(11, runtime.active_ids)
+            self.arrive(middle, 1.1)
+            self.assertFalse(middle.dmlst_recovery_complete)
+            _, commands = run(1.1)
+            self.assertIn(11, runtime.active_ids)
+            self.assertNotIn(11, commands)
+            self.assertFalse(ledger.arrived_ids)
             child.position.update(x + 3, y)
-            run(1.1)
-            self.assertTrue(runtime.release_boundary(middle))
+            run(1.2)
             self.assertEqual(runtime.tree.snapshot.parent_by_id[12], 10)
             self.assertEqual(runtime.exited_ids, {11})
-            self.assertEqual(runtime.junction_approach_ids, {11})
+            self.assertEqual(ledger.arrived_ids, {11})
             self.assertFalse(runtime.tree_exit_complete)
-            middle.recovery_junction_return_complete = middle.dmlst_recovery_complete = True
-            run(1.2)
             self.assertFalse(runtime.junction_approach_ids)
+            self.assertEqual(middle.recovery_navigation_phase, sim.RecoveryNavigationPhase.RETURNED_TO_NORMAL)
+            self.assertEqual(middle.mode, sim.RobotMode.EXPLORATION)
             self.assertEqual(runtime.target_ids, {11, 12})
+
+    def arrive(self, robot, now, *, witness_id=None):
+        packet_type = sim.RecoveryMessageType.JAM if witness_id is None else sim.RecoveryMessageType.JUNCTION_WITNESS
+        packet = build_recovery_broadcast(
+            sender_id=99 if witness_id is None else witness_id, anchor_id=99, marker_id=10,
+            branch_id='B', exploration_session_id=3, recovery_session_id=7, filter_epoch=5,
+            sequence=1, timestamp=now, message_type=packet_type, filter_hop=None,
+            recruitment_hop=None, recovery_hop=None, rmm_received=False,
+            origin_sender_id=99 if witness_id is not None else None, junction_arrival_radius=2)
+        kwargs = dict(current_time=now, timeout=.5, anchor_id=99, marker_id=10, branch_id='B',
+                      filter_epoch=5, exploration_session_id=3, recovery_session_id=7,
+                      defer_completion=True)
+        if witness_id is None:
+            result = sim.evaluate_local_junction_arrival(robot, [packet], anchor_relative_distance=1, **kwargs)
+        else:
+            result = sim.evaluate_witness_arrival(
+                robot, [packet], witness_relative_distance=1, witness_id=witness_id, **kwargs)
+        self.assertTrue(result.arrived)
+        self.assertEqual(robot.recovery_navigation_phase, sim.RecoveryNavigationPhase.ARRIVED_WAITING_TREE_EXIT)
 
     def test_live_packets_handover_and_recovery_survive_anchor_departure(self):
         env = sim.environment
@@ -231,7 +258,8 @@ class DynamicBoundaryTests(TestCase):
                 sequence=sequence, current_time=now, filter_attempt=2)
             return sim.run_centralized_bfs_recovery_round(
                 runtime, robots, anchor, swarm, boundary_context=boundary,
-                state_deliveries=deliveries, current_time=now, dt=.025, filter_attempt=2)
+                state_deliveries=deliveries, current_time=now, dt=.025, filter_attempt=2,
+                completion_ledger=ledger)
 
         with patch.object(env, 'COMM_RANGE', 6), patch.object(
                 sim, '_marker_sensor_line_of_sight', return_value=True):
@@ -249,23 +277,40 @@ class DynamicBoundaryTests(TestCase):
             tree, commands = tick(2)
             self.assertFalse(seed.recovery_boundary_active)
             self.assertEqual(seed.recovery_boundary_handover.successes, 1)
+            self.assertTrue(seed.recovery_target_member)
+            self.assertEqual(seed.recovery_target_session_id, 7)
+            self.assertEqual(rendering.get_robot_body_color(seed, anchor), rendering.BFS_RECOVERY_TARGET_COLOR)
+            self.assertEqual(rendering.get_robot_body_color(target, anchor), rendering.DYNAMIC_BOUNDARY_COLOR)
             self.assertLess(commands[11][1], 0)
             self.assertIn(11, tree.connected_ids)
             self.assertEqual(runtime.boundary_ids, {11, 12})
             self.assertTrue(sim.apply_centralized_bfs_physics(
                 seed, runtime, commands, by_id, anchor, swarm, .025)[0]['moved'])
-            # Apply the same verified-arrival flags produced by JAM/Witness in main.
-            seed.recovery_junction_return_complete = True
-            ledger.record(11, session_id=7, junction_arrived=True)
-            tick(3)
+            self.assertTrue(runtime.release_boundary(seed))
+            tree, commands = tick(3)
+            self.assertNotIn(11, tree.participant_ids)
+            self.assertIn(11, runtime.junction_approach_ids)
+            self.assertLess(commands[11][1], 0)
+            self.assertTrue(sim.apply_centralized_bfs_physics(
+                seed, runtime, commands, by_id, anchor, swarm, .025)[0]['moved'])
+            self.assertFalse(seed.recovery_junction_return_complete)
+            self.assertFalse(ledger.arrived_ids)
+            self.arrive(seed, 1.3, witness_id=20)
+            tick(4)
             self.assertFalse(runtime.tree_exit_complete)
             self.assertTrue(target.recovery_boundary_active)
+            self.assertFalse(target.recovery_boundary_handover.pending)
             self.assertFalse(ledger.complete)
-            target.recovery_junction_return_complete = True
-            ledger.record(12, session_id=7, junction_arrived=True)
-            tick(4)
+            self.assertEqual(rendering.get_robot_body_color(seed, anchor), (220, 225, 230))
+            self.assertTrue(seed.recovery_target_member)
+            self.assertTrue(seed.dmlst_recovery_complete)
+            self.assertEqual(ledger.arrived_ids, {11})
+            self.arrive(target, 1.4, witness_id=20)
+            tick(5)
             self.assertTrue(runtime.tree_exit_complete)
             self.assertFalse(target.recovery_boundary_active)
+            self.advance(seed, [], 1.5)
+            self.assertFalse(seed.recovery_boundary_active)
             self.assertTrue(ledger.complete)
             self.assertFalse(ledger.completion_verified(participant_scope_verified=False))
 

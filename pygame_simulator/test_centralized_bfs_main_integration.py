@@ -45,6 +45,7 @@ class BFSRuntimeIntegrationTests(unittest.TestCase):
                 state_deliveries={}, current_time=1, dt=.05)
             self.assertIn(11, commands)
             self.assertFalse(runtime.boundary_ids)
+            leaf.recovery_target_basis = frozenset({'BRANCH_RMM'})
             tree, commands = main.run_centralized_bfs_recovery_round(
                 runtime, robots, anchor, swarm, boundary_context=boundary,
                 state_deliveries={11: (msg,)}, current_time=1, dt=.05)
@@ -73,9 +74,15 @@ class BFSRuntimeIntegrationTests(unittest.TestCase):
                 leaf, (jam,), anchor_relative_distance=3, **arrival_args).arrived)
             self.assertFalse(leaf.dmlst_recovery_complete)
             self.assertTrue(main.evaluate_local_junction_arrival(
-                leaf, (jam,), anchor_relative_distance=1, **arrival_args).arrived)
+                leaf, (jam,), anchor_relative_distance=1, defer_completion=True, **arrival_args).arrived)
             ledger = main.RecoveryCompletionLedger(7, runtime.target_ids)
-            self.assertTrue(ledger.record(11, session_id=7, junction_arrived=True))
+            self.assertFalse(leaf.dmlst_recovery_complete)
+            self.assertFalse(ledger.arrived_ids)
+            main.run_centralized_bfs_recovery_round(
+                runtime, robots, anchor, swarm, boundary_context=boundary,
+                state_deliveries={}, current_time=1.2, dt=.05, completion_ledger=ledger)
+            self.assertEqual(ledger.arrived_ids, {11})
+            self.assertEqual(leaf.recovery_navigation_phase, main.RecoveryNavigationPhase.RETURNED_TO_NORMAL)
             self.assertFalse(ledger.completion_verified(participant_scope_verified=False))
 
     def test_actual_recovery_round_and_physics(self):

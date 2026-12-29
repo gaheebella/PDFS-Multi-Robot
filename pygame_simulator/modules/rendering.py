@@ -22,7 +22,7 @@ from pygame_simulator.modules.map_geometry import (
 )
 
 from pygame_simulator.modules.perception import AnchorLidar
-from pygame_simulator.modules.robot_fsm import TreeState
+from pygame_simulator.modules.robot_fsm import RecoveryNavigationPhase, TreeState
 
 
 COLORS = {
@@ -104,12 +104,16 @@ def get_robot_body_color(robot, anchor):
     if robot.role == 'MARKER':
         return COLORS['marker']
     filter_active, rmm_received, fr, target, target_session = _current_recovery_state(robot)
-    if (ENABLE_CENTRALIZED_BFS_RECOVERY and getattr(robot, 'recovery_boundary_active', False)
-            and getattr(robot, 'recovery_target_member', False) and target_session is not None
-            and getattr(robot, 'recovery_boundary_session_id', None) == target_session):
-        return DYNAMIC_BOUNDARY_COLOR
-    if ENABLE_CENTRALIZED_BFS_RECOVERY and target:
-        return BFS_RECOVERY_TARGET_COLOR
+    if ENABLE_CENTRALIZED_BFS_RECOVERY:
+        phase = getattr(robot, 'recovery_navigation_phase', None)
+        if phase is RecoveryNavigationPhase.RETURNED_TO_NORMAL and robot.role == 'NORMAL':
+            return (220, 225, 230)
+        current_target = getattr(robot, 'recovery_target_member', False) and target_session is not None
+        if (current_target and getattr(robot, 'recovery_boundary_active', False)
+                and getattr(robot, 'recovery_boundary_session_id', None) == target_session):
+            return DYNAMIC_BOUNDARY_COLOR
+        if current_target:
+            return BFS_RECOVERY_TARGET_COLOR
     tree_session_matches_target = (
         target and getattr(robot, 'dmlst_active', False)
         and getattr(robot, 'dmlst_session_id', None) == target_session

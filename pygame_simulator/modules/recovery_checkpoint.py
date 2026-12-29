@@ -13,6 +13,8 @@ from types import MappingProxyType
 
 DEFAULT_CHECKPOINT = Path("recovery_checkpoint.pkl")
 DEFAULT_BACKTRACKING_CHECKPOINT = Path("backtracking_start_checkpoint.pkl")
+DEFAULT_FILTER_CHECKPOINT = Path("marker_filter_checkpoint.pkl")
+FILTER_FORMAT = b"PDFS marker filter checkpoint v1\n"
 FORMAT = b"PDFS recovery checkpoint v1\n"
 BACKTRACKING_FORMAT = b"PDFS backtracking start checkpoint v1\n"
 
@@ -55,9 +57,30 @@ def _restore_mapping_proxy(values):
     return MappingProxyType(values)
 
 
-def save_checkpoint(path, state, *, backtracking=False):
-    version = BACKTRACKING_FORMAT if backtracking else FORMAT
-    if backtracking:
+def filter_checkpoint_ready(*, mode, formation_complete, scheduler, marking_context,
+                            filter_context, rmm_terminated, start_sequence, start_sent_count,
+                            start_acknowledged, return_phase, recovery_runtime_active, bfs_runtime):
+    return (mode == 'RECOVERY_START' and formation_complete
+            and scheduler is not None and scheduler.tracker.stage == 'COMPLETE'
+            and marking_context is not None and filter_context is not None
+            and scheduler.context == filter_context
+            and rmm_terminated and start_sequence == 0 and start_sent_count == 0
+            and not start_acknowledged and return_phase == 'WAIT_RSM_ACK'
+            and not recovery_runtime_active and bfs_runtime is None)
+
+
+def save_checkpoint(path, state, *, backtracking=False, filter_checkpoint=False):
+    if backtracking and filter_checkpoint:
+        raise ValueError("Conflicting checkpoint modes")
+    version = FILTER_FORMAT if filter_checkpoint else BACKTRACKING_FORMAT if backtracking else FORMAT
+    if filter_checkpoint:
+        if path.resolve() in (DEFAULT_CHECKPOINT.resolve(), DEFAULT_BACKTRACKING_CHECKPOINT.resolve()):
+            raise ValueError("Filter checkpoint cannot overwrite existing checkpoint modes")
+        if path.exists():
+            with path.open('rb') as existing:
+                if existing.readline() != FILTER_FORMAT:
+                    raise ValueError("Filter checkpoint cannot overwrite a different file format")
+    if backtracking or filter_checkpoint:
         if path.resolve() == DEFAULT_CHECKPOINT.resolve():
             raise ValueError("Backtracking checkpoint cannot overwrite the Recovery checkpoint")
         if path.exists():
@@ -90,13 +113,13 @@ def save_checkpoint(path, state, *, backtracking=False):
     return digest
 
 
-def load_checkpoint(path, *, backtracking=False):
+def load_checkpoint(path, *, backtracking=False, filter_checkpoint=False):
     # Pickle snapshots are intended only for trusted local simulator files.
     with path.open("rb") as source:
         version = source.readline()
         expected = source.readline().strip()
         payload = source.read()
-    if version != (BACKTRACKING_FORMAT if backtracking else FORMAT):
+    if version != (FILTER_FORMAT if filter_checkpoint else BACKTRACKING_FORMAT if backtracking else FORMAT):
         raise ValueError(f"Unsupported recovery checkpoint format: {path}")
     digest = hashlib.sha256(payload).hexdigest()
     if digest.encode("ascii") != expected:
