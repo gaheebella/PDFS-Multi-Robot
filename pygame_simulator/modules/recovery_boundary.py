@@ -270,6 +270,20 @@ class RecoveryBoundaryHandover:
         return self.active and self.request_at is not None and not self.request_expired
 
 
+def boundary_tree_exit_allowed(robot, recovery_context, *, junction_arrived=False):
+    """Keep the predecessor in the Tree while it still owns the Boundary."""
+    state = getattr(robot, 'recovery_boundary_handover', None)
+    if state is None or (
+            state.context.recovery_session_id, state.context.branch_id, state.context.root_marker_id,
+            state.context.anchor_id) != (
+            recovery_context.session_id, recovery_context.branch_id, recovery_context.root_id,
+            recovery_context.anchor_id):
+        return True
+    # Arrival can retire a role that has no outstanding handover, as in the
+    # Boundary FSM. Before arrival, only its own validated ACK can retire it.
+    return not state.pending and (junction_arrived or not state.active)
+
+
 def boundary_state_broadcast(robot, context, *, sequence, current_time, timeout):
     state = getattr(robot, 'recovery_boundary_handover', None)
     if (state is None or state.context != context

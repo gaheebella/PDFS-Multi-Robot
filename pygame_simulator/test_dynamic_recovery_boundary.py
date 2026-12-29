@@ -231,6 +231,12 @@ class DynamicBoundaryTests(TestCase):
         self.assertEqual(robot.recovery_navigation_phase, sim.RecoveryNavigationPhase.ARRIVED_WAITING_TREE_EXIT)
 
     def test_live_packets_handover_and_recovery_survive_anchor_departure(self):
+        self.check_live_handover(use_constraint_tree=False)
+
+    def test_constraint_tree_handover_and_recovery_survive_anchor_departure(self):
+        self.check_live_handover(use_constraint_tree=True)
+
+    def check_live_handover(self, *, use_constraint_tree):
         env = sim.environment
         x, y = env.junction_rect.center
         root, seed, target, guide, anchor = [
@@ -247,7 +253,8 @@ class DynamicBoundaryTests(TestCase):
         swarm = [root, seed, target, guide]
         robots = [anchor, *swarm]
         by_id = {robot.robot_id: robot for robot in robots}
-        runtime = CentralizedBFSRuntime(self.context, {11, 12}, start_acknowledged=True)
+        runtime = CentralizedBFSRuntime(self.context, {11, 12}, start_acknowledged=True,
+                                        use_constraint_tree=use_constraint_tree)
         ledger = sim.RecoveryCompletionLedger(7, runtime.target_ids)
         inbox = {}
 
@@ -282,11 +289,16 @@ class DynamicBoundaryTests(TestCase):
             self.assertEqual(rendering.get_robot_body_color(seed, anchor), rendering.BFS_RECOVERY_TARGET_COLOR)
             self.assertEqual(rendering.get_robot_body_color(target, anchor), rendering.DYNAMIC_BOUNDARY_COLOR)
             self.assertLess(commands[11][1], 0)
-            self.assertIn(11, tree.connected_ids)
+            if use_constraint_tree:
+                self.assertNotIn(11, tree.connected_ids)
+                self.assertIn(12, tree.connected_ids)
+            else:
+                self.assertIn(11, tree.connected_ids)
             self.assertEqual(runtime.boundary_ids, {11, 12})
             self.assertTrue(sim.apply_centralized_bfs_physics(
                 seed, runtime, commands, by_id, anchor, swarm, .025)[0]['moved'])
-            self.assertTrue(runtime.release_boundary(seed))
+            if not use_constraint_tree:
+                self.assertTrue(runtime.release_boundary(seed))
             tree, commands = tick(3)
             self.assertNotIn(11, tree.participant_ids)
             self.assertIn(11, runtime.junction_approach_ids)
@@ -327,3 +339,27 @@ class DynamicBoundaryTests(TestCase):
             branch_id='B', filter_epoch=5, exploration_session_id=3, recovery_session_id=7,
             anchor_relative_distance=1)
         self.assertFalse(result.arrived)
+
+    def test_session_cleanup_retires_only_completed_boundary_and_navigation_state(self):
+        finished = sim.environment.Robot(0, 0, 11)
+        next_target = sim.environment.Robot(1, 0, 12)
+        finished.recovery_target_member = True
+        finished.recovery_target_session_id = 7
+        finished.recovery_boundary_session_id = 7
+        finished.recovery_boundary_active = True
+        finished.recovery_navigation_phase = sim.RecoveryNavigationPhase.RETURNED_TO_NORMAL
+        next_target.recovery_target_member = True
+        next_target.recovery_target_session_id = 8
+        next_target.recovery_boundary_session_id = 8
+        next_target.recovery_boundary_active = True
+        inbox = {11: {'old': SimpleNamespace(recovery_session_id=7, branch_id='B'),
+                      'next': SimpleNamespace(recovery_session_id=8, branch_id='NEXT')}}
+
+        sim.clear_finished_recovery(self.context, (finished, next_target), (inbox,), preserve_session_id=8)
+
+        self.assertFalse(finished.recovery_target_member)
+        self.assertFalse(finished.recovery_boundary_active)
+        self.assertIs(finished.recovery_navigation_phase, sim.RecoveryNavigationPhase.INACTIVE)
+        self.assertTrue(next_target.recovery_target_member)
+        self.assertTrue(next_target.recovery_boundary_active)
+        self.assertEqual(set(inbox[11]), {'next'})

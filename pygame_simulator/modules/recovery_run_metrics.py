@@ -39,6 +39,9 @@ class RecoveryRunMetrics:
         self.joint_reasons = Counter()
         self.boundary_reasons = Counter()
         self.reparent_budget = Counter()
+        self.joint_motion_budget = Counter()
+        self.tree_repair = Counter()
+        self.reconnection_states = Counter()
         self.tracking_samples = 0
         self.tracking_magnitude = 0.0
         self.sph_magnitude = 0.0
@@ -57,6 +60,12 @@ class RecoveryRunMetrics:
         if outcome == 'JOINT_REJECTED':
             self.parent_outcomes.update(f'rejection/{reason}' for reason in reasons)
 
+    def joint_motion_search(self, result):
+        self.joint_motion_budget['evaluated'] += result.evaluated
+        self.joint_motion_budget['cooperative_evaluated'] += result.cooperative_evaluated
+        self.joint_motion_budget['resumed_robot_substeps'] += len(result.resumed_ids)
+        self.joint_motion_budget['deferred_by_budget'] += result.deferred
+
     def risks(self, joint, plans, *, final=False):
         counter = self.final_risk if final else self.risk
         for rid, plan in plans.items():
@@ -68,6 +77,10 @@ class RecoveryRunMetrics:
         self.rounds += 1
         self.targets = runtime.target_ids
         self.parent_switches = runtime.parent_switches
+        self.tree_repair['parent_links_repaired'] += len(getattr(runtime, 'repaired_parent_ids', ()))
+        self.tree_repair['detached'] += len(getattr(runtime, 'newly_detached_ids', ()))
+        self.tree_repair['rejoined'] += len(getattr(runtime, 'rejoined_ids', ()))
+        self.reconnection_states.update(getattr(runtime, 'reconnection_states', {}).values())
         count = len(tree.connected_ids & runtime.target_ids)
         if self.connected_first is None:
             self.connected_first = count
@@ -172,6 +185,8 @@ class RecoveryRunMetrics:
             'initial_robot_substep_risk': self.risk, 'final_robot_substep_risk': self.final_risk,
             'radio_edge_rejections': self.radio_edge_rejections,
             'parent_candidate_outcomes': self.parent_outcomes, 'reparent_budget': self.reparent_budget,
+            'joint_motion_budget': self.joint_motion_budget,
+            'tree_repair': self.tree_repair, 'reconnection_robot_substeps': self.reconnection_states,
             'final_plan_reasons': self.plan_reasons, 'final_joint_reasons': self.joint_reasons,
             'boundary_invalid_reasons': self.boundary_reasons,
             'physical_wall_rejections': self.physical['WALL'],

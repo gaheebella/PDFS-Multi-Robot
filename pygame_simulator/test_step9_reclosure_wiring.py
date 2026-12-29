@@ -15,7 +15,7 @@ class Step9ReclosureWiringTests(unittest.TestCase):
 
     def test_reform_passes_required_junction_receiver_state(self):
         start = self.source.index('elif anchor_motion_mode == "REFORM_VISITED_BRANCH_SHEPHERD":')
-        end = self.source.index('elif anchor_motion_mode == "SELECT_NEXT_BRANCH":', start)
+        end = self.source.index('elif (anchor_motion_mode == "SELECT_NEXT_BRANCH"', start)
         reform = self.source[start:end]
         self.assertIn('junction_message_received_ids', reform)
         self.assertIn('RECOVERY_COMPLETE_AND_RECLOSURE_COMPLETE', reform)
@@ -39,6 +39,8 @@ class Step9ReclosureWiringTests(unittest.TestCase):
         self.assertLess(reclosure.index('required_cohort=set(ids)'),
                         reclosure.index("state['recovery_reclosed'] = True"))
         self.assertLess(reclosure.index("state['recovery_reclosed'] = True"),
+                        reclosure.index('mark_branch_visited('))
+        self.assertLess(reclosure.index('mark_branch_visited('),
                         reclosure.index('clear_finished_recovery('))
         self.assertIn("if not departed:\n                            anchor_motion_mode = 'SELECT_NEXT_BRANCH'",
                       reclosure)

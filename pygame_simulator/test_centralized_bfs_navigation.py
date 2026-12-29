@@ -3,7 +3,10 @@
 import math
 import unittest
 
-from pygame_simulator.modules.centralized_bfs_recovery import BFSRecoveryInput, build_bfs_tree
+from pygame_simulator.modules.centralized_bfs_avoidance import compute_bfs_local_avoidance
+from pygame_simulator.modules.centralized_bfs_recovery import (
+    BFSRecoveryInput, build_bfs_tree, build_constraint_reparent_candidate, build_constraint_tree,
+)
 from pygame_simulator.modules.centralized_bfs_navigation import (
     ParentObservation, compute_parent_following,
 )
@@ -66,6 +69,25 @@ class ParentFollowingTests(unittest.TestCase):
         for args in ({'robot_radius': 0}, {'recovery_speed': math.nan}, {'dt': 0}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.command(data, tree, 1, None, **args)
+
+    def test_constraint_following_uses_live_parent_depth_and_revision(self):
+        data = BFSRecoveryInput(7, 'B0', 0, {1, 2}, {0: {1, 2}, 1: {0, 2}, 2: {0, 1}})
+        base = build_constraint_tree(data, {0: None, 1: 0, 2: 0}, anchor_id=9, generation=1)
+        trial = build_constraint_reparent_candidate(data, base, 2, 1, anchor_id=9).snapshot
+        self.assertEqual(trial.bfs_hop_by_id[1], trial.bfs_hop_by_id[2])
+        leaf = ParentObservation(1, (0, -2), 0.5, 1, True, revision=trial.revision)
+        internal = ParentObservation(0, (-2, 0), 0.5, 1, True, revision=trial.revision)
+        self.assertEqual(self.command(data, trial, 2, leaf).velocity_local, (0, -2))
+        self.assertEqual(self.command(data, trial, 1, internal).velocity_local, (-2, 0))
+
+        stale = ParentObservation(1, (0, -2), 0.5, 1, True, revision=base.revision)
+        command = compute_bfs_local_avoidance(
+            trial, data, 2, stale, None, observation_generation=1,
+            robot_radius=0.5, recovery_speed=2.0, dt=0.1,
+            communication_range=3.0, safe_communication_range=2.5,
+        )
+        self.assertEqual(command.reason, 'PARENT_OBSERVATION_INVALID')
+        self.assertEqual(command.velocity_local, (0, 0))
 
 
 if __name__ == '__main__':

@@ -511,8 +511,10 @@ HEADING_ALIGN_TOLERANCE_DEG = 2.0
 # Mid-angle 물리 적분을 실행한다. UNVERIFIED_SCOPE에서는 Recovery로 전환하지 않는다.
 ENABLE_DMLST_BACKTRACKING = True
 
-# Experimental centralized recovery backend; existing DMLST remains the default.
+# Centralized BFS remains the active Recovery experiment.
 ENABLE_CENTRALIZED_BFS_RECOVERY = True
+# With centralized Recovery enabled, opt in to maintaining a constraint tree.
+ENABLE_DYNAMIC_SPANNING_TREE_RECOVERY = True
 # Optional comparison mode; False permits connected internal and leaf nodes.
 CENTRALIZED_BFS_LEAF_ONLY = False
 

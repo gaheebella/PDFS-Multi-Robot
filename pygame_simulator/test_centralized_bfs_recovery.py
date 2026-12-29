@@ -1,6 +1,7 @@
 """Tests for the independent BFS recovery data contracts."""
 
 import ast
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -8,7 +9,9 @@ from unittest.mock import patch
 
 from pygame_simulator.modules.centralized_bfs_recovery import (
     BFSNodeState, BFSRecoveryInput, BFSTreeSnapshot, BoundaryParentPreference,
-    DynamicBFSTree, build_bfs_tree, build_connectivity_graph,
+    DynamicBFSTree, DynamicConstraintTree, build_bfs_tree, build_connectivity_graph,
+    build_constraint_reparent_candidate, build_constraint_tree, maintain_constraint_tree,
+    validate_bfs_snapshot, validate_constraint_tree_snapshot,
 )
 from pygame_simulator.modules.recovery_boundary import BoundaryDirectionResult
 
@@ -17,13 +20,14 @@ class CentralizedBFSRecoveryDataTests(unittest.TestCase):
     def test_configured_flag_and_states(self):
         config = Path(__file__).parent / "modules" / "config.py"
         statements = ast.parse(config.read_text()).body
-        values = [ast.literal_eval(statement.value) for statement in statements
-                  if isinstance(statement, ast.Assign)
-                  and any(isinstance(target, ast.Name)
-                          and target.id == "ENABLE_CENTRALIZED_BFS_RECOVERY"
-                          for target in statement.targets)]
-        self.assertEqual(len(values), 1)
-        self.assertIs(type(values[0]), bool)
+        flags = {
+            target.id: ast.literal_eval(statement.value)
+            for statement in statements if isinstance(statement, ast.Assign)
+            for target in statement.targets if isinstance(target, ast.Name)
+            and target.id in {"ENABLE_CENTRALIZED_BFS_RECOVERY", "ENABLE_DYNAMIC_SPANNING_TREE_RECOVERY"}
+        }
+        self.assertIs(type(flags["ENABLE_CENTRALIZED_BFS_RECOVERY"]), bool)
+        self.assertIs(flags["ENABLE_DYNAMIC_SPANNING_TREE_RECOVERY"], True)
         self.assertEqual({state.value for state in BFSNodeState},
                          {"ROOT", "LEAF", "INTERNAL", "DISCONNECTED"})
 
@@ -253,6 +257,156 @@ class DynamicBFSTreeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update(3)
         self.assertIs(dynamic.snapshot, second)
+
+
+class ConstraintTreeTests(unittest.TestCase):
+    def setUp(self):
+        graph = {0: {1, 2}, 1: {0, 2}, 2: {0, 1}, 3: {4}, 4: {3}}
+        self.data = BFSRecoveryInput(7, "B0", 0, {1, 2, 3, 4}, graph)
+        self.parents = {0: None, 1: 0, 2: 1, 3: None, 4: None}
+
+    def test_build_and_validate_non_shortest_tree(self):
+        tree = build_constraint_tree(self.data, self.parents, anchor_id=99, generation=5)
+        self.parents[2] = 0
+        self.assertEqual(tree.parent_by_id[2], 1)
+        self.assertEqual(tree.children_by_id[1], {2})
+        self.assertEqual(tree.connected_ids, {0, 1, 2})
+        self.assertEqual(tree.disconnected_ids, {3, 4})
+        self.assertEqual(tree.bfs_hop_by_id, {0: 0, 1: 1, 2: 1, 3: None, 4: None})
+        self.assertEqual(tree.tree_depth_by_id, {0: 0, 1: 1, 2: 2, 3: None, 4: None})
+        self.assertEqual(tree.node_state_by_id, {
+            0: BFSNodeState.ROOT, 1: BFSNodeState.INTERNAL, 2: BFSNodeState.LEAF,
+            3: BFSNodeState.DISCONNECTED, 4: BFSNodeState.DISCONNECTED,
+        })
+        self.assertEqual(tree.generation, 5)
+        validate_constraint_tree_snapshot(self.data, tree, anchor_id=99)
+
+    def test_bfs_snapshot_retains_legacy_hop_api(self):
+        tree = build_bfs_tree(self.data)
+        self.assertEqual(tree.bfs_hop_by_id, tree.hop_by_id)
+        self.assertEqual(tree.tree_depth_by_id, tree.hop_by_id)
+        validate_bfs_snapshot(self.data, tree)
+        constraint = build_constraint_tree(self.data, tree.parent_by_id, anchor_id=99)
+        validate_constraint_tree_snapshot(self.data, constraint, anchor_id=99)
+
+    def test_reject_invalid_parent_assignments(self):
+        tree = build_constraint_tree(self.data, self.parents, anchor_id=99)
+        for changes in ({1: 2}, {2: 4}, {2: None}, {3: 4}, {0: 1}):
+            parents = self.parents | changes
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    build_constraint_tree(self.data, parents, anchor_id=99)
+                with self.assertRaises(ValueError):
+                    validate_constraint_tree_snapshot(
+                        self.data, replace(tree, parent_by_id=parents), anchor_id=99)
+
+    def test_reject_invalid_scope_or_derived_fields(self):
+        tree = build_constraint_tree(self.data, self.parents, anchor_id=99)
+        corruptions = (
+            {"root_id": 1}, {"branch_id": "B1"}, {"recovery_session_id": 8},
+            {"participant_ids": {0, 1, 2, 3, 4, 99}}, {"disconnected_ids": {4}},
+            {"children_by_id": dict(tree.children_by_id) | {1: set()}},
+            {"node_state_by_id": dict(tree.node_state_by_id) | {1: BFSNodeState.LEAF}},
+            {"bfs_hop_by_id": tree.tree_depth_by_id},
+            {"tree_depth_by_id": tree.bfs_hop_by_id},
+        )
+        for changes in corruptions:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_constraint_tree_snapshot(self.data, replace(tree, **changes), anchor_id=99)
+        for anchor_id in (0, 1):
+            with self.subTest(anchor_id=anchor_id):
+                with self.assertRaises(ValueError):
+                    build_constraint_tree(self.data, self.parents, anchor_id=anchor_id)
+                with self.assertRaises(ValueError):
+                    validate_constraint_tree_snapshot(self.data, tree, anchor_id=anchor_id)
+
+
+class ConstraintTreeRearrangementTests(unittest.TestCase):
+    def setUp(self):
+        self.data = self.graph((0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 4))
+        self.tree = DynamicConstraintTree(anchor_id=99)
+        self.initial = self.tree.update_graph(self.data, generation=1)
+
+    @staticmethod
+    def graph(*edges):
+        adjacency = {node: set() for node in range(6)}
+        for first, second in edges:
+            adjacency[first].add(second)
+            adjacency[second].add(first)
+        return BFSRecoveryInput(7, "B0", 0, set(adjacency) - {0}, adjacency)
+
+    def propose(self, node, parent, *, source=None, data=None):
+        return build_constraint_reparent_candidate(
+            self.data if data is None else data,
+            self.initial if source is None else source, node, parent, anchor_id=99,
+        )
+
+    def test_accepts_equal_and_higher_hops_and_rebuilds_subtree(self):
+        equal_hop = self.propose(1, 2).snapshot
+        self.assertEqual(equal_hop.bfs_hop_by_id[1], equal_hop.bfs_hop_by_id[2])
+
+        # Move 4 off 1 first so 4 can become 1's parent without a cycle.
+        current = self.tree.publish_reparent(self.propose(4, 2))
+        proposal = self.propose(1, 4, source=current)
+        self.assertIs(self.tree.snapshot, current)
+        result = self.tree.publish_reparent(proposal)
+        self.assertGreater(result.bfs_hop_by_id[4], result.bfs_hop_by_id[1])
+        self.assertEqual(result.tree_depth_by_id[3], 4)
+        self.assertEqual(result.children_by_id[0], {2})
+        self.assertEqual(result.children_by_id[4], {1})
+        self.assertEqual(result.node_state_by_id[4], BFSNodeState.INTERNAL)
+        self.assertEqual(result.connected_ids, current.connected_ids)
+        self.assertEqual(result.revision, 2)
+
+    def test_rejects_unsafe_parents_and_wrong_context(self):
+        for node, parent in ((1, 1), (1, 3), (3, 2), (1, 5), (0, 1), (5, 1)):
+            with self.subTest(node=node, parent=parent), self.assertRaises(ValueError):
+                self.propose(node, parent)
+        for changes in ({"recovery_session_id": 8}, {"branch_id": "B1"}, {"root_id": 2}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.propose(1, 2, source=replace(self.initial, **changes))
+        self.assertIs(self.tree.snapshot, self.initial)
+
+    def test_rejects_stale_or_invalid_publication(self):
+        first = self.propose(1, 2)
+        sibling = self.propose(2, 1)
+        based_on_unpublished = self.propose(1, 0, source=first.snapshot)
+        current = self.tree.publish_reparent(sibling)
+        corrupt = self.propose(2, 0, source=current)
+        corrupt = replace(corrupt, snapshot=replace(corrupt.snapshot, connected_ids={0, 1, 2, 3}))
+        for proposal in (first, based_on_unpublished, corrupt):
+            with self.assertRaises(ValueError):
+                self.tree.publish_reparent(proposal)
+            self.assertIs(self.tree.snapshot, current)
+
+        old_generation = self.propose(2, 0, source=current)
+        updated = self.tree.update_graph(self.data, generation=2)
+        with self.assertRaises(ValueError):
+            self.tree.publish_reparent(old_generation)
+        with self.assertRaises(ValueError):
+            self.tree.update_graph(self.data, generation=2)
+        self.assertIs(self.tree.snapshot, updated)
+
+    def test_maintains_parents_on_shortcut_and_repairs_orphan_subtree(self):
+        chain = self.graph((0, 1), (1, 2), (2, 3), (2, 4))
+        original = maintain_constraint_tree(chain, anchor_id=99, generation=1)
+        self.assertEqual(original.parent_by_id, build_bfs_tree(chain).parent_by_id)
+
+        shortcut = self.graph((0, 1), (0, 2), (1, 2), (2, 3), (2, 4))
+        stable = maintain_constraint_tree(shortcut, original, anchor_id=99, generation=2)
+        self.assertEqual(stable.parent_by_id, original.parent_by_id)
+        self.assertEqual(stable.bfs_hop_by_id[2], 1)
+        self.assertEqual(stable.tree_depth_by_id[2], 2)
+
+        lost_link = self.graph((0, 2), (1, 2), (2, 3), (2, 4))
+        repaired = maintain_constraint_tree(lost_link, stable, anchor_id=99, generation=3)
+        self.assertEqual(repaired.parent_by_id, {0: None, 1: 2, 2: 0, 3: 2, 4: 2, 5: None})
+
+        split = self.graph((0, 2), (1, 2), (3, 4))
+        disconnected = maintain_constraint_tree(split, repaired, anchor_id=99, generation=4)
+        self.assertEqual(disconnected.disconnected_ids, {3, 4, 5})
+        rejoined = maintain_constraint_tree(lost_link, disconnected, anchor_id=99, generation=5)
+        self.assertEqual(rejoined.parent_by_id, repaired.parent_by_id)
 
 
 if __name__ == "__main__":

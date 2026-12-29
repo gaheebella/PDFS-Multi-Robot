@@ -232,6 +232,16 @@ class RuntimeBranchLifecycleTests(unittest.TestCase):
         state['opened'] = False
         self.assertTrue(sim.all_recovery_branches_reclosed(states))
 
+    def test_constraint_terminal_keeps_branch_active_until_reclosure(self):
+        order = ['B0', 'B1']
+        states = sim.initialize_runtime_branch_states([branch(ident, x) for x, ident in enumerate(order)])
+        states['B0'].update(marker_id=10, visit_state='ACTIVE', opened=True)
+        sim.record_centralized_exploration_terminal('B0', states, reason='EXPLORATION_COMPLETE_MARKER')
+        self.assertEqual(states['B0']['marker_state'], 'VISITED')
+        self.assertEqual(states['B0']['visit_state'], 'ACTIVE')
+        self.assertEqual(sim.find_next_recovery_exploration_branch(order, states), 'B1')
+        self.assertFalse(states['B0']['recovery_reclosed'])
+
     def test_opposite_marker_counts_as_visited_and_a_sealed_gate_needs_no_reclosure(self):
         order = ['B2', 'B1', 'B0']
         states = sim.initialize_runtime_branch_states([branch(ident, x) for x, ident in enumerate(order)])

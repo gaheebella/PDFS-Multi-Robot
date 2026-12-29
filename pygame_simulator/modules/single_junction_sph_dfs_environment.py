@@ -36,7 +36,11 @@ from typing import Optional
 import pygame
 
 
-pygame.init()
+_RUN_STANDALONE = __name__ == '__main__' and os.environ.get('SPH_DFS_LIBRARY_MODE', '0') != '1'
+if _RUN_STANDALONE:
+    pygame.init()
+else:
+    pygame.font.init()
 
 from .robot_fsm import (
     RobotMode,
@@ -74,10 +78,11 @@ HUD_PANEL_BORDER_COLOR = (196, 204, 218)
 FPS = 60
 SUBSTEPS = 1
 
-screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-pygame.display.set_caption(
-    "Physical DFS based on SPH"
-)
+if _RUN_STANDALONE:
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("Physical DFS based on SPH")
+else:
+    screen = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
 clock = pygame.time.Clock()
 font = pygame.font.SysFont(None, 24)
 small_font = pygame.font.SysFont(None, 19)
@@ -15192,7 +15197,7 @@ def reset_dfs_state():
 def initialize_simulation():
     reset_dfs_state()
 
-    if os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1":
+    if _RUN_STANDALONE:
         run_diagonal_local_guard_synthetic_validation()
 
     robots = (
@@ -15235,7 +15240,7 @@ robots, reference_density, color_reference_density = initialize_simulation()
 # 이전 중앙 모집·rigid formation·heading alignment·Base tree/connectivity·
 # pressure push·독립 DFS/Robot.update()는 이 파일에 남아 있다. 일부 helper는
 # final_pdfs가 재사용하지만 독립 루프 전체가 현재 Main Loop라는 뜻은 아니다.
-running = os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1"
+running = _RUN_STANDALONE
 paused = False
 headless_fast = os.environ.get("SPH_DFS_HEADLESS_FAST", "0") == "1"
 headless_max_frames = int(os.environ.get("SPH_DFS_MAX_FRAMES", "0"))
@@ -16024,7 +16029,7 @@ while running:
             pygame.image.save(screen, capture_path)
             print(f"[Capture] {capture_path}")
 
-if os.environ.get("SPH_DFS_LIBRARY_MODE", "0") != "1":
+if _RUN_STANDALONE:
     if not metrics.saved:
         save_experiment_logs(robots, "USER_EXIT")
     pygame.quit()

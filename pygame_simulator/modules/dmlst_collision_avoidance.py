@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from .centralized_bfs_local_safety import _point_segment_distance, _segment_distance
 from .config import (
     DMLST_AVOIDANCE_ANGLE_STEP,
     DMLST_AVOIDANCE_COLLISION_MARGIN,
@@ -66,52 +67,6 @@ def _length(vector):
     return math.hypot(vector[0], vector[1])
 
 
-def _point_segment_distance(point, start, end):
-    segment = _sub(end, start)
-    length_squared = _dot(segment, segment)
-    if length_squared <= 1.0e-15:
-        return _length(_sub(point, start))
-    fraction = min(1.0, max(0.0, _dot(_sub(point, start), segment) / length_squared))
-    return _length(_sub(point, (start[0] + fraction * segment[0],
-                                start[1] + fraction * segment[1])))
-
-
-def _orientation(first, second, third):
-    return ((second[0] - first[0]) * (third[1] - first[1])
-            - (second[1] - first[1]) * (third[0] - first[0]))
-
-
-def _on_segment(first, second, point):
-    return (min(first[0], second[0]) <= point[0] <= max(first[0], second[0])
-            and min(first[1], second[1]) <= point[1] <= max(first[1], second[1]))
-
-
-def _segments_intersect(first_start, first_end, second_start, second_end):
-    o1 = _orientation(first_start, first_end, second_start)
-    o2 = _orientation(first_start, first_end, second_end)
-    o3 = _orientation(second_start, second_end, first_start)
-    o4 = _orientation(second_start, second_end, first_end)
-    epsilon = 1.0e-12
-    if ((o1 > epsilon and o2 < -epsilon or o1 < -epsilon and o2 > epsilon)
-            and (o3 > epsilon and o4 < -epsilon or o3 < -epsilon and o4 > epsilon)):
-        return True
-    return ((abs(o1) <= epsilon and _on_segment(first_start, first_end, second_start))
-            or (abs(o2) <= epsilon and _on_segment(first_start, first_end, second_end))
-            or (abs(o3) <= epsilon and _on_segment(second_start, second_end, first_start))
-            or (abs(o4) <= epsilon and _on_segment(second_start, second_end, first_end)))
-
-
-def _segment_distance(first_start, first_end, second_start, second_end):
-    if _segments_intersect(first_start, first_end, second_start, second_end):
-        return 0.0
-    return min(
-        _point_segment_distance(first_start, second_start, second_end),
-        _point_segment_distance(first_end, second_start, second_end),
-        _point_segment_distance(second_start, first_start, first_end),
-        _point_segment_distance(second_end, first_start, first_end),
-    )
-
-
 def _minimum_relative_distance(relative_position, relative_velocity, horizon):
     """Closest distance over [0, horizon] for an observed moving neighbor."""
     velocity_squared = _dot(relative_velocity, relative_velocity)
@@ -142,7 +97,8 @@ def choose_local_avoidance_velocity(
         angle_step=DMLST_AVOIDANCE_ANGLE_STEP,
         speed_ratios=DMLST_AVOIDANCE_SPEED_RATIOS,
         prediction_time=DMLST_AVOIDANCE_PREDICTION_TIME,
-        collision_margin=DMLST_AVOIDANCE_COLLISION_MARGIN) -> LocalAvoidanceResult:
+        collision_margin=DMLST_AVOIDANCE_COLLISION_MARGIN,
+        candidate_risk=None, collect_candidate=None) -> LocalAvoidanceResult:
     """Choose a safe velocity only from robot-local sensing data.
 
     Neighbor relative velocity is defined as ``other - self`` in the same
@@ -189,7 +145,7 @@ def choose_local_avoidance_velocity(
     for angle_offset in _candidate_angles(max_angle, angle_step):
         # Absolute turn is the first ranking key. Larger turns cannot win
         # once a safe candidate exists, but equal-magnitude turns can tie.
-        if candidates and abs(angle_offset) > candidates[0][0]:
+        if collect_candidate is None and candidates and abs(angle_offset) > candidates[0][0]:
             break
         bearing = _normalize(target_bearing + angle_offset)
         direction = (math.cos(math.radians(bearing)), math.sin(math.radians(bearing)))
@@ -255,6 +211,13 @@ def choose_local_avoidance_velocity(
                 min_clearance = min(min_clearance,
                                     safe_communication_range - predicted_parent)
 
+            if candidate_risk is not None:
+                reason = candidate_risk(velocity)
+                if reason:
+                    rejected.add(reason)
+                    continue
+            if collect_candidate is not None:
+                collect_candidate(velocity)
             switch_penalty = 0
             if previous_avoidance_bearing is not None and angle_offset != 0.0:
                 previous_offset = _normalize(previous_avoidance_bearing - target_bearing)

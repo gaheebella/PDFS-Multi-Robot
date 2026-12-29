@@ -477,23 +477,26 @@ def recovery_step_displacement(velocity_local, heading_deg, dt, max_speed, max_s
     return requested
 
 
-def preview_recovery_step_wall_risk(robot, velocity_local, dt, max_speed, max_step_distance):
-    """Query the physics mask, without committing motion or publishing collision logs."""
+def _recovery_displacement_wall_risk(position, radius, delta, *, alternate_axes=False):
+    target = position + delta
+    if not physical_is_walkable(target, radius, log_collision=False):
+        return 'PIXEL_WALL_ENDPOINT'
+    if abs(delta.x) <= _MIN_AXIS_DISPLACEMENT or abs(delta.y) <= _MIN_AXIS_DISPLACEMENT:
+        return None
+    if physical_is_walkable(position + pygame.Vector2(delta.x, 0), radius, log_collision=False):
+        return None
+    if alternate_axes and physical_is_walkable(
+            position + pygame.Vector2(0, delta.y), radius, log_collision=False):
+        return None
+    return 'PIXEL_WALL_AXIS'
+
+
+def preview_recovery_step_wall_risk(robot, velocity_local, dt, max_speed, max_step_distance, *,
+                                    alternate_axes=False):
+    """Query the same Recovery wall mask used at commit time."""
     delta = recovery_step_displacement(velocity_local, robot.heading_deg, dt, max_speed,
                                        max_step_distance)
-    target = robot.position + delta
-    if not physical_is_walkable(target, robot.radius, log_collision=False):
-        return 'PIXEL_WALL_ENDPOINT'
-    # Match the integrator's X-then-Y positions, including skipped tiny axes.
-    intermediate = robot.position.copy()
-    for dx, dy in ((delta.x, 0), (0, delta.y)):
-        if max(abs(dx), abs(dy)) <= _MIN_AXIS_DISPLACEMENT:
-            continue
-        intermediate += pygame.Vector2(dx, dy)
-        if tuple(intermediate) != tuple(target) and not physical_is_walkable(
-                intermediate, robot.radius, log_collision=False):
-            return 'PIXEL_WALL_AXIS'
-    return None
+    return _recovery_displacement_wall_risk(robot.position, robot.radius, delta, alternate_axes=alternate_axes)
 
 
 def integrate_dmlst_local_command(
@@ -505,6 +508,7 @@ def integrate_dmlst_local_command(
     *,
     max_step_distance: float | None = None,
     accept_position=None,
+    alternate_wall_axes=False,
 ) -> dict:
     """Integrate exactly one DMLST local command with conservative collision stops.
 
@@ -522,7 +526,11 @@ def integrate_dmlst_local_command(
     old_position = robot.position.copy()
     target = old_position + requested
     reasons = set()
-    if not physical_is_walkable(target, robot.radius):
+    wall_risk = (_recovery_displacement_wall_risk(old_position, robot.radius, requested, alternate_axes=True)
+                 if alternate_wall_axes else None)
+    if wall_risk:
+        reasons.update(('WALL', wall_risk))
+    elif not alternate_wall_axes and not physical_is_walkable(target, robot.radius):
         reasons.add('WALL')
     else:
         for other in peers:
@@ -548,10 +556,17 @@ def integrate_dmlst_local_command(
         robot.observed_velocity.update(0.0, 0.0)
         return {'moved': False, 'reasons': frozenset(reasons), 'realized_velocity': pygame.Vector2()}
 
-    actual, blocked, axis_reasons = move_sph_by_axes(robot, requested)
-    reasons.update(axis_reasons)
+    if alternate_wall_axes:
+        # Both endpoints of at least one axis order passed the same mask
+        # check as the preview. Commit only that final position.
+        robot.position.update(target)
+        actual, axis_blocked = robot.position - old_position, False
+    else:
+        actual, blocked, axis_reasons = move_sph_by_axes(robot, requested)
+        reasons.update(axis_reasons)
+        axis_blocked = blocked['x'] or blocked['y']
     realized = actual / max(dt, environment.EPSILON)
-    if blocked['x'] or blocked['y']:
+    if axis_blocked:
         # Axis collision means the requested guide direction is no longer
         # physically safe; do not retain a residual SPH/Following velocity.
         realized.update(0.0, 0.0)

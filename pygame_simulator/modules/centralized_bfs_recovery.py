@@ -8,6 +8,7 @@ independent of Robot instances and DMLST transaction state.
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from enum import Enum
+from heapq import heappop, heappush
 import math
 from types import MappingProxyType
 from typing import Mapping, Optional
@@ -82,6 +83,85 @@ class BFSTreeSnapshot:
         object.__setattr__(self, "children_by_id", MappingProxyType({
             node: frozenset(children) for node, children in self.children_by_id.items()
         }))
+
+    @property
+    def bfs_hop_by_id(self) -> Mapping[int, Optional[int]]:
+        return self.hop_by_id
+
+    @property
+    def tree_depth_by_id(self) -> Mapping[int, Optional[int]]:
+        # A shortest-path tree has identical hop and depth values.
+        return self.hop_by_id
+
+
+@dataclass(frozen=True)
+class ConstraintTreeSnapshot:
+    """A marker-rooted spanning tree with separate graph hops and tree depths."""
+
+    root_id: int
+    recovery_session_id: int
+    branch_id: str
+    participant_ids: frozenset[int]
+    parent_by_id: Mapping[int, Optional[int]]
+    children_by_id: Mapping[int, frozenset[int]]
+    bfs_hop_by_id: Mapping[int, Optional[int]]
+    tree_depth_by_id: Mapping[int, Optional[int]]
+    node_state_by_id: Mapping[int, BFSNodeState]
+    connected_ids: frozenset[int]
+    disconnected_ids: frozenset[int]
+    generation: Optional[int] = None
+    revision: int = 0
+
+    def __post_init__(self):
+        for name in ("participant_ids", "connected_ids", "disconnected_ids"):
+            object.__setattr__(self, name, frozenset(getattr(self, name)))
+        for name in ("parent_by_id", "bfs_hop_by_id", "tree_depth_by_id", "node_state_by_id"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+        object.__setattr__(self, "children_by_id", MappingProxyType({
+            node: frozenset(children) for node, children in self.children_by_id.items()
+        }))
+
+
+@dataclass(frozen=True)
+class DetachedRecoveryComponent:
+    members: frozenset[int]
+    links: tuple[tuple[int, int], ...]
+
+
+def detached_recovery_components(data, snapshot, *, previous=None, previous_links=()):
+    """Keep a spanning set of live links for each non-Marker component."""
+    detached = snapshot.disconnected_ids
+    graph = data.connectivity_graph
+    representatives = {rid: rid for rid in detached}
+
+    def representative(rid):
+        while representatives[rid] != rid:
+            representatives[rid] = representatives[representatives[rid]]
+            rid = representatives[rid]
+        return rid
+
+    retained = list(previous_links)
+    if previous is not None:
+        retained.extend((rid, parent) for rid, parent in previous.parent_by_id.items()
+                        if parent is not None)
+    live_edges = ((rid, peer) for rid in sorted(detached) for peer in sorted(graph[rid]) if rid < peer)
+    links = []
+    for a, b in (*retained, *live_edges):
+        if a not in detached or b not in detached or b not in graph[a]:
+            continue
+        first, second = representative(a), representative(b)
+        if first != second:
+            representatives[second] = first
+            links.append((min(a, b), max(a, b)))
+
+    groups = defaultdict(set)
+    component_links = defaultdict(list)
+    for rid in sorted(detached):
+        groups[representative(rid)].add(rid)
+    for a, b in links:
+        component_links[representative(a)].append((a, b))
+    return tuple(DetachedRecoveryComponent(frozenset(nodes), tuple(component_links[key]))
+                 for key, nodes in groups.items())
 
 
 @dataclass(frozen=True)
@@ -209,6 +289,25 @@ def build_connectivity_graph(robots, *, root_id, recovery_target_ids, anchor_id,
     return MappingProxyType({node: frozenset(neighbors) for node, neighbors in graph.items()})
 
 
+def _bfs_parent_and_hops(data):
+    root = data.root_id
+    graph = data.connectivity_graph
+    participants = data.participant_ids
+    parents = {node: None for node in participants}
+    hops = {node: None for node in participants}
+    hops[root] = 0
+    queue = deque([root])
+    while queue:
+        current = queue.popleft()
+        for neighbor in sorted(graph[current]):
+            if hops[neighbor] is not None:
+                continue
+            parents[neighbor] = current
+            hops[neighbor] = hops[current] + 1
+            queue.append(neighbor)
+    return parents, hops
+
+
 def build_bfs_tree(recovery_input: BFSRecoveryInput, *, generation=None,
                    boundary_preferences=None, preferred_parents=None):
     """Build a scoped tree, optionally preferring a verified boundary direction.
@@ -221,19 +320,8 @@ def build_bfs_tree(recovery_input: BFSRecoveryInput, *, generation=None,
     root = recovery_input.root_id
     graph = recovery_input.connectivity_graph
     participants = recovery_input.participant_ids
-    parents = {node: None for node in participants}
-    hops = {node: None for node in participants}
+    parents, hops = _bfs_parent_and_hops(recovery_input)
     children = {node: set() for node in participants}
-    hops[root] = 0
-    queue = deque([root])
-    while queue:
-        current = queue.popleft()
-        for neighbor in sorted(graph[current]):
-            if hops[neighbor] is not None:
-                continue
-            parents[neighbor] = current
-            hops[neighbor] = hops[current] + 1
-            queue.append(neighbor)
     connected = frozenset(node for node in participants if hops[node] is not None)
     disconnected = participants - connected
     if boundary_preferences is not None:
@@ -260,6 +348,273 @@ def build_bfs_tree(recovery_input: BFSRecoveryInput, *, generation=None,
     return BFSTreeSnapshot(root, recovery_input.recovery_session_id,
                            recovery_input.branch_id, participants, parents, children,
                            hops, states, connected, disconnected, generation)
+
+
+def _constraint_tree_relations(data, parents, hops):
+    nodes, root = data.participant_ids, data.root_id
+    if set(parents) != nodes:
+        raise ValueError("parent mapping must cover the recovery scope")
+    connected = frozenset(node for node, hop in hops.items() if hop is not None)
+    disconnected = nodes - connected
+    if parents[root] is not None or any(parents[node] is not None for node in disconnected):
+        raise ValueError("the Marker and disconnected nodes must have no parent")
+    children = {node: set() for node in nodes}
+    for node in connected - {root}:
+        parent = parents[node]
+        if parent not in data.connectivity_graph[node]:
+            raise ValueError("parent must be a direct communication neighbor")
+        children[parent].add(node)
+
+    depths = dict.fromkeys(nodes)
+    depths[root] = 0
+    queue = deque([root])
+    while queue:
+        parent = queue.popleft()
+        for child in children[parent]:
+            depths[child] = depths[parent] + 1
+            queue.append(child)
+    # With one parent per reachable non-root, any chain outside this traversal
+    # contains a cycle and cannot reach the Marker.
+    if any(depths[node] is None for node in connected):
+        raise ValueError("parent cycle prevents a path to the Marker")
+
+    states = {node: BFSNodeState.DISCONNECTED for node in disconnected}
+    states[root] = BFSNodeState.ROOT
+    for node in connected - {root}:
+        states[node] = BFSNodeState.INTERNAL if children[node] else BFSNodeState.LEAF
+    return children, depths, states, connected, disconnected
+
+
+def build_constraint_tree(data: BFSRecoveryInput, parent_by_id, *, anchor_id, generation=None, revision=0):
+    """Rebuild a spanning tree from one parent entry per scoped participant.
+
+    The root in data must be the current Branch Marker. Use None for the
+    Marker and for targets outside its communication component.
+    """
+    if not isinstance(data, BFSRecoveryInput):
+        raise TypeError("data must be BFSRecoveryInput")
+    if anchor_id in data.participant_ids:
+        raise ValueError("Anchor cannot participate in the recovery tree")
+    if type(revision) is not int or revision < 0:
+        raise ValueError("revision must be a nonnegative integer")
+    parents = dict(parent_by_id)
+    _, hops = _bfs_parent_and_hops(data)
+    children, depths, states, connected, disconnected = _constraint_tree_relations(data, parents, hops)
+    return ConstraintTreeSnapshot(
+        data.root_id, data.recovery_session_id, data.branch_id, data.participant_ids,
+        parents, children, hops, depths, states, connected, disconnected, generation, revision,
+    )
+
+
+def validate_constraint_tree_snapshot(data: BFSRecoveryInput, snapshot: ConstraintTreeSnapshot, *, anchor_id):
+    """Verify the tree and shortest graph hops against the live scoped graph."""
+    if not isinstance(data, BFSRecoveryInput) or not isinstance(snapshot, ConstraintTreeSnapshot):
+        raise TypeError("expected BFSRecoveryInput and ConstraintTreeSnapshot")
+    if anchor_id in data.participant_ids:
+        raise ValueError("Anchor cannot participate in the recovery tree")
+    if type(snapshot.revision) is not int or snapshot.revision < 0:
+        raise ValueError("invalid constraint tree revision")
+    if (snapshot.root_id, snapshot.recovery_session_id, snapshot.branch_id, snapshot.participant_ids) != (
+            data.root_id, data.recovery_session_id, data.branch_id, data.participant_ids):
+        raise ValueError("snapshot Marker, session, Branch or target scope mismatch")
+
+    _, hops = _bfs_parent_and_hops(data)
+    children, depths, states, connected, disconnected = _constraint_tree_relations(data, snapshot.parent_by_id, hops)
+    if (snapshot.connected_ids != connected or snapshot.disconnected_ids != disconnected
+            or snapshot.children_by_id != children):
+        raise ValueError("invalid tree partition or child relationships")
+    for actual, expected, label in (
+            (snapshot.bfs_hop_by_id, hops, "shortest BFS hops"),
+            (snapshot.tree_depth_by_id, depths, "tree depths"),
+            (snapshot.node_state_by_id, states, "node states")):
+        if (actual.keys() != expected.keys()
+                or any(actual[node] != value or type(actual[node]) is not type(value)
+                       for node, value in expected.items())):
+            raise ValueError(f"invalid {label}")
+
+
+@dataclass(frozen=True)
+class ConstraintReparentCandidate:
+    """A validated proposal tied to the exact snapshot it was built from."""
+
+    base_snapshot: ConstraintTreeSnapshot
+    snapshot: ConstraintTreeSnapshot
+
+
+def build_constraint_reparent_candidate(data, snapshot, node, parent, *, anchor_id):
+    """Propose a new parent on the current graph without changing live state."""
+    validate_constraint_tree_snapshot(data, snapshot, anchor_id=anchor_id)
+    if node == snapshot.root_id or node not in snapshot.connected_ids or node == parent:
+        raise ValueError("only a connected non-root node can change its parent")
+    if parent not in snapshot.connected_ids or parent not in data.connectivity_graph[node]:
+        raise ValueError("new parent must be a direct neighbor with a path to the Marker")
+    ancestor = parent
+    while ancestor is not None:
+        if ancestor == node:
+            raise ValueError("a descendant cannot become its ancestor's parent")
+        ancestor = snapshot.parent_by_id[ancestor]
+
+    parents = dict(snapshot.parent_by_id)
+    parents[node] = parent
+    candidate = build_constraint_tree(
+        data, parents, anchor_id=anchor_id, generation=snapshot.generation,
+        revision=snapshot.revision + 1,
+    )
+    validate_constraint_tree_snapshot(data, candidate, anchor_id=anchor_id)
+    return ConstraintReparentCandidate(snapshot, candidate)
+
+
+def _repair_constraint_parents(data, previous, *, detached_links=()):
+    """Keep the live parent forest and attach orphan components to the root."""
+    graph = data.connectivity_graph
+    nodes = data.participant_ids
+    parents = dict.fromkeys(nodes)
+    children = {node: set() for node in nodes}
+    for node in nodes - {data.root_id}:
+        parent = previous.parent_by_id[node]
+        if parent in graph[node]:
+            parents[node] = parent
+            children[parent].add(node)
+
+    # Carry over the previously protected detached forest. It supplies local
+    # edges only. The Marker traversal below is the sole rooting operation.
+    detached_neighbors = defaultdict(set)
+    for a, b in detached_links:
+        if (a in previous.disconnected_ids and b in previous.disconnected_ids
+                and a in graph and b in graph[a]):
+            detached_neighbors[a].add(b)
+            detached_neighbors[b].add(a)
+    visited = set()
+    for seed in sorted(detached_neighbors):
+        if seed in visited:
+            continue
+        visited.add(seed)
+        queue = deque([seed])
+        while queue:
+            node = queue.popleft()
+            for peer in sorted(detached_neighbors[node] - visited):
+                visited.add(peer)
+                parents[peer] = node
+                children[node].add(peer)
+                queue.append(peer)
+
+    rooted = set()
+    pending = deque([data.root_id])
+    frontier = []
+    while pending or frontier:
+        while pending:
+            node = pending.popleft()
+            rooted.add(node)
+            pending.extend(children[node])
+            for neighbor in graph[node] - rooted:
+                # Attach at the old component root when possible so every
+                # surviving parent within that component can be retained.
+                heappush(frontier, (parents[neighbor] is not None, neighbor, node))
+        if not frontier:
+            break
+        _, node, parent = heappop(frontier)
+        if node in rooted:
+            continue
+        pending.append(node)
+        # A link into the middle of an orphan subtree requires reversing only
+        # the path from that entry node to the old component root.
+        reversed_nodes = set()
+        while node is not None:
+            if node in reversed_nodes or node in rooted:
+                raise ValueError("previous parent assignments do not form an orphan tree")
+            reversed_nodes.add(node)
+            old_parent = parents[node]
+            if old_parent is not None:
+                children[old_parent].remove(node)
+            parents[node] = parent
+            children[parent].add(node)
+            node, parent = old_parent, node
+    for node in nodes - rooted:
+        parents[node] = None
+    return parents
+
+
+def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id, generation, detached_links=()):
+    """Initialize from BFS or repair the last validated tree on a newer graph."""
+    if not isinstance(data, BFSRecoveryInput):
+        raise TypeError("data must be BFSRecoveryInput")
+    if type(generation) is not int or generation < 0:
+        raise ValueError("generation must be a nonnegative integer")
+    if previous is None:
+        parents = build_bfs_tree(data).parent_by_id
+    else:
+        if not isinstance(previous, ConstraintTreeSnapshot):
+            raise TypeError("previous must be a ConstraintTreeSnapshot")
+        if (previous.root_id, previous.recovery_session_id, previous.branch_id, previous.participant_ids) != (
+                data.root_id, data.recovery_session_id, data.branch_id, data.participant_ids):
+            raise ValueError("recovery context or target scope changed")
+        if previous.generation is None or generation <= previous.generation:
+            raise ValueError("generation must increase")
+        parents = _repair_constraint_parents(data, previous, detached_links=detached_links)
+    result = build_constraint_tree(data, parents, anchor_id=anchor_id, generation=generation)
+    validate_constraint_tree_snapshot(data, result, anchor_id=anchor_id)
+    return result
+
+
+class DynamicConstraintTree:
+    """Publish validated graph updates and proposals. Callers serialize updates."""
+
+    def __init__(self, *, anchor_id):
+        self._anchor_id = anchor_id
+        self._data = None
+        self._snapshot = None
+
+    @property
+    def snapshot(self):
+        return self._snapshot
+
+    @property
+    def graph_input(self):
+        return self._data
+
+    def update_graph(self, data, *, generation, detached_links=()):
+        snapshot = maintain_constraint_tree(
+            data, self.snapshot, anchor_id=self._anchor_id, generation=generation, detached_links=detached_links,
+        )
+        self._data, self._snapshot = data, snapshot
+        return snapshot
+
+    def publish_reparent(self, proposal: ConstraintReparentCandidate):
+        current = self.snapshot
+        candidate = proposal.snapshot
+        if (current is None or proposal.base_snapshot is not current
+                or type(candidate.generation) is not int
+                or candidate.generation != current.generation
+                or candidate.revision != current.revision + 1):
+            raise ValueError("stale constraint tree proposal")
+        validate_constraint_tree_snapshot(self._data, candidate, anchor_id=self._anchor_id)
+        if not current.connected_ids <= candidate.connected_ids:
+            raise ValueError("reparenting would lose a path to the Marker")
+        self._snapshot = candidate
+        return candidate
+
+    def remove_target(self, robot_id):
+        """Shrink the live graph only if the remaining tree keeps its paths."""
+        current = self.snapshot
+        if current is None or robot_id not in self._data.recovery_target_ids:
+            return None
+        data = self._data
+        reduced = BFSRecoveryInput(
+            data.recovery_session_id, data.branch_id, data.root_id,
+            data.recovery_target_ids - {robot_id},
+            {node: neighbors - {robot_id} for node, neighbors in data.connectivity_graph.items()
+             if node != robot_id},
+        )
+        parents = _repair_constraint_parents(reduced, current)
+        candidate = build_constraint_tree(
+            reduced, parents, anchor_id=self._anchor_id, generation=current.generation,
+            revision=current.revision + 1,
+        )
+        if not (current.connected_ids - {robot_id}) <= candidate.connected_ids:
+            return None
+        validate_constraint_tree_snapshot(reduced, candidate, anchor_id=self._anchor_id)
+        self._data, self._snapshot = reduced, candidate
+        return candidate
 
 
 def build_same_hop_reparent_candidate(snapshot, node, parent):
