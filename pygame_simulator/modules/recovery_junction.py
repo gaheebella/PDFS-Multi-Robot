@@ -181,6 +181,7 @@ class BranchRecoverySession:
     recovery_state_received: dict = field(default_factory=dict)
     recovery_state_deliveries: dict = field(default_factory=dict)
     recovery_boundary_context: RecoveryBoundaryContext | None = None
+    static_boundary_formation_started_at: float | None = None
     filter_recruitment_received: dict = field(default_factory=dict)
     filter_recruitment_sequence: int = 0
     filter_recruitment_started_at: float | None = None
@@ -226,6 +227,55 @@ class BranchRecoverySession:
     def static_boundary_hold_active(self):
         return bool(self.static_boundary_ids)
 
+    def ready_to_start_boundary_recovery(self, robots_by_id, *, current_time):
+        """Require an initialized Branch tree and a physically held first Boundary."""
+        runtime = self.bfs_runtime
+        initialization = self.dmlst_runtime
+        boundary_ids = self.initial_boundary_ids
+        # The creation step zeros the commands. Confirm the hold after that physics step.
+        created_at = self.initial_boundary_created_at
+        if (self.retired or self.recovery_complete or self.transferred_to_global_session_id is not None
+                or self.parallel_recovery_failure is not None or self.dmlst_recovery_runtime_active
+                or self.dmlst_recovery_started_at is not None or not self.recovery_start_acknowledged
+                or runtime is None or not runtime.uses_constraint_tree or runtime.moving_root
+                or initialization is None or initialization.failure is not None
+                or initialization.stage not in ('READY', 'READY_UNVERIFIED_EXPERIMENT')
+                or initialization.context != runtime.context or self.recovery_marking_context != runtime.context
+                or not runtime.matches_completion_ledger(self.recovery_completion_ledger)
+                or created_at is None or not boundary_ids
+                or boundary_ids != self.static_boundary_ids or not boundary_ids <= runtime.target_ids
+                or current_time <= created_at):
+            return False
+
+        context = runtime.context
+        snapshot = runtime.tree.snapshot
+        marker = robots_by_id.get(context.root_id)
+        if (marker is None or marker.role != 'MARKER' or marker.role_branch != context.branch_id
+                or snapshot is None
+                or (snapshot.recovery_session_id, snapshot.branch_id, snapshot.root_id)
+                != (context.session_id, context.branch_id, context.root_id)):
+            return False
+
+        for rid in boundary_ids:
+            robot = robots_by_id.get(rid)
+            if (robot is None or not robot.recovery_boundary_static_hold
+                    or not robot.recovery_boundary_active
+                    or robot.recovery_boundary_session_id != context.session_id
+                    or robot.recovery_boundary_branch_id != context.branch_id
+                    or not robot.recovery_target_member
+                    or robot.recovery_target_session_id != context.session_id
+                    or robot.position != robot.previous_position
+                    or robot.velocity.length_squared() != 0
+                    or robot.acceleration.length_squared() != 0
+                    or robot.filtered_acceleration.length_squared() != 0
+                    or robot.observed_velocity.length_squared() != 0
+                    or robot.commanded_velocity.length_squared() != 0
+                    or robot.dmlst_command_velocity_local.length_squared() != 0
+                    or getattr(robot, 'angular_velocity', 0.0) != 0
+                    or robot.heading_turn_target_deg is not None):
+                return False
+        return True
+
     def motion_ids(self):
         """Own Tree participants through safe exit, plus the held Junction reference."""
         if self.retired:
@@ -253,6 +303,8 @@ def recovery_motion_owners(sessions, robots):
         for robot_id in session.motion_ids():
             claim(robot_id, session_id)
     for robot in robots:
+        if getattr(robot, 'recovery_boundary_static_hold', False) and robot.recovery_boundary_session_id is not None:
+            claim(robot.robot_id, robot.recovery_boundary_session_id)
         for active, session_id in (
             (robot.dmlst_active, robot.dmlst_session_id),
             (robot.recovery_initial_shepherd_hold, robot.recovery_initial_shepherd_session_id),

@@ -273,16 +273,21 @@ def direct_outside_junction_direction(neighbors, context, *, current_time, timeo
         max(packet.timestamp for packet in usable))
 
 
-def initial_static_boundary_candidate(robot, context, *, completed_attempt, outside_reports):
+def initial_static_boundary_candidate(robot, context, *, completed_attempt, outside_reports,
+                                      allow_completed_filter_hold=False):
     """Evaluate one target without changing its role or any neighbor state."""
+    filter_hold = getattr(robot, 'recovery_filter_formation_hold', False)
     return (
         bool(outside_reports)
+        and getattr(robot, 'role', None) in ('NORMAL', 'SHEPHERD')
         and getattr(robot, 'recovery_target_member', False)
         and getattr(robot, 'recovery_target_session_id', None) == context.recovery_session_id
         and finalized_filter_state_code(robot, context, completed_attempt=completed_attempt) in (1, 2)
         and not _self_rmm_received(robot, context)
+        and (not filter_hold or (allow_completed_filter_hold
+                                 and getattr(robot, 'recovery_filter_hold_ready', False)))
         and not any(getattr(robot, name, False) for name in (
-            'recovery_filter_formation_hold', 'recovery_initial_shepherd_hold',
+            'recovery_initial_shepherd_hold',
             'recovery_boundary_hold', 'recovery_boundary_static_hold', 'role_frozen',
             'dmlst_recovery_complete', 'recovery_junction_return_complete'))
     )

@@ -482,23 +482,25 @@ def draw_controls(
 def draw_global_recovery_panel(surface, session, progress, base_end_wall_removed, active_branch_sessions):
     """Display the final-return census and the current Anchor-rooted graph."""
     tree = session.runtime.tree.snapshot if session.runtime is not None else None
-    normal_arrived = session.normal_return.arrived_ids if session.normal_return else set()
-    marker_arrived = session.marker_return.arrived_ids if session.marker_return else set()
+    arrived = session.target_return.arrived_ids if session.target_return is not None else set()
+    anchor_arrived = bool(session.anchor_return and session.anchor_return.complete)
+    total_deployment = len(session.target_ids) + len(session.unknown_ids) + 1
+    returned = len(arrived) + int(anchor_arrived)
     rows = (
         'Global Recovery',
         f'DFS {progress.explored}/{progress.total}',
         f'Boundaries {progress.initial_boundaries}/{progress.total}',
         f'Base end wall {"removed" if base_end_wall_removed else "intact"}',
         f'Branch sessions {active_branch_sessions}',
-        f'Targets {len(session.normal_ids | session.deferred_marker_ids)}',
+        f'Targets {len(session.target_ids)}',
         f'Connected {len(tree.connected_ids) - 1 if tree else 0}',
         f'Disconnected {len(tree.disconnected_ids) if tree else 0}',
-        f'Normal {len(normal_arrived)}/{len(session.normal_ids)}',
-        f'Shepherd {len(session.initial_shepherd_ids & normal_arrived)}/{len(session.initial_shepherd_ids)}',
-        f'Boundary {len(session.static_boundary_ids & normal_arrived)}/{len(session.static_boundary_ids)}',
-        f'Marker {len(marker_arrived)}/{len(session.deferred_marker_ids)}',
-        f'Pending {len(session.normal_ids - normal_arrived) + len(session.deferred_marker_ids - marker_arrived)}',
-        f'Unclassified {len(session.unknown_ids)}',
+        f'Base returned {len(arrived)}',
+        f'Pending followers {len(session.target_ids - arrived)}',
+        f'Former Markers {len(session.marker_ids & arrived)}/{len(session.marker_ids)}',
+        f'Anchor {"returned" if anchor_arrived else "en route"}',
+        f'Unconfirmed IDs {len(session.unknown_ids)}',
+        f'Progress {returned}/{total_deployment} ({returned / total_deployment:.0%})',
     )
     panel = pygame.Rect(MAP_PANEL.right + 8, 42, WINDOW_SIZE[0] - MAP_PANEL.right - 16, 16 * len(rows) + 16)
     pygame.draw.rect(surface, COLORS['panel'], panel, border_radius=6)

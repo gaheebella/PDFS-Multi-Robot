@@ -413,6 +413,12 @@ class AnchorBacktrackingRecord:
 
 
 @dataclass
+class JunctionSetup:
+    reference_yaw_deg: float
+    branch_order: tuple[str, ...] = ()
+
+
+@dataclass
 class DiscoveredDFSBranches:
     """Anchor-local DFS history and received Recovery evidence."""
 
@@ -422,9 +428,17 @@ class DiscoveredDFSBranches:
     all_explored_logged: bool = False
     all_boundaries_logged: bool = False
     gate_open_emitted: bool = False
+    junction_setups: dict[str, JunctionSetup] = field(default_factory=dict)
 
-    def register_junction(self, junction_id, descriptors, branch_states):
-        self.junctions[junction_id] = (descriptors, branch_states)
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("junction_setups", {})
+
+    def register_junction(self, junction_id, descriptors, branch_states, *, reference_yaw_deg=None):
+        """Keep the original Branch geometry and live DFS state on rediscovery."""
+        if junction_id not in self.junctions and reference_yaw_deg is not None:
+            self.junction_setups[junction_id] = JunctionSetup(reference_yaw_deg)
+        return self.junctions.setdefault(junction_id, (descriptors, branch_states))
 
     def record_branch_entry(self, junction_id, branch_id):
         self.exploration_stack.append((junction_id, branch_id))

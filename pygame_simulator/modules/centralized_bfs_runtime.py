@@ -108,7 +108,6 @@ class CentralizedBFSRuntime:
             raise ValueError('invalid finalized target set')
         self.active_ids = set(self.target_ids)
         self.stationary_ids = set()
-        self.deferred_ids = frozenset()
         self.route_bearings = {}
         self.boundary_ids = set()
         self.boundary_history_ids = set()

@@ -129,8 +129,9 @@ def load_checkpoint(path, *, backtracking=False, filter_checkpoint=False):
     if legacy_gate is not None and global_recovery is not None:
         # The old strip was inside the corridor. Its crossing and occupancy
         # evidence cannot establish arrival beyond the actual end wall.
-        for ledger in (global_recovery.anchor_return, global_recovery.normal_return,
-                       global_recovery.marker_return):
+        ledgers = ((global_recovery.normal_return, global_recovery.marker_return)
+                   if global_recovery.legacy_marker_staging else (global_recovery.target_return,))
+        for ledger in (global_recovery.anchor_return, *ledgers):
             if ledger is not None:
                 ledger.gate_passed_ids.clear()
                 ledger.arrived_ids.clear()

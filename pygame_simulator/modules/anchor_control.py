@@ -119,6 +119,7 @@ def anchor_command_name(
     return {
         # 초기 Root corridor를 따라 Junction 방향으로 이동
         "ROOT_SETUP": "FOLLOW_CORRIDOR",
+        "JUNCTION_SETUP": "HOLD_AT_JUNCTION_CENTER",
 
         # 선택된 Branch 입구로 진입
         "BRANCH_ENTRY": "ENTER_BRANCH",
