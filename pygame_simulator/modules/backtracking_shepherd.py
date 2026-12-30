@@ -30,6 +30,7 @@ import pygame_simulator.modules.single_junction_sph_dfs_environment as environme
 from pygame_simulator.modules.config import BACKTRACK_FIXED_HOPS
 
 from pygame_simulator.modules.config import (
+    ENABLE_SIMULATION_VERBOSE_LOG,
     BACKTRACK_SHEPHERD_SPACING_RATIO,
     BACKTRACK_PUSH_SPEED_RATIO,
     SHEPHERD_SPH_SUPPORT_RADIUS_RATIO,
@@ -68,7 +69,7 @@ from pygame_simulator.modules.swarm_control import (
     move_sph_by_axes,
 )
 
-from pygame_simulator.modules.utils import role_debug
+from pygame_simulator.modules.utils import role_debug, simulation_event
 
 
 
@@ -564,11 +565,12 @@ def relay_backtracking_shepherd_command(
             for rid in formation_ids
         )
     ):
-        print(
-            "[ShepherdMotionCommandPending] "
-            f"branch={branch_id} command={command} "
-            f"missing={sorted(formation_ids - received)}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdMotionCommandPending] "
+                f"branch={branch_id} command={command} "
+                f"missing={sorted(formation_ids - received)}"
+            )
         return received
 
     # 개별 방향 명령은 수신한 유효한 Shepherd에게만 적용
@@ -592,11 +594,12 @@ def relay_backtracking_shepherd_command(
         or not (set(formation_ids) if target_ids is None else set(target_ids)) <= formation_ids
         or any(not math.isfinite(yaw) for yaw in turn_yaw_by_id.values())
     ):
-        print(
-            "[ShepherdTurnCommandPending] "
-            f"branch={branch_id} "
-            "reason=INVALID_DIRECTION_PAYLOAD"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdTurnCommandPending] "
+                f"branch={branch_id} "
+                "reason=INVALID_DIRECTION_PAYLOAD"
+            )
         return set()
 
     if command == "ALIGN_HEADING":
@@ -617,10 +620,11 @@ def relay_backtracking_shepherd_command(
                 for angle in turn_yaw_by_id.values()
             )
         ):
-            print(
-                "[HeadingAlignRejected] "
-                "invalid payload or unreachable target"
-            )
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                print(
+                    "[HeadingAlignRejected] "
+                    "invalid payload or unreachable target"
+                )
             return set()
     
     # 실제로 명령을 실행할 로봇 선택
@@ -812,12 +816,13 @@ def relay_backtracking_shepherd_command(
             release_robot_to_normal(robot)
 
     # 명령을 실제로 수신한 formation robot 수와 ID 출력
-    print(
-        "[ShepherdRelay] "
-        f"branch={branch_id} seed={seed_id} command={command} "
-        f"received={len(received)}/{len(formation_ids)} "
-        f"ids={sorted(received)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[ShepherdRelay] "
+            f"branch={branch_id} seed={seed_id} command={command} "
+            f"received={len(received)}/{len(formation_ids)} "
+            f"ids={sorted(received)}"
+        )
 
     # 실제로 relay 명령을 수신한 robot ID 반환
     return received
@@ -843,7 +848,7 @@ def start_backtracking_shepherd_formation(
 
     # VISITED Marker / Dead-end 등 유효한 탐색 종료 이벤트가 아니면 Backtracking 시작 거부
     if not event_valid:
-        print(
+        simulation_event(
             "[BacktrackingFormationRejected] "
             "reason=NO_VALID_TERMINAL_EVENT"
         )
@@ -864,22 +869,24 @@ def start_backtracking_shepherd_formation(
 
     # 한 대라도 FORM 명령을 받지 못했다면 formation 시작 실패
     if not all_received:
-        print(
-            "[BacktrackingFormationRelayIncomplete] "
-            f"branch={branch_id} "
-            f"received={len(received_ids)} "
-            f"required={len(formation_ids)}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[BacktrackingFormationRelayIncomplete] "
+                f"branch={branch_id} "
+                f"received={len(received_ids)} "
+                f"required={len(formation_ids)}"
+            )
         return False
 
     # formation 전체에 FORM 명령 전달이 완료되었음을 기록
-    print(
-        "[BacktrackingFormationBroadcast] "
-        f"branch={branch_id} "
-        f"seed={seed_id} "
-        f"count={len(formation_ids)} "
-        f"ids={sorted(formation_ids)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[BacktrackingFormationBroadcast] "
+            f"branch={branch_id} "
+            f"seed={seed_id} "
+            f"count={len(formation_ids)} "
+            f"ids={sorted(formation_ids)}"
+        )
 
     return True
 
@@ -1025,14 +1032,15 @@ def detach_backtracking_shepherd_group_step(
 
     # 한 대라도 이동할 수 없다면 현재 방향을 유지한 채 detach 실패 반환
     if not group_can_move:
-        role_debug(
-            "backtrack-detach-no-room",
-            (
-                "[BacktrackDetachNoRoom] "
-                f"direction={chosen_direction} blocked_ids={sorted(blocked_ids)} "
-                f"left_room={minimum_left_room:.3f} right_room={minimum_right_room:.3f}"
-            ),
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            role_debug(
+                "backtrack-detach-no-room",
+                (
+                    "[BacktrackDetachNoRoom] "
+                    f"direction={chosen_direction} blocked_ids={sorted(blocked_ids)} "
+                    f"left_room={minimum_left_room:.3f} right_room={minimum_right_room:.3f}"
+                ),
+            )
         return False, blocked_ids, chosen_direction
 
     # 실제 적용된 lateral 이동량으로 Shepherd 속도 계산
@@ -1056,15 +1064,16 @@ def detach_backtracking_shepherd_group_step(
     detach_ready = len(remaining_blocked_ids) == 0
 
     # detach 결과 기록
-    role_debug(
-        "backtrack-wall-detach",
-        (
-            "[BacktrackWallDetach] "
-            f"blocked_ids={sorted(remaining_blocked_ids)} direction={chosen_direction} "
-            f"count={len(active_ids)} delta={world_detach_delta.length():.4f} "
-            f"ready={detach_ready}"
-        ),
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        role_debug(
+            "backtrack-wall-detach",
+            (
+                "[BacktrackWallDetach] "
+                f"blocked_ids={sorted(remaining_blocked_ids)} direction={chosen_direction} "
+                f"count={len(active_ids)} delta={world_detach_delta.length():.4f} "
+                f"ready={detach_ready}"
+            ),
+        )
 
     # PUSH 가능 여부, 아직 막힌 Shepherd, 현재 lock된 detach 방향 반환
     return detach_ready, remaining_blocked_ids, chosen_direction
@@ -1248,15 +1257,16 @@ def update_pressure_push(
         robot.acceleration.update(0.0, 0.0)
 
     # 실제 Pressure Push 결과 출력
-    role_debug(
-        "physical-pressure-push",
-        (
-            "[PhysicalPressurePush] "
-            f"count={len(active_ids)} requested={desired_delta.length():.4f} "
-            f"actual={actual_delta.length():.4f} safe_fraction={safe_fraction:.4f} "
-            f"contact_normals={len(contact_accelerations)} topology_locked=True"
-        ),
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        role_debug(
+            "physical-pressure-push",
+            (
+                "[PhysicalPressurePush] "
+                f"count={len(active_ids)} requested={desired_delta.length():.4f} "
+                f"actual={actual_delta.length():.4f} safe_fraction={safe_fraction:.4f} "
+                f"contact_normals={len(contact_accelerations)} topology_locked=True"
+            ),
+        )
 
     # 접촉으로 물리적 PUSH를 받은 NORMAL별 acceleration 반환
     return contact_accelerations
@@ -1665,9 +1675,10 @@ def update_individual_shepherd_push(
 
         if commanded_yaw is None or not math.isfinite(commanded_yaw):
             blocked += 1
-            block_causes["NO_HEADING"] += 1
-            if len(blocked_samples) < 5:
-                blocked_samples.append((rid, "NO_HEADING"))
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                block_causes["NO_HEADING"] += 1
+                if len(blocked_samples) < 5:
+                    blocked_samples.append((rid, "NO_HEADING"))
             robot.velocity.update(0.0, 0.0)
             robot.observed_velocity.update(0.0, 0.0)
             robot.commanded_velocity.update(0.0, 0.0)
@@ -1795,16 +1806,17 @@ def update_individual_shepherd_push(
         if densities[rid] > reference_density and (
             spacing_fraction < 0.999 or push_fraction < 0.999
         ):
-            print(
-                "[SPHSplitDebug] "
-                f"id={rid} ratio={densities[rid] / reference_density:.2f} "
-                f"sph={spacing_velocity.length():.3f} "
-                f"spacing_fraction={spacing_fraction:.3f} "
-                f"wall_x={blocked_axes['x']} wall_y={blocked_axes['y']} "
-                f"push_fraction={push_fraction:.3f} "
-                f"actual={actual_velocity.length():.3f} "
-                f"reasons={sorted(reasons)}"
-            )
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                print(
+                    "[SPHSplitDebug] "
+                    f"id={rid} ratio={densities[rid] / reference_density:.2f} "
+                    f"sph={spacing_velocity.length():.3f} "
+                    f"spacing_fraction={spacing_fraction:.3f} "
+                    f"wall_x={blocked_axes['x']} wall_y={blocked_axes['y']} "
+                    f"push_fraction={push_fraction:.3f} "
+                    f"actual={actual_velocity.length():.3f} "
+                    f"reasons={sorted(reasons)}"
+                )
 
         # Shepherd는 별도 이동 제어를 사용하므로
         # 일반 SPH 가속도는 초기화
@@ -1814,22 +1826,25 @@ def update_individual_shepherd_push(
             moved += 1
         else:
             blocked += 1
-            for reason in reasons or {"OTHER"}:
-                block_causes[reason] += 1
-            if len(blocked_samples) < 5:
-                blocked_samples.append((rid, ",".join(sorted(reasons)) or "UNKNOWN"))
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                for reason in reasons or {"OTHER"}:
+                    block_causes[reason] += 1
+                if len(blocked_samples) < 5:
+                    blocked_samples.append((rid, ",".join(sorted(reasons)) or "UNKNOWN"))
 
 
-    role_debug(
-        "flexible-corner-push",
-        f"[FlexibleCornerPush] moved={moved} blocked={blocked} "
-        f"total={len(active_ids)} return_yaw={return_yaw_deg:.2f}",
-    )
-    if blocked == len(active_ids) and active_ids:
+    if ENABLE_SIMULATION_VERBOSE_LOG:
         role_debug(
-            "flexible-corner-block-causes",
-            f"[FlexibleCornerBlockCauses] causes={block_causes} samples={blocked_samples}",
+            "flexible-corner-push",
+            f"[FlexibleCornerPush] moved={moved} blocked={blocked} "
+            f"total={len(active_ids)} return_yaw={return_yaw_deg:.2f}",
         )
+    if blocked == len(active_ids) and active_ids:
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            role_debug(
+                "flexible-corner-block-causes",
+                f"[FlexibleCornerBlockCauses] causes={block_causes} samples={blocked_samples}",
+            )
     return contacts, moved, blocked
 
 
@@ -2019,16 +2034,17 @@ def prepare_backtracking_shepherd_push(
 
     # 한 대라도 PUSH 명령을 받지 못했다면 Pressure Push 시작 보류
     if not all_received:
-        print(
-            "[BacktrackingPushRelayIncomplete] "
-            f"branch={active_branch_id} "
-            f"received={len(received_ids)} "
-            f"required={len(formation_ids)}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[BacktrackingPushRelayIncomplete] "
+                f"branch={active_branch_id} "
+                f"received={len(received_ids)} "
+                f"required={len(formation_ids)}"
+            )
         return False
 
     # formation 전체가 PUSH mode로 전환되어 실제 물리적 밀기 준비 완료
-    print(
+    simulation_event(
         "[BacktrackingShepherdReadyForPush] "
         f"branch={active_branch_id} "
         f"seed={seed_id} "
@@ -2285,13 +2301,14 @@ def collect_backtracking_anchor_adaptive_hop(
             )
         }
 
-    print(
-        "[AnchorAdaptiveHop] "
-        f"policy={policy} density={density:.6f} "
-        f"low_threshold={low_density:.6f} high_threshold={high_density:.6f} "
-        f"required_count={required_count} selected_k={selected_k} "
-        f"hop_counts={[len(layer) for layer in layers]} total={len(visited)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[AnchorAdaptiveHop] "
+            f"policy={policy} density={density:.6f} "
+            f"low_threshold={low_density:.6f} high_threshold={high_density:.6f} "
+            f"required_count={required_count} selected_k={selected_k} "
+            f"hop_counts={[len(layer) for layer in layers]} total={len(visited)}"
+        )
     return visited, layers, selected_k, density
 
 
@@ -2629,17 +2646,18 @@ def apply_dynamic_shepherd_role_switching(
     # 현재 Shepherd 중 통신 연결이 없는 로봇
     disconnected_ids = current_ids - set(reachable_hops)
 
-    print(
-        "[DynamicHopDebug] "
-        f"time={observation.timestamp:.3f} "
-        f"max_hops={max_hops} "
-        f"hop_counts={dict(sorted(hop_counts.items()))} "
-        f"shepherds={len(current_ids)} "
-        f"connected={len(connected_ids)} "
-        f"disconnected={sorted(disconnected_ids)} "
-        f"hop_138={reachable_hops.get(138)} "
-        f"hop_192={reachable_hops.get(192)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[DynamicHopDebug] "
+            f"time={observation.timestamp:.3f} "
+            f"max_hops={max_hops} "
+            f"hop_counts={dict(sorted(hop_counts.items()))} "
+            f"shepherds={len(current_ids)} "
+            f"connected={len(connected_ids)} "
+            f"disconnected={sorted(disconnected_ids)} "
+            f"hop_138={reachable_hops.get(138)} "
+            f"hop_192={reachable_hops.get(192)}"
+        )
 
 
     now = environment.simulation_time
@@ -2926,7 +2944,8 @@ def commit_nonpenetrating_robot_motion(
         factor = 128 / microsteps_required
         for key in desired:
             desired[key] *= factor
-        print(f"[PhysicalStepLimited] required={microsteps_required} applied=128")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(f"[PhysicalStepLimited] required={microsteps_required} applied=128")
 
     # A successful push chain is transactional: on failure roll back everyone.
     def attempt(robot, step, visiting, changed):
@@ -3032,5 +3051,5 @@ def commit_nonpenetrating_robot_motion(
         robot.observed_velocity.update(velocity)
 
     if initial_overlaps:
-        print(f"[PhysicalInitialOverlap] pairs={initial_overlaps}")
+        role_debug("physical-initial-overlap", f"[PhysicalInitialOverlap] pairs={initial_overlaps}")
     return stalled, remaining, max_depth

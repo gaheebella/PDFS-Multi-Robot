@@ -16,7 +16,6 @@ from pygame_simulator.modules.config import (
 )
 
 from pygame_simulator.modules.map_geometry import (
-    OUTER_BOUNDARY,
     OBSTACLE_RECT,
     BASE_POSITION,
     WINDOW_SIZE,
@@ -191,7 +190,9 @@ def draw_map(
 
     # 로봇이 이동할 수 있는 맵 내부 영역 그리기
     base_end_wall_removed = environment.base_end_wall_removed
-    floor_boundary = current_floor_boundary(base_end_wall_removed=base_end_wall_removed)
+    multi_junction = environment.multi_junction_map_enabled
+    floor_boundary = current_floor_boundary(
+        base_end_wall_removed=base_end_wall_removed, multi_junction=multi_junction)
     pygame.draw.polygon(
         surface,
         COLORS["floor"],
@@ -200,10 +201,10 @@ def draw_map(
 
     # 맵의 외곽 벽 그리기
     if base_end_wall_removed:
-        for start, end in current_outer_wall_segments(base_end_wall_removed=True):
+        for start, end in current_outer_wall_segments(base_end_wall_removed=True, multi_junction=multi_junction):
             pygame.draw.line(surface, COLORS["wall"], start, end, width=WALL_DRAW_WIDTH)
     else:
-        pygame.draw.polygon(surface, COLORS["wall"], OUTER_BOUNDARY, width=WALL_DRAW_WIDTH)
+        pygame.draw.polygon(surface, COLORS["wall"], floor_boundary, width=WALL_DRAW_WIDTH)
 
     # 중앙 장애물의 내부 영역 그리기
     pygame.draw.rect(

@@ -40,6 +40,7 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_SIMULATION_VERBOSE_LOG,
     ENABLE_PROGRESSIVE_INITIAL_SHEPHERD_FORMATION,
     ENTRANCE_CAPTURE_MARGIN,
     ENTRANCE_DEPTH_CAPTURE_MARGIN,
@@ -54,7 +55,7 @@ from pygame_simulator.modules.perception import (
     lidar_range_at_local_angle,
 )
 
-from pygame_simulator.modules.utils import role_debug
+from pygame_simulator.modules.utils import role_debug, simulation_event
 
 
 def branch_entrance_capture_limits(branch: dict) -> tuple[float, float]:
@@ -443,14 +444,14 @@ def _complete_progressive_initial_shepherd_formation(branch_id, state, cohort, l
     state["initial_formation_phase"] = "FORMATION_COMPLETE"
     hop_counts = [len(layer) for layer in layers]
     gap_details = _shepherd_gap_details(coverage)
-    print(
+    simulation_event(
         "[InitialShepherdBoundaryLocked] "
         f"branch={branch_id} count={len(cohort)} hop_counts={hop_counts} {gap_details} ids={sorted(cohort)}"
     )
     seed_depth, seed_lateral = state["initial_seed_local_pose"]
     started_at = state["initial_formation_started_at"]
     completed_at = environment.simulation_time
-    print(
+    simulation_event(
         "[InitialShepherdFormationCompleted] "
         f"branch_id={branch_id} seed_id={state['initial_seed_id']} "
         f"initial_cohort_count={len(state['initial_seed_cohort_ids'])} "
@@ -488,7 +489,7 @@ def _advance_progressive_initial_shepherd_formation(
         state["initial_seed_selected_at"] = selected_at
         state["initial_seed_local_pose"] = (depths[seed_id], lateral)
         state["initial_formation_phase"] = "INITIAL_RECRUITMENT"
-        print(
+        simulation_event(
             "[InitialShepherdSeedSelected] "
             f"branch_id={branch_id} seed_id={seed_id} seed_depth={depths[seed_id]:.3f} "
             f"seed_lateral={lateral:.3f} selected_at={selected_at:.6f} seed_frozen=False"
@@ -521,13 +522,14 @@ def _advance_progressive_initial_shepherd_formation(
         max_depth = max(depths[rid] for rid in cohort)
         previous_depth = state.get("initial_max_recruitment_depth")
         state["initial_max_recruitment_depth"] = max_depth if previous_depth is None else max(previous_depth, max_depth)
-        role_debug(
-            debug_key,
-            "[InitialShepherdInitialRecruitment] "
-            f"branch_id={branch_id} seed_id={seed_id} candidate_count={len(candidate_ids)} "
-            f"hop_counts={hop_counts} max_hop={max(hop_by_id.values())} "
-            f"{_shepherd_gap_details(coverage)} cohort_covered={coverage.covered}",
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            role_debug(
+                debug_key,
+                "[InitialShepherdInitialRecruitment] "
+                f"branch_id={branch_id} seed_id={seed_id} candidate_count={len(candidate_ids)} "
+                f"hop_counts={hop_counts} max_hop={max(hop_by_id.values())} "
+                f"{_shepherd_gap_details(coverage)} cohort_covered={coverage.covered}",
+            )
         if coverage.covered:
             freeze_reason = "COVERAGE_COMPLETE"
         elif len(layers) > 3 and layers[3]:
@@ -543,7 +545,7 @@ def _advance_progressive_initial_shepherd_formation(
         state["initial_cohort_frozen_at"] = frozen_at
         state["progressive_shepherd_ids"] = set()
         state["progressive_shepherd_hop_by_id"] = {}
-        print(
+        simulation_event(
             "[InitialShepherdSeedCohortFrozen] "
             f"branch_id={branch_id} seed_id={seed_id} freeze_reason={freeze_reason} "
             f"hop_counts={hop_counts} initial_cohort_count={len(cohort)} frozen_at={frozen_at:.6f} "
@@ -643,7 +645,7 @@ def _recruit_progressive_initial_shepherds(
         cohort.add(best_id)
         previous_coverage = coverage
         coverage = _evaluate_shepherd_coverage(observation, branch, cohort, initial_formation=True)
-        print(
+        simulation_event(
             "[InitialShepherdProgressiveRecruitment] "
             f"branch_id={branch_id} seed_id={seed_id} added_robot_id={best_id} added_robot_hop={best_hop} "
             f"additional_cohort_count={len(additional_ids)} total_cohort_count={len(cohort)} "
@@ -773,7 +775,7 @@ def form_initial_junction_shepherd_boundaries(
 
         if not reclosure and "initial_formation_started_at" not in state:
             state["initial_formation_started_at"] = environment.simulation_time
-            print(
+            simulation_event(
                 "[InitialShepherdFormationStarted] "
                 f"branch={branch_id} started_at={environment.simulation_time:.6f}"
             )
@@ -851,20 +853,20 @@ def form_initial_junction_shepherd_boundaries(
         )
         cohort_matches = required_cohort is None or hop_region_ids == required_cohort
         sealed = coverage.covered and cohort_matches
-        gap_details = _shepherd_gap_details(coverage)
-
-        role_debug(
-            f"initial-shepherd-{branch_id}",
-            (
-                "[InitialShepherdCoverage] "
-                f"branch_id={branch_id} candidate_count={len(candidate_ids)} "
-                f"hop_counts={hop_counts} cohort_count={len(hop_region_ids)} "
-                f"{gap_details} "
-                f"left_edge_covered={coverage.left_edge_covered} right_edge_covered={coverage.right_edge_covered} "
-                f"internal_covered={coverage.internal_covered} cohort_covered={coverage.covered} "
-                f"coverage_failure={coverage.failure_reason} required_cohort_matched={cohort_matches} sealed={sealed}"
-            ),
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            gap_details = _shepherd_gap_details(coverage)
+            role_debug(
+                f"initial-shepherd-{branch_id}",
+                (
+                    "[InitialShepherdCoverage] "
+                    f"branch_id={branch_id} candidate_count={len(candidate_ids)} "
+                    f"hop_counts={hop_counts} cohort_count={len(hop_region_ids)} "
+                    f"{gap_details} "
+                    f"left_edge_covered={coverage.left_edge_covered} right_edge_covered={coverage.right_edge_covered} "
+                    f"internal_covered={coverage.internal_covered} cohort_covered={coverage.covered} "
+                    f"coverage_failure={coverage.failure_reason} required_cohort_matched={cohort_matches} sealed={sealed}"
+                ),
+            )
 
         # 아직 입구가 충분히 봉쇄되지 않았으면 다음 frame에서 다시 검사
         if not sealed:
@@ -885,7 +887,8 @@ def form_initial_junction_shepherd_boundaries(
         state["initial_sealed"] = True
         state["opened"] = False
 
-        print(
+        gap_details = _shepherd_gap_details(coverage)
+        simulation_event(
             "[InitialShepherdBoundaryLocked] "
             f"branch={branch_id} count={len(frozen_ids)} "
             f"hop_counts={hop_counts} {gap_details} "
@@ -900,7 +903,7 @@ def form_initial_junction_shepherd_boundaries(
             seed_id = next(iter(hop_layers[0]))
             started_at = state["initial_formation_started_at"]
             completed_at = environment.simulation_time
-            print(
+            simulation_event(
                 "[InitialShepherdFormationCompleted] "
                 f"branch={branch_id} entrance_midpoint_local=({midpoint.x:.3f},{midpoint.y:.3f}) "
                 f"recruitment_depth=[{min_depth:.3f},inf) "

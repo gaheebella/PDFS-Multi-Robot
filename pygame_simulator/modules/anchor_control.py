@@ -31,6 +31,7 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_SIMULATION_VERBOSE_LOG,
     ANCHOR_FORWARD_SPEED,
     ANCHOR_LATERAL_GAIN,
     ANCHOR_MAX_LATERAL_SPEED,
@@ -50,6 +51,10 @@ from pygame_simulator.modules.config import (
     ANCHOR_CENTER_MAX_LATERAL_SPEED,
     ANCHOR_LOCAL_CENTER_GAIN,
     ANCHOR_LOCAL_CENTER_TOLERANCE,
+    ANCHOR_CENTER_STABLE_SCANS,
+    ANCHOR_ENTRANCE_STATIONARY_SCANS,
+    ANCHOR_TARGET_SAMPLE_TOLERANCE,
+    STATIONARY_MIN_PERSISTENT_OBSERVATIONS,
 )
 
 from pygame_simulator.modules.map_geometry import (
@@ -71,13 +76,17 @@ from pygame_simulator.modules.perception import (
     extract_lateral_wall_ranges,
     lidar_range_at_local_angle,
     find_branch_free_gap,
+    extract_front_mouth_corners,
+    estimate_local_junction_center,
+    freeze_stationary_threshold,
+    update_stationary_junction_confirmation,
 )
 
 from pygame_simulator.modules.backtracking_shepherd import (
     release_robot_to_normal,
 )
 
-from pygame_simulator.modules.utils import role_debug
+from pygame_simulator.modules.utils import role_debug, simulation_event
 
 
 
@@ -120,6 +129,8 @@ def anchor_command_name(
         # 초기 Root corridor를 따라 Junction 방향으로 이동
         "ROOT_SETUP": "FOLLOW_CORRIDOR",
         "JUNCTION_SETUP": "HOLD_AT_JUNCTION_CENTER",
+        "JUNCTION_APPROACH": "CONFIRM_AND_CENTER_JUNCTION",
+        "JUNCTION_DISCOVERY_FAILED": "HOLD_AT_JUNCTION_CENTER",
 
         # 선택된 Branch 입구로 진입
         "BRANCH_ENTRY": "ENTER_BRANCH",
@@ -410,7 +421,8 @@ def follow_backtrack_corridor_with_comm_guard(
     }
     if not active_ids or active_ids != shepherd_ids:
         stop_anchor(anchor)
-        print(f'[AnchorCohortHold] reason=MISSING_SHEPHERDS observed={len(active_ids)}/{len(shepherd_ids)}')
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(f'[AnchorCohortHold] reason=MISSING_SHEPHERDS observed={len(active_ids)}/{len(shepherd_ids)}')
         return pygame.Vector2()
 
     return_axis = world_offset_to_anchor_local(
@@ -453,8 +465,9 @@ def follow_backtrack_corridor_with_comm_guard(
         mode = 'RECOVER_DIRECT_LINK'
     else:
         stop_anchor(anchor)
-        print(f'[AnchorCohortHold] reason=NO_SAFE_FORWARD_OR_RECOVERY '
-              f'nearest={nearest_distance:.3f} direct={len(direct_before)}')
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(f'[AnchorCohortHold] reason=NO_SAFE_FORWARD_OR_RECOVERY '
+                  f'nearest={nearest_distance:.3f} direct={len(direct_before)}')
         return pygame.Vector2()
 
     if requested_velocity.length_squared() <= 1e-12:
@@ -487,7 +500,8 @@ def follow_backtrack_corridor_with_comm_guard(
         safe_fraction = lo
     if safe_fraction < 1e-4:
         stop_anchor(anchor)
-        print(f'[AnchorCohortHold] reason=ROBOT_CLEARANCE mode={mode} follow={follow_id}')
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(f'[AnchorCohortHold] reason=ROBOT_CLEARANCE mode={mode} follow={follow_id}')
         return pygame.Vector2()
 
     prev_pos = anchor.position.copy()
@@ -529,17 +543,19 @@ def follow_backtrack_corridor_with_comm_guard(
         anchor.position.update(prev_pos)
         anchor.previous_position.update(prev_previous)
         stop_anchor(anchor)
-        print(f'[AnchorCohortHold] reason=COMM_GUARD mode={mode} '
-              f'direct={len(direct_before)}->{len(direct_after)} '
-              f'reachable={len(reached)}/{len(active_ids)} '
-              f'nearest={nearest_distance:.3f}->{nearest_after:.3f}')
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(f'[AnchorCohortHold] reason=COMM_GUARD mode={mode} '
+                  f'direct={len(direct_before)}->{len(direct_after)} '
+                  f'reachable={len(reached)}/{len(active_ids)} '
+                  f'nearest={nearest_distance:.3f}->{nearest_after:.3f}')
         return pygame.Vector2()
 
-    print(f'[AnchorCohortFollow] mode={mode} follow={follow_id} '
-          f'direct={len(direct_before)}->{len(direct_after)} '
-          f'reachable={len(reached)}/{len(active_ids)} '
-          f'nearest={nearest_distance:.3f}->{nearest_after:.3f} '
-          f'delta={local_delta.length():.4f}')
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(f'[AnchorCohortFollow] mode={mode} follow={follow_id} '
+              f'direct={len(direct_before)}->{len(direct_after)} '
+              f'reachable={len(reached)}/{len(active_ids)} '
+              f'nearest={nearest_distance:.3f}->{nearest_after:.3f} '
+              f'delta={local_delta.length():.4f}')
     return local_delta
 
 
@@ -802,12 +818,13 @@ class RecoveryAnchorMotion:
             if delta.x > 0.0:
                 self.travel_heading = yaw
         if sample:
-            print(f'[RecoveryAnchorMotion] t={environment.simulation_time:.6f} phase={phase} '
-                  f'yaw={yaw:.3f} left={left:.3f} right={right:.3f} error={right-left:.3f} '
-                  f'forward={forward:.3f} lateral={lateral:.3f} centering={centering_status} '
-                  f'odom=({delta.x:.6f},{delta.y:.6f}) distance={self.distance:.3f} '
-                  f'wall={self.wall_rejections} stopped={self.stopped_time:.6f} '
-                  f'max_stopped={self.max_stopped_time:.6f}')
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                print(f'[RecoveryAnchorMotion] t={environment.simulation_time:.6f} phase={phase} '
+                      f'yaw={yaw:.3f} left={left:.3f} right={right:.3f} error={right-left:.3f} '
+                      f'forward={forward:.3f} lateral={lateral:.3f} centering={centering_status} '
+                      f'odom=({delta.x:.6f},{delta.y:.6f}) distance={self.distance:.3f} '
+                      f'wall={self.wall_rejections} stopped={self.stopped_time:.6f} '
+                      f'max_stopped={self.max_stopped_time:.6f}')
         return yaw
 
 
@@ -930,10 +947,11 @@ def move_anchor_with_backtracking_shepherds(
             anchor.previous_position.update(old_anchor_previous)
             stop_anchor(anchor)
 
-            role_debug(
-                "backtrack-corner-rigid-block",
-                f"[BacktrackCornerRigidBlock] robot_id={robot_id}",
-            )
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                role_debug(
+                    "backtrack-corner-rigid-block",
+                    f"[BacktrackCornerRigidBlock] robot_id={robot_id}",
+                )
             return old_yaw, pygame.Vector2(), False
 
         target_positions[robot_id] = target_position
@@ -955,11 +973,12 @@ def move_anchor_with_backtracking_shepherds(
         robot.acceleration.update(0.0, 0.0)
 
     # Anchor와 Shepherd가 함께 수행한 코너 이동 상태 출력
-    role_debug(
-        "backtrack-anchor-copy",
-        f"[BacktrackAnchorCopy] count={len(active_ids)} yaw={old_yaw:.2f}->{new_yaw:.2f} "
-        f"anchor_move={anchor_delta.length():.4f}",
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        role_debug(
+            "backtrack-anchor-copy",
+            f"[BacktrackAnchorCopy] count={len(active_ids)} yaw={old_yaw:.2f}->{new_yaw:.2f} "
+            f"anchor_move={anchor_delta.length():.4f}",
+        )
 
     # 새로운 yaw, Anchor의 실제 이동량, 코너 이동 성공 여부 반환
     return new_yaw, anchor_delta, True
@@ -1026,13 +1045,14 @@ def trim_backtracking_shepherds_to_corridor(
         release_robot_to_normal(robot)
 
     # trimming 전후 Shepherd 수와 해제된 ID를 디버그 출력
-    print(
-        "[BacktrackCorridorTrim] "
-        f"left={left_range:.2f} right={right_range:.2f} "
-        f"safe_half_width={safe_half_width:.2f} "
-        f"before={len(active_shepherd_ids)} kept={len(kept_ids)} "
-        f"released={len(released_ids)} released_ids={sorted(released_ids)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[BacktrackCorridorTrim] "
+            f"left={left_range:.2f} right={right_range:.2f} "
+            f"safe_half_width={safe_half_width:.2f} "
+            f"before={len(active_shepherd_ids)} kept={len(kept_ids)} "
+            f"released={len(released_ids)} released_ids={sorted(released_ids)}"
+        )
 
     # 계속 사용할 Shepherd와 NORMAL로 해제한 Shepherd ID를 각각 반환
     return kept_ids, released_ids
@@ -1100,16 +1120,17 @@ def create_backtrack_corner_plan(
     # Estimated intersection between corridor centerlines. This is a
     # heuristic, NOT yet a measured corner-center estimate.
     gate_distance = max(0.0, front_distance - 0.5 * width - robot_radius)
-    print(
-    "[CornerPlanGeometry] "
-    f"anchor_yaw={anchor_yaw_deg:.2f} "
-    f"old_yaw={old_return_yaw_deg:.2f} "
-    f"turn_angle={turn_angle_deg:.2f} "
-    f"new_yaw={new_yaw_deg:.2f} "
-    f"front_distance={front_distance:.2f} "
-    f"gate_distance={gate_distance:.2f} "
-    f"gate=({(old_axis.normalize() * gate_distance).x:.2f}, "
-    f"{(old_axis.normalize() * gate_distance).y:.2f})"
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+        "[CornerPlanGeometry] "
+        f"anchor_yaw={anchor_yaw_deg:.2f} "
+        f"old_yaw={old_return_yaw_deg:.2f} "
+        f"turn_angle={turn_angle_deg:.2f} "
+        f"new_yaw={new_yaw_deg:.2f} "
+        f"front_distance={front_distance:.2f} "
+        f"gate_distance={gate_distance:.2f} "
+        f"gate=({(old_axis.normalize() * gate_distance).x:.2f}, "
+        f"{(old_axis.normalize() * gate_distance).y:.2f})"
     )
     
     return BacktrackCornerPlan(
@@ -1497,7 +1518,7 @@ def backtrack_corner_shepherd_directions(
             if rid not in plan.turned_ids:
                 plan.turned_ids.add(rid)
                 plan.turn_start_new_progress[rid] = new_progress
-                print(
+                simulation_event(
                     "[ShepherdTurnStarted] "
                     f"id={rid} old_progress={old_progress:.3f} "
                     f"new_progress={new_progress:.3f}"
@@ -1534,14 +1555,15 @@ def backtrack_corner_shepherd_directions(
         plan.last_heading_by_id[rid] = yaw
 
         if rid in (138, 157, 192):
-            print(
-                "[ShepherdCornerGuidance] "
-                f"id={rid} stage={stage} yaw={yaw:.2f} "
-                f"old_progress={old_progress:.3f} "
-                f"new_progress={new_progress:.3f} "
-                f"lateral_offset={lateral_offset:.3f} "
-                f"cleared={rid in plan.cleared_ids}"
-            )
+            if ENABLE_SIMULATION_VERBOSE_LOG:
+                print(
+                    "[ShepherdCornerGuidance] "
+                    f"id={rid} stage={stage} yaw={yaw:.2f} "
+                    f"old_progress={old_progress:.3f} "
+                    f"new_progress={new_progress:.3f} "
+                    f"lateral_offset={lateral_offset:.3f} "
+                    f"cleared={rid in plan.cleared_ids}"
+                )
 
     return directions, set(plan.cleared_ids)
 
@@ -1644,11 +1666,12 @@ def move_anchor_to_locked_center(
     # 지금까지의 누적 이동량을 빼서 Junction center까지 얼마나 더 이동해야 하는지 계산
     remaining = locked_target_local - traveled_local
 
-    print(
-        "[AnchorCenterTransit] "
-        f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
-        f"travel=({traveled_local.x:.2f},{traveled_local.y:.2f}) "
-        f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[AnchorCenterTransit] "
+            f"target=({locked_target_local.x:.2f},{locked_target_local.y:.2f}) "
+            f"travel=({traveled_local.x:.2f},{traveled_local.y:.2f}) "
+            f"remaining=({remaining.x:.2f},{remaining.y:.2f})"
     )
 
     # 목표 center와의 남은 거리가 허용 오차 이내이면 Anchor를 정지시키고 이동 완료
@@ -1678,3 +1701,65 @@ def move_anchor_to_locked_center(
 
     # 아직 center에 도착하지 않았으므로 False와 이번 step의 local 이동량 반환
     return False, local_delta
+
+
+def observe_junction_center(lidar, entrance_corners):
+    """Estimate the center from the same four measured mouth corners on every approach."""
+    front = extract_front_mouth_corners(lidar)
+    if front is None:
+        return None, None
+    return estimate_local_junction_center(*entrance_corners, *front), front
+
+
+@dataclass
+class ObservedJunctionApproach:
+    """Stationary LiDAR confirmation followed by the existing local center controller."""
+
+    entrance_corners: tuple[pygame.Vector2, pygame.Vector2]
+    phase: str = 'CONFIRM'
+    samples: list[pygame.Vector2] = field(default_factory=list)
+    estimate_scans: int = 0
+    target: pygame.Vector2 | None = None
+    traveled: pygame.Vector2 = field(default_factory=pygame.Vector2)
+    stable_scans: int = 0
+
+    @classmethod
+    def from_entrance(cls, lidar):
+        freeze_stationary_threshold(lidar)
+        return cls((pygame.Vector2(0, -lidar.lateral_baseline_left),
+                    pygame.Vector2(0, lidar.lateral_baseline_right)))
+
+    def advance(self, anchor, lidar, yaw, dt, *, sample):
+        if self.phase == 'TRANSIT':
+            centered, delta = move_anchor_to_locked_center(anchor, self.target, self.traveled, yaw, dt)
+            self.traveled += delta
+            if not centered:
+                self.stable_scans = 0
+            elif sample:
+                self.stable_scans += 1
+                if self.stable_scans >= ANCHOR_CENTER_STABLE_SCANS:
+                    self.phase = 'CENTERED'
+            return self.phase
+
+        stop_anchor(anchor)
+        if not sample:
+            return self.phase
+        if self.phase == 'CONFIRM':
+            if update_stationary_junction_confirmation(lidar):
+                self.phase = 'ESTIMATE'
+            elif lidar.stationary_samples >= 3 * STATIONARY_MIN_PERSISTENT_OBSERVATIONS:
+                self.phase = 'REJECTED'
+        elif self.phase == 'ESTIMATE':
+            self.estimate_scans += 1
+            candidate, _ = observe_junction_center(lidar, self.entrance_corners)
+            if (candidate is None or (self.samples and
+                    candidate.distance_to(self.samples[-1]) > ANCHOR_TARGET_SAMPLE_TOLERANCE)):
+                self.samples.clear()
+            if candidate is not None:
+                self.samples.append(candidate)
+            if len(self.samples) >= ANCHOR_ENTRANCE_STATIONARY_SCANS:
+                self.target = sum(self.samples, pygame.Vector2()) / len(self.samples)
+                self.phase = 'TRANSIT'
+            elif self.estimate_scans >= 3 * STATIONARY_MIN_PERSISTENT_OBSERVATIONS:
+                self.phase = 'UNSUPPORTED'
+        return self.phase

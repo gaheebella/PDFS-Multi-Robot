@@ -21,17 +21,28 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pygame
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_SIMULATION_VERBOSE_LOG,
     ADAPTIVE_W_MARGIN_RATIO,
     ANCHOR_EXPLORE_HALF_FOV_DEG,
     ANCHOR_MIN_FREE_GAP_WIDTH_DEG,
     ANCHOR_TRAVERSABLE_RANGE,
+    DEAD_END_CORNER_TOLERANCE,
+    DEAD_END_CORRIDOR_WIDTH_RATIO,
+    DEAD_END_FRONT_TILT_TOLERANCE_DEG,
+    DEAD_END_LINE_TOLERANCE,
+    DEAD_END_MAX_ANGULAR_GAP_STEPS,
+    DEAD_END_MIN_WALL_SUPPORT,
+    DEAD_END_OPENING_MARGIN,
+    DEAD_END_SIDE_HEADING_TOLERANCE_DEG,
+    DEAD_END_SIDE_PARALLEL_TOLERANCE_DEG,
+    DEAD_END_WALL_SAMPLE_SPACING_FACTOR,
     LATERAL_BASELINE_SAMPLES,
     LATERAL_RANGE_JUMP_THRESHOLD,
     LIDAR_MAX_RANGE,
@@ -41,6 +52,7 @@ from pygame_simulator.modules.config import (
     STATIONARY_ASSOCIATION_TOLERANCE_DEG,
     STATIONARY_MIN_PERSISTENT_OBSERVATIONS,
     STATIONARY_PERSISTENCE_RATIO,
+    WALL_CONTACT_RADIUS,
     W_TAU_ALPHA,
     W_TAU_NOISE_FRACTION,
 )
@@ -610,7 +622,8 @@ class AnchorLidar:
         # =====================================================
 
         ranges: list[float] = []
-        wall_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed)
+        wall_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed,
+                                              multi_junction=environment.multi_junction_map_enabled)
 
         for angle in self.angles:
 
@@ -1280,7 +1293,8 @@ def build_local_obstacle_observation(
         raise ValueError('local obstacle sensing range must be a positive finite number')
 
     if static_segments is None:
-        static_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed)
+        static_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed,
+                                               multi_junction=environment.multi_junction_map_enabled)
 
     static_obstacles = []
     for segment in static_segments:
@@ -1715,7 +1729,7 @@ def update_stationary_junction_confirmation(
     ]
 
     # 10 scan마다 현재 threshold, 좌/정면/우 거리, Opening 및 track 상태를 출력하여 디버깅
-    if lidar.stationary_samples % 10 == 0:
+    if ENABLE_SIMULATION_VERBOSE_LOG and lidar.stationary_samples % 10 == 0:
         left_range = lidar_range_at_local_angle(lidar.last_scan, -90.0)
         front_range = lidar_range_at_local_angle(lidar.last_scan, 0.0)
         right_range = lidar_range_at_local_angle(lidar.last_scan, 90.0)
@@ -1804,6 +1818,243 @@ def find_branch_free_gap(
     return 0.5 * (best_gap[0][0] + best_gap[-1][0])
 
 
+@dataclass(frozen=True)
+class LidarDeadEndGeometry:
+    classification: str = 'UNKNOWN'
+    front_range: float | None = None
+    left_range: float | None = None
+    right_range: float | None = None
+    estimated_corridor_width: float | None = None
+    front_wall_valid: bool = False
+    front_wall_coverage: float = 0.0
+    left_corner_connected: bool = False
+    right_corner_connected: bool = False
+    traversable_opening_exists: bool = False
+    rejection_reason: str = 'INSUFFICIENT_SCAN'
+    wall_signature: tuple[float, float] | None = None
+
+
+def _lidar_wall_runs(rays, max_range, angular_gap, clearance):
+    """Break the polyline at missing returns, angular holes, or distance jumps."""
+    runs = []
+    run = []
+    previous_angle = previous_range = 0.0
+    for angle, distance in rays:
+        if distance is None or distance >= max_range:
+            if run:
+                runs.append(run)
+                run = []
+            continue
+        point = pygame.Vector2(distance, 0).rotate(angle)
+        if run:
+            step = angle - previous_angle
+            spacing = max(distance, previous_range) * math.radians(step)
+            limit = min(clearance, max(DEAD_END_LINE_TOLERANCE, DEAD_END_WALL_SAMPLE_SPACING_FACTOR * spacing))
+            if step > angular_gap or point.distance_to(run[-1]) > limit:
+                runs.append(run)
+                run = []
+        run.append(point)
+        previous_angle, previous_range = angle, distance
+    if run:
+        runs.append(run)
+    return runs
+
+
+def _lidar_line_segments(runs):
+    """Split each observed run at bends and keep only supported linear pieces."""
+    segments = []
+    for run in runs:
+        pending = [(0, len(run) - 1)]
+        while pending:
+            first, last = pending.pop()
+            start, end = run[first], run[last]
+            axis = end - start
+            if axis.length() < DEAD_END_MIN_WALL_SUPPORT:
+                # A run wrapping most of a closed corridor can have nearby
+                # endpoints even though its interior contains several walls.
+                if last - first > 1:
+                    split = max(range(first + 1, last), key=lambda i: start.distance_squared_to(run[i]))
+                    if start.distance_to(run[split]) >= DEAD_END_MIN_WALL_SUPPORT:
+                        pending.extend(((first, split), (split, last)))
+                continue
+            axis = axis.normalize()
+            if last - first > 1:
+                split = max(range(first + 1, last), key=lambda i: abs(axis.cross(run[i] - start)))
+                if abs(axis.cross(run[split] - start)) > DEAD_END_LINE_TOLERANCE:
+                    pending.extend(((first, split), (split, last)))
+                    continue
+            segments.append((start, end))
+    return segments
+
+
+def _lidar_side_line(segments, side, lateral_range):
+    candidates = []
+    for start, end in segments:
+        axis = (end - start).normalize()
+        heading = normalize_angle(math.degrees(math.atan2(axis.y, axis.x)))
+        if abs(heading) > 90.0:
+            axis = -axis
+            heading = normalize_angle(heading + 180.0)
+        if abs(heading) > DEAD_END_SIDE_HEADING_TOLERANCE_DEG:
+            continue
+        if not min(start.x, end.x) - DEAD_END_CORNER_TOLERANCE <= 0 <= max(start.x, end.x) + DEAD_END_CORNER_TOLERANCE:
+            continue
+        intercept = start.y - start.x * axis.y / axis.x
+        error = abs(intercept - side * lateral_range)
+        if side * intercept > 0 and error <= DEAD_END_CORNER_TOLERANCE:
+            candidates.append((error, start, end, axis))
+    if not candidates:
+        return None
+    _, start, end, axis = min(candidates, key=lambda line: (line[0], -line[1].distance_to(line[2])))
+    return start, end, axis
+
+
+def _lidar_traversable_span(rays, yaw, normal, tangent, offset, limits, clearance, angular_gap):
+    """Require a body-wide run of rays crossing a plane with clearance beyond it."""
+    first = previous = None
+    previous_angle = 0.0
+    for angle, distance in rays:
+        direction = pygame.Vector2(1, 0).rotate(angle - yaw)
+        projected = direction.dot(normal)
+        if distance is None or projected <= 0 or distance * projected < offset + clearance:
+            first = previous = None
+            continue
+        lateral = direction.dot(tangent) * offset / projected
+        if not limits[0] <= lateral <= limits[1]:
+            first = previous = None
+            continue
+        if (previous is None or angle - previous_angle > angular_gap
+                or abs(lateral - previous) > clearance):
+            first = lateral
+        if abs(lateral - first) >= 2 * clearance:
+            return True
+        previous, previous_angle = lateral, angle
+    return False
+
+
+def _lidar_front_wall_coverage(runs, normal, offset, left, right):
+    """Measure a union of observed intervals and report whether one run joins both sides."""
+    intervals = []
+    for run in runs:
+        projected = []
+        for point in run:
+            if abs(point.dot(normal) - offset) <= DEAD_END_LINE_TOLERANCE:
+                projected.append(point.y)
+            elif projected:
+                intervals.append((min(projected), max(projected)))
+                projected = []
+        if projected:
+            intervals.append((min(projected), max(projected)))
+    coverage = 0.0
+    covered_to = left
+    for start, end in sorted(intervals):
+        end = min(right, end)
+        coverage += max(0.0, end - max(start, covered_to))
+        covered_to = max(covered_to, end)
+    left_seen = any(start <= left + DEAD_END_CORNER_TOLERANCE and end >= left for start, end in intervals)
+    right_seen = any(start <= right and end >= right - DEAD_END_CORNER_TOLERANCE for start, end in intervals)
+    continuous = any(start <= left + DEAD_END_CORNER_TOLERANCE and end >= right - DEAD_END_CORNER_TOLERANCE
+                     for start, end in intervals)
+    return coverage / (right - left), left_seen, right_seen, continuous
+
+
+def detect_lidar_dead_end(scan: LidarScan, *, robot_radius: float) -> LidarDeadEndGeometry:
+    """Distinguish a measured corridor cap from an opening using only local LiDAR rays."""
+    result = LidarDeadEndGeometry()
+    if not math.isfinite(scan.max_range) or scan.max_range <= 0:
+        return result
+    rays = sorted(
+        ((normalize_angle(angle), distance if math.isfinite(distance) and 0 < distance <= scan.max_range else None)
+         for angle, distance in zip(scan.angles_deg, scan.ranges) if math.isfinite(angle)),
+        key=lambda ray: ray[0],
+    )
+    if not rays:
+        return result
+    front_range = min(rays, key=lambda ray: abs(ray[0]))[1]
+    ray_steps = sorted(b[0] - a[0] for a, b in zip(rays, rays[1:]) if a[0] < b[0])
+    result = replace(result, front_range=front_range)
+    if not ray_steps or any(not any(abs(angle - side) <= 2 for angle, _ in rays) for side in (-90, 90)):
+        return result
+    angular_gap = ray_steps[len(ray_steps) // 2] * DEAD_END_MAX_ANGULAR_GAP_STEPS
+    clearance = math.ceil(max(robot_radius, WALL_CONTACT_RADIUS)) + DEAD_END_OPENING_MARGIN
+    reach = ANCHOR_TRAVERSABLE_RANGE + clearance
+    lateral_scan = LidarScan(tuple(angle for angle, _ in rays),
+                             tuple(distance if distance is not None else scan.max_range for _, distance in rays),
+                             scan.max_range)
+    left_range, right_range = extract_lateral_wall_ranges(lateral_scan, window_size=1)
+    result = replace(result, left_range=left_range, right_range=right_range)
+    runs = _lidar_wall_runs(rays, scan.max_range, angular_gap, clearance)
+    segments = _lidar_line_segments(runs)
+    left = _lidar_side_line(segments, -1, left_range)
+    right = _lidar_side_line(segments, 1, right_range)
+    forward, lateral = pygame.Vector2(1, 0), pygame.Vector2(0, 1)
+    if left is None or right is None or abs(left[2].angle_to(right[2])) > DEAD_END_SIDE_PARALLEL_TOLERANCE_DEG:
+        opening = _lidar_traversable_span(
+            rays, 0.0, forward, lateral, ANCHOR_TRAVERSABLE_RANGE,
+            (-KNOWN_CORRIDOR_WIDTH / 2, KNOWN_CORRIDOR_WIDTH / 2), clearance, angular_gap)
+        return replace(result, classification='OPENING' if opening else 'UNKNOWN',
+                       traversable_opening_exists=opening, rejection_reason='NO_CONFIRMED_SIDE_WALL_PAIR')
+
+    yaw = forward.angle_to(left[2] + right[2])
+    left, right = (tuple(point.rotate(-yaw) for point in wall) for wall in (left, right))
+    left_y, right_y = (start.y - start.x * axis.y / axis.x for start, _, axis in (left, right))
+    width = right_y - left_y
+    result = replace(result, estimated_corridor_width=width)
+    min_ratio, max_ratio = DEAD_END_CORRIDOR_WIDTH_RATIO
+    if not min_ratio * KNOWN_CORRIDOR_WIDTH <= width <= max_ratio * KNOWN_CORRIDOR_WIDTH:
+        return replace(result, rejection_reason='CORRIDOR_WIDTH_OUTSIDE_TOLERANCE')
+
+    rotated_runs = [[point.rotate(-yaw) for point in run] for run in runs]
+    front_candidates = []
+    for raw_start, raw_end in segments:
+        start, end = raw_start.rotate(-yaw), raw_end.rotate(-yaw)
+        normal = (end - start).normalize().rotate(90)
+        if normal.x < 0:
+            normal = -normal
+        offset = start.dot(normal)
+        if (abs(forward.angle_to(normal)) <= DEAD_END_FRONT_TILT_TOLERANCE_DEG and 0 < offset <= reach
+                and min(start.y, end.y) < right_y and max(start.y, end.y) > left_y):
+            front_candidates.append((normal, offset, abs(end.y - start.y)))
+    if not front_candidates:
+        opening = any(
+            _lidar_traversable_span(rays, yaw, normal, tangent, offset, limits, clearance, angular_gap)
+            for normal, tangent, offset, limits in (
+                (forward, lateral, ANCHOR_TRAVERSABLE_RANGE, (left_y, right_y)),
+                (-lateral, forward, -left_y, (0, reach)),
+                (lateral, forward, right_y, (0, reach)),
+            ))
+        return replace(result, classification='OPENING' if opening else 'UNKNOWN',
+                       traversable_opening_exists=opening, rejection_reason='NO_TRANSVERSE_WALL')
+
+    normal, offset, _ = max(front_candidates, key=lambda wall: wall[2])
+    corners = [start + axis * ((offset - normal.dot(start)) / normal.dot(axis))
+               for start, _, axis in (left, right)]
+    left_corner, right_corner = corners
+    if left_corner.y >= right_corner.y:
+        return replace(result, rejection_reason='INVALID_FRONT_WALL_INTERSECTIONS')
+    coverage, left_seen, right_seen, continuous = _lidar_front_wall_coverage(
+        rotated_runs, normal, offset, left_corner.y, right_corner.y)
+    left_connected, right_connected = (
+        seen and corner.distance_to(_closest_point_on_segment(corner, start, end)) <= DEAD_END_CORNER_TOLERANCE
+        for seen, corner, (start, end, _) in zip((left_seen, right_seen), corners, (left, right)))
+    tangent = normal.rotate(90)
+    opening = any(
+        _lidar_traversable_span(rays, yaw, plane_normal, plane_tangent, plane_offset, limits, clearance, angular_gap)
+        for plane_normal, plane_tangent, plane_offset, limits in (
+            (normal, tangent, offset, (left_corner.dot(tangent), right_corner.dot(tangent))),
+            (-lateral, forward, -left_y, (0, left_corner.x)),
+            (lateral, forward, right_y, (0, right_corner.x)),
+        ))
+    closed = continuous and left_connected and right_connected and not opening
+    return replace(
+        result, classification='DEAD_END' if closed else 'OPENING' if opening else 'UNKNOWN',
+        front_wall_valid=True, front_wall_coverage=coverage, left_corner_connected=left_connected,
+        right_corner_connected=right_connected, traversable_opening_exists=opening,
+        rejection_reason=('NONE' if closed else 'BODY_WIDTH_OPENING' if opening else 'WALL_GAP_OR_UNCONNECTED_CORNER'),
+        wall_signature=(offset, yaw + forward.angle_to(normal)) if closed else None,
+    )
+
+
 
 
 # 사각형 Junction 입구에서 Anchor의 360° LiDAR Opening 정보를 이용해
@@ -1816,7 +2067,8 @@ def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pyg
 
     # Junction이라면 최소 LEFT / FRONT / RIGHT의 3개 Opening이 필요하다.
     if len(lidar.opening_groups) < 3:
-        print("[FrontCornerFail] " f"reason=NOT_ENOUGH_OPENINGS " f"count={len(lidar.opening_groups)}")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[FrontCornerFail] " f"reason=NOT_ENOUGH_OPENINGS " f"count={len(lidar.opening_groups)}")
         return None
 
     scan = lidar.last_scan
@@ -1848,7 +2100,8 @@ def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pyg
 
     # 같은 Opening이 두 방향으로 중복 선택되면 정상적인 L/F/R 구조로 볼 수 없으므로 실패
     if front_opening is left_opening or front_opening is right_opening or left_opening is right_opening:
-        print("[FrontCornerFail] reason=DUPLICATED_OPENING")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[FrontCornerFail] reason=DUPLICATED_OPENING")
         return None
 
     # 이후 corner 탐색에 사용할 각 Opening의 Anchor-local 중심각
@@ -1900,7 +2153,8 @@ def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pyg
 
     # 양쪽 corner를 모두 찾지 못하면 FRONT mouth geometry를 만들 수 없음
     if left_result is None or right_result is None:
-        print("[FrontCornerFail] reason=NO_CORNER")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[FrontCornerFail] reason=NO_CORNER")
         return None
 
     front_left, front_left_angle, front_left_range = left_result
@@ -1913,14 +2167,15 @@ def extract_front_mouth_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, pyg
         front_left_range, front_right_range = front_right_range, front_left_range
 
     # 검출된 Opening 방향과 실제 Junction corner 위치를 diagnostic으로 출력
-    print(
-        "[FrontMouthCorners] "
-        f"opening_angles=L:{left_angle:.1f},F:{front_angle:.1f},R:{right_angle:.1f} "
-        f"corner_angles=FL:{front_left_angle:.1f},FR:{front_right_angle:.1f} "
-        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
-        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
-        f"ranges={front_left_range:.2f},{front_right_range:.2f}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[FrontMouthCorners] "
+            f"opening_angles=L:{left_angle:.1f},F:{front_angle:.1f},R:{right_angle:.1f} "
+            f"corner_angles=FL:{front_left_angle:.1f},FR:{front_right_angle:.1f} "
+            f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+            f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+            f"ranges={front_left_range:.2f},{front_right_range:.2f}"
+        )
 
     # FRONT Branch mouth 양쪽의 물리적 Junction corner를 Anchor-local 좌표로 반환
     return front_left, front_right
@@ -1995,13 +2250,15 @@ def extract_base_entrance_corners(lidar: AnchorLidar) -> tuple[pygame.Vector2, p
 
     # 검출된 입구 폭이 알려진 corridor width와 지나치게 다르면 잘못된 corner로 판단
     if not (KNOWN_CORRIDOR_WIDTH * 0.65 <= base_width <= KNOWN_CORRIDOR_WIDTH * 1.35):
-        print("[RejectBaseCorners] " f"reason=width width={base_width:.2f}")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[RejectBaseCorners] " f"reason=width width={base_width:.2f}")
         return None
 
     # Base 입구의 중점이 Anchor-local x=0 부근에 있어야 하므로
     # 너무 앞/뒤로 떨어져 있으면 잘못된 Base corner 조합으로 판단
     if abs(base_midpoint.x) > 8.0:
-        print("[RejectBaseCorners] " f"reason=depth mid_x={base_midpoint.x:.2f}")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[RejectBaseCorners] " f"reason=depth mid_x={base_midpoint.x:.2f}")
         return None
 
     # 검증을 통과한 Base 쪽 입구의 두 corner 반환
@@ -2033,24 +2290,26 @@ def estimate_local_junction_center(
     # 두 대각선이 실제 선분 범위 안에서 만나지 않으면
     # 정상적인 Junction center를 추정할 수 없으므로 실패
     if center is None:
-        print(
-            "[JunctionCenterFail] "
-            "reason=DIAGONALS_DO_NOT_INTERSECT "
-            f"BL={base_left} "
-            f"BR={base_right} "
-            f"FL={front_left} "
-            f"FR={front_right}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[JunctionCenterFail] "
+                "reason=DIAGONALS_DO_NOT_INTERSECT "
+                f"BL={base_left} "
+                f"BR={base_right} "
+                f"FL={front_left} "
+                f"FR={front_right}"
+            )
         return None
 
     # 검출된 네 corner와 최종 Junction center를 diagnostic으로 출력
-    print(
-        "[JunctionDiagonalGeometry] "
-        f"BL=({base_left.x:.2f},{base_left.y:.2f}) "
-        f"BR=({base_right.x:.2f},{base_right.y:.2f}) "
-        f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
-        f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
-        f"C=({center.x:.2f},{center.y:.2f})"
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[JunctionDiagonalGeometry] "
+            f"BL=({base_left.x:.2f},{base_left.y:.2f}) "
+            f"BR=({base_right.x:.2f},{base_right.y:.2f}) "
+            f"FL=({front_left.x:.2f},{front_left.y:.2f}) "
+            f"FR=({front_right.x:.2f},{front_right.y:.2f}) "
+            f"C=({center.x:.2f},{center.y:.2f})"
     )
 
     # Anchor에서 바라본 Junction center의 local 좌표 반환
@@ -2107,7 +2366,7 @@ def estimate_current_corridor_width(
 # 가까운 parent 후보를 제외한다. 나머지를 각도순으로 ID 부여하고 기준 폭과
 # 깊이로 local 입구 축·접선·끝점을 생성해 list 반환; Main Loop가 등록한다.
 def register_outgoing_branches(
-    lidar: AnchorLidar,
+    lidar: AnchorLidar, *, junction_id=None, require_parent_opening=False,
 ) -> list[dict]:
 
     # 검출된 opening이 없으면 등록할 Branch 없음
@@ -2119,14 +2378,15 @@ def register_outgoing_branches(
 
 
     # 검출된 opening의 중심각과 angular sector 출력
-    print(
-        "[CenterOpeningGroups] "
-        + " ".join(
-            f"center={opening['center_angle']:.1f} "
-            f"sector={opening['start_angle']:.1f}~{opening['end_angle']:.1f}"
-            for opening in openings
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[CenterOpeningGroups] "
+            + " ".join(
+                f"center={opening['center_angle']:.1f} "
+                f"sector={opening['start_angle']:.1f}~{opening['end_angle']:.1f}"
+                for opening in openings
+            )
         )
-    )
 
     # Anchor 뒤쪽(180° ±45°) opening을 parent corridor 후보로 탐색
     rear_candidates = [
@@ -2142,15 +2402,19 @@ def register_outgoing_branches(
         )
         outgoing_openings = [opening for opening in openings if opening is not parent]
 
-        print(
-            "[ParentOpeningDetected] "
-            f"center={parent['center_angle']:.1f}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ParentOpeningDetected] "
+                f"center={parent['center_angle']:.1f}"
+            )
 
     # Root Junction처럼 rear opening이 검출되지 않으면 모든 opening을 outgoing으로 유지
     else:
+        if require_parent_opening:
+            return []
         outgoing_openings = openings
-        print("[ParentOpeningNotVisible] keep_all_current_openings=True")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[ParentOpeningNotVisible] keep_all_current_openings=True")
 
     # Branch ID를 일관되게 부여하기 위해 local bearing 순서로 정렬
     outgoing_openings.sort(
@@ -2162,7 +2426,7 @@ def register_outgoing_branches(
     # 각 outgoing opening을 하나의 Branch로 등록
     for index, opening in enumerate(outgoing_openings):
         branch = dict(opening)
-        branch["id"] = f"B{index}"
+        branch["id"] = f"{junction_id}:B{index}" if junction_id is not None else f"B{index}"
 
         # LiDAR opening center angle로 Branch 진행방향 axis 생성
         center_rad = math.radians(branch["center_angle"])
@@ -2193,12 +2457,13 @@ def register_outgoing_branches(
         branch["entrance_b"] = entrance_b
 
         # 등록된 Branch entrance geometry 출력
-        print(
-            "[TrueBranchEntrance] "
-            f"id={branch['id']} "
-            f"center_angle={branch['center_angle']:.1f} "
-            f"A=({entrance_a.x:.2f},{entrance_a.y:.2f}) "
-            f"B=({entrance_b.x:.2f},{entrance_b.y:.2f})"
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[TrueBranchEntrance] "
+                f"id={branch['id']} "
+                f"center_angle={branch['center_angle']:.1f} "
+                f"A=({entrance_a.x:.2f},{entrance_a.y:.2f}) "
+                f"B=({entrance_b.x:.2f},{entrance_b.y:.2f})"
         )
 
         branches.append(branch)
@@ -2305,7 +2570,8 @@ def estimate_shepherd_corridor_axis(
 
     # 벽 선분이 10개 미만이면 추정할 데이터가 부족함
     if len(segments) < 10:
-        print("[ShepherdCorridorAxis] status=NOT_AVAILABLE reason=FEW_SEGMENTS")
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print("[ShepherdCorridorAxis] status=NOT_AVAILABLE reason=FEW_SEGMENTS")
         return None
 
     # ============================================================
@@ -2596,10 +2862,11 @@ def estimate_shepherd_corridor_axis(
 
     # 모든 조건을 통과한 양쪽 벽 후보가 없으면 추정 실패
     if best is None:
-        print(
-            "[ShepherdCorridorAxis] "
-            "status=NOT_AVAILABLE reason=NO_VALID_WALL_PAIR"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdCorridorAxis] "
+                "status=NOT_AVAILABLE reason=NO_VALID_WALL_PAIR"
+            )
         return None
 
     # 가장 적합한 후보의 결과를 꺼냄
@@ -2632,12 +2899,13 @@ def estimate_shepherd_corridor_axis(
     # 16. 결과 로그 출력
     # ============================================================
 
-    print(
-        "[ShepherdCorridorAxis] status=VALID "
-        f"local_axis_yaw={math.degrees(math.atan2(axis.y, axis.x)):.2f} "
-        f"width={width:.2f} error_ratio={score[0]:.3f} "
-        f"left={len(left)} right={len(right)}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[ShepherdCorridorAxis] status=VALID "
+            f"local_axis_yaw={math.degrees(math.atan2(axis.y, axis.x)):.2f} "
+            f"width={width:.2f} error_ratio={score[0]:.3f} "
+            f"left={len(left)} right={len(right)}"
+        )
 
     # ============================================================
     # 17. 최종 통로 축 방향 반환
@@ -2861,14 +3129,15 @@ def select_best_shepherd_lidar_reference(
         # 10. 현재 후보의 평가 결과 로그 출력
         # ========================================================
 
-        print(
-            "[ShepherdReferenceCandidate] "
-            f"id={rid} "
-            f"distance={distance:.2f} "
-            f"parallelism={parallelism:.3f} "
-            f"width_error={width_error:.3f} "
-            f"score={score}"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdReferenceCandidate] "
+                f"id={rid} "
+                f"distance={distance:.2f} "
+                f"parallelism={parallelism:.3f} "
+                f"width_error={width_error:.3f} "
+                f"score={score}"
+            )
 
         # ========================================================
         # 11. 기존 최적 후보와 비교하여 갱신
@@ -2897,10 +3166,11 @@ def select_best_shepherd_lidar_reference(
     # 모든 Shepherd가 통신 거리, 가시성, 벽 추정 조건 중
     # 하나 이상을 통과하지 못한 경우
     if best_id is None:
-        print(
-            "[ShepherdReferenceSelection] "
-            "status=NOT_AVAILABLE"
-        )
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdReferenceSelection] "
+                "status=NOT_AVAILABLE"
+            )
 
         # 기준 Shepherd와 통로 축을 결정하지 못함
         return None, None, {}
@@ -2909,12 +3179,13 @@ def select_best_shepherd_lidar_reference(
     # 13. 최종 선택된 Shepherd 결과 출력
     # ============================================================
 
-    print(
-        "[ShepherdReferenceSelection] "
-        f"status=SELECTED "
-        f"id={best_id} "
-        f"score={best_score}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[ShepherdReferenceSelection] "
+            f"status=SELECTED "
+            f"id={best_id} "
+            f"score={best_score}"
+        )
 
     # ============================================================
     # 14. 최적 Shepherd ID, 통로 축, 디버그 정보 반환

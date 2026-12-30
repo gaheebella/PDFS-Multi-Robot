@@ -5,6 +5,7 @@ import math
 
 import pygame
 
+from .utils import simulation_event
 from . import single_junction_sph_dfs_environment as environment
 from .anchor_control import corridor_centering_speed, stop_anchor
 from .backtracking_shepherd import release_robot_to_normal
@@ -97,7 +98,7 @@ class GlobalRecovery:
         self.anchor_return = BaseReturnLedger(frozenset({self.context.anchor_id}))
         self.runtime = CentralizedBFSRuntime(
             self.context, self.target_ids, start_acknowledged=True, use_constraint_tree=True, moving_root=True)
-        print(f'[GlobalTargetCollected] session={self.context.session_id} targets={len(self.target_ids)} '
+        simulation_event(f'[GlobalTargetCollected] session={self.context.session_id} targets={len(self.target_ids)} '
               f'initial_shepherds={len(self.initial_shepherd_ids)} static_boundaries={len(self.static_boundary_ids)} '
               f'markers={len(self.marker_ids)} unclassified={sorted(self.unknown_ids)}')
         self.phase = GlobalRecoveryPhase.TREE_INITIALIZATION
@@ -172,7 +173,7 @@ class GlobalRecovery:
         anchor.tree_state = TreeState.ROOT
         self.owns_motion = True
         self.phase = GlobalRecoveryPhase.ACTIVE_RECOVERY
-        print(f'[GlobalRolesReleased] session={self.context.session_id} targets={len(self.target_ids)} '
+        simulation_event(f'[GlobalRolesReleased] session={self.context.session_id} targets={len(self.target_ids)} '
               f'markers={len(self.marker_ids & self.target_ids)} shepherds={len(self.initial_shepherd_ids)} '
               f'static_boundaries={len(self.static_boundary_ids)}')
 
@@ -183,7 +184,7 @@ class GlobalRecovery:
         for rid in sorted(self.target_ids):
             robot = robots_by_id[rid]
             if self.target_return.observe(robot):
-                print(f'[GlobalRobotBaseArrived] session={self.context.session_id} id={rid} '
+                simulation_event(f'[GlobalRobotBaseArrived] session={self.context.session_id} id={rid} '
                       f'former_marker={rid in self.marker_ids}')
             if rid in self.target_return.arrived_ids:
                 phase = GlobalNavigationPhase.BASE_RETURN_COMPLETE
@@ -203,7 +204,7 @@ class GlobalRecovery:
             stop_anchor(anchor)
             for rid in self.target_ids:
                 stop_anchor(robots_by_id[rid])
-            print(f'[GlobalRecoveryComplete] session={self.context.session_id} '
+            simulation_event(f'[GlobalRecoveryComplete] session={self.context.session_id} '
                   f'targets={len(self.target_ids)} markers={len(self.marker_ids)}')
 
 

@@ -30,7 +30,7 @@ import pygame
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
-from pygame_simulator.modules.config import WALL_CONTACT_RADIUS
+from pygame_simulator.modules.config import ENABLE_SIMULATION_VERBOSE_LOG, WALL_CONTACT_RADIUS
 
 
 # world 좌표계에서 표현된 위치 차이(offset)를 Anchor 기준의 로컬 좌표계로 변환한다.
@@ -189,7 +189,7 @@ def physical_is_walkable(
             return False
 
         if mask.get_at((px, py)) == 0:
-            if log_collision:
+            if log_collision and ENABLE_SIMULATION_VERBOSE_LOG:
                 print(
                     "[WallCollisionPixel] "
                     f"position=({position.x:.4f}, {position.y:.4f}) "

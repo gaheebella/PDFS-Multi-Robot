@@ -454,15 +454,16 @@ class JunctionState:
         return True
 
 
-CURRENT_JUNCTION_ID = "J0"
+ROOT_JUNCTION_ID = "J0"
+CURRENT_JUNCTION_ID = ROOT_JUNCTION_ID
 
 
 def create_single_junction_registry() -> dict[str, JunctionState]:
     """Register the present map as J0 using the multi-Junction data model."""
     branch_edges = {
         branch: BranchEdge(
-            edge_id=f"{CURRENT_JUNCTION_ID}:{branch}",
-            source_junction_id=CURRENT_JUNCTION_ID,
+            edge_id=f"{ROOT_JUNCTION_ID}:{branch}",
+            source_junction_id=ROOT_JUNCTION_ID,
             target_node_id=BRANCH_TARGET_NODE[branch],
             direction=branch,
             length=BRANCH_LENGTHS[branch],
@@ -470,7 +471,7 @@ def create_single_junction_registry() -> dict[str, JunctionState]:
         for branch in BRANCHES
     }
     state = JunctionState(
-        junction_id=CURRENT_JUNCTION_ID,
+        junction_id=ROOT_JUNCTION_ID,
         rect=junction_rect.copy(),
         branch_edges=branch_edges,
         branch_states={branch: "UNVISITED" for branch in BRANCHES},
@@ -478,12 +479,12 @@ def create_single_junction_registry() -> dict[str, JunctionState]:
         # They close only after emergent distribution confirms a Junction.
         gate_states={branch: "OPEN" for branch in BRANCHES},
     )
-    return {CURRENT_JUNCTION_ID: state}
+    return {ROOT_JUNCTION_ID: state}
 
 
 junctions = create_single_junction_registry()
-def get_junction_state(junction_id: str = CURRENT_JUNCTION_ID) -> JunctionState:
-    return junctions[junction_id]
+def get_junction_state(junction_id: str | None = None) -> JunctionState:
+    return junctions[CURRENT_JUNCTION_ID if junction_id is None else junction_id]
 
 
 phase = SimulationPhase.MOVE_TO_JUNCTION
@@ -1265,6 +1266,7 @@ floor_surface.fill((0, 0, 0, 0))
 pygame.draw.polygon(floor_surface, (255, 255, 255, 255), cross_points)
 walkable_mask = pygame.mask.from_surface(floor_surface)
 base_end_wall_removed = False
+multi_junction_map_enabled = False
 
 
 def get_robot_region(position: pygame.Vector2) -> str:
@@ -1289,6 +1291,8 @@ def is_region_allowed(position: pygame.Vector2) -> bool:
     geofence. Only actual environment walls and locally sensed guard robots
     may affect locomotion.
     """
+    if multi_junction_map_enabled:
+        return is_mask_clear_at(position)
     region = get_robot_region(position)
     return region in {"BOTTOM", "JUNCTION", "UP", "LEFT", "RIGHT"}
 
@@ -1320,12 +1324,14 @@ def is_walkable(position: pygame.Vector2, radius: float) -> bool:
     clearance_sq = clearance * clearance
     point = pygame.Vector2(position)
 
-    if base_end_wall_removed:
+    if base_end_wall_removed or multi_junction_map_enabled:
         from .map_geometry import BASE_OUTLET_RECT, current_wall_segments
 
         return (point.y + clearance < BASE_OUTLET_RECT.bottom
                 and all(_point_to_wall_segment_distance_squared(point, start, end) >= clearance_sq
-                        for start, end in current_wall_segments(base_end_wall_removed=True)))
+                        for start, end in current_wall_segments(
+                            base_end_wall_removed=base_end_wall_removed,
+                            multi_junction=multi_junction_map_enabled)))
 
     for index in range(len(cross_points)):
         start = pygame.Vector2(cross_points[index])
@@ -3522,21 +3528,24 @@ class Robot:
         )
 
         # DEBUG: Shepherd Local SPH 작동 상태 확인
-        print(
-            "[ShepherdLocalSPHDebug] "
-            f"id={self.robot_id} "
-            f"phase={self.phase} "
-            f"hop={self.anchor_hop} "
-            f"following={self.following_type} "
-            f"parent={self.parent_id} "
-            f"valid={self.recruitment_info.is_valid} "
-            f"density={self.shepherd_local_density:.6f} "
-            f"ratio={self.shepherd_local_density_ratio:.3f} "
-            f"active={self.shepherd_pressure_active} "
-            f"sph_accel={sph_acceleration_world.length():.4f} "
-            f"following_vel={following_velocity_local.length():.4f} "
-            f"sph_vel={sph_velocity_local.length():.4f}"
-        )
+        from .config import ENABLE_SIMULATION_VERBOSE_LOG
+
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            print(
+                "[ShepherdLocalSPHDebug] "
+                f"id={self.robot_id} "
+                f"phase={self.phase} "
+                f"hop={self.anchor_hop} "
+                f"following={self.following_type} "
+                f"parent={self.parent_id} "
+                f"valid={self.recruitment_info.is_valid} "
+                f"density={self.shepherd_local_density:.6f} "
+                f"ratio={self.shepherd_local_density_ratio:.3f} "
+                f"active={self.shepherd_pressure_active} "
+                f"sph_accel={sph_acceleration_world.length():.4f} "
+                f"following_vel={following_velocity_local.length():.4f} "
+                f"sph_vel={sph_velocity_local.length():.4f}"
+            )
 
         # 3. SHEPHERD가 아니거나
         # 유효한 Following 대상이 없으면 정지
@@ -6934,10 +6943,10 @@ def update_communication_neighbors(robots, grid):
     add_redundant_backtrack_bridge_links(robots, linked_pairs)
 
 
-def get_distributed_message(junction_id: str = CURRENT_JUNCTION_ID):
+def get_distributed_message(junction_id: str | None = None):
     junction_state = get_junction_state(junction_id)
     return (
-        junction_id,
+        junction_state.junction_id,
         junction_state.state_sequence,
         distributed_consensus_branch,
         f"DISTRIBUTED_{phase.name}",
@@ -7021,12 +7030,15 @@ def propagate_local_visited_knowledge(robots) -> None:
                 and branch_uid not in pebble_rx_logged
             ):
                 pebble_rx_logged.add(branch_uid)
-                print(
-                    f"[PebbleRx] robot={robot.robot_id} learned VISITED "
-                    f"branch={branch_uid} ingress="
-                    f"({state.ingress_direction_local[0]:.3f},"
-                    f"{state.ingress_direction_local[1]:.3f})"
-                )
+                from .config import ENABLE_SIMULATION_VERBOSE_LOG
+
+                if ENABLE_SIMULATION_VERBOSE_LOG:
+                    print(
+                        f"[PebbleRx] robot={robot.robot_id} learned VISITED "
+                        f"branch={branch_uid} ingress="
+                        f"({state.ingress_direction_local[0]:.3f},"
+                        f"{state.ingress_direction_local[1]:.3f})"
+                    )
 
 
 # [SHARED: 기존 Base 통신] Base-rooted 연결을 graph로 계산해 connected_to_base,
@@ -7096,20 +7108,23 @@ def propagate_base_message(robots):
     if signature != last_message_signature:
         communication_sequence += 1
         last_message_signature = signature
-        gate_text = (
-            ", ".join(
-                f"{branch}={gate_states[branch]}"
-                for branch in BRANCHES
+        from .config import ENABLE_SIMULATION_VERBOSE_LOG
+
+        if ENABLE_SIMULATION_VERBOSE_LOG:
+            gate_text = (
+                ", ".join(
+                    f"{branch}={gate_states[branch]}"
+                    for branch in BRANCHES
+                )
+                if gate_states is not None
+                else "-"
             )
-            if gate_states is not None
-            else "-"
-        )
-        print(
-            f"[Communication Observer] seq={communication_sequence}, "
-            f"junction={message_junction_id}, "
-            f"state_seq={state_sequence}, command={command}, "
-            f"branch={selected_branch}, gates={gate_text}"
-        )
+            print(
+                f"[Communication Observer] seq={communication_sequence}, "
+                f"junction={message_junction_id}, "
+                f"state_seq={state_sequence}, command={command}, "
+                f"branch={selected_branch}, gates={gate_text}"
+            )
 
     base_station.received_junction_id = message_junction_id
     base_station.received_state_sequence = state_sequence
@@ -8483,7 +8498,7 @@ def register_discovered_branch(
 def record_distributed_consensus(
     selected_branch: Optional[str] = None,
     clear_selection: bool = False,
-    junction_id: str = CURRENT_JUNCTION_ID,
+    junction_id: str | None = None,
 ) -> None:
     """Record consensus for diagnostics; robots retain their own local copy."""
     junction_state = get_junction_state(junction_id)
@@ -11515,8 +11530,10 @@ dead_end_inference_tracker = DeadEndInferenceTracker()
 
 def log_frontier_explore_diagnostics(robots, branch: str) -> None:
     """Explain local-row readiness and the existing dead-end transition gate."""
+    from .config import ENABLE_SIMULATION_VERBOSE_LOG
+
     global frontier_line_last_diagnostic_time
-    if simulation_time - frontier_line_last_diagnostic_time < 1.0:
+    if not ENABLE_SIMULATION_VERBOSE_LOG or simulation_time - frontier_line_last_diagnostic_time < 1.0:
         return
     descriptor = branch_motion_descriptor(branch)
     frontiers = get_frontier_shepherds(robots, branch)
@@ -11597,11 +11614,13 @@ def log_dead_end_transition_diagnostics(
     force: bool = False,
 ) -> None:
     """Explain the local contact-depth to physical-line handoff gate."""
+    from .config import ENABLE_SIMULATION_VERBOSE_LOG
+
     global frontier_dead_end_transition_last_log_time
     if (
         not force
-        and simulation_time - frontier_dead_end_transition_last_log_time
-        < 1.0
+        and (not ENABLE_SIMULATION_VERBOSE_LOG
+             or simulation_time - frontier_dead_end_transition_last_log_time < 1.0)
     ):
         return
     descriptor = branch_motion_descriptor(branch)

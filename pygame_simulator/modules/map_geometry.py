@@ -60,6 +60,15 @@ OUTER_BOUNDARY = tuple(
     for point in REFERENCE_OUTER_BOUNDARY
 )
 
+# Optional physical fixture. The west corridor reaches a second crossing.
+# These vertices are consumed by the simulator's geometry adapters only.
+_MULTI_JUNCTION_BOUNDARY = tuple(scale_point(point) for point in (
+    *REFERENCE_OUTER_BOUNDARY[:7],
+    (-166, 346), (-166, 525), (-260, 525), (-260, 346),
+    (-440, 346), (-440, 253), (-260, 253), (-260, 73),
+    (-166, 73), (-166, 253), REFERENCE_OUTER_BOUNDARY[-1],
+))
+
 OBSTACLE_RECT = pygame.Rect(
     scale_point(REFERENCE_OBSTACLE.topleft),
     (
@@ -104,9 +113,14 @@ _BASE_OUTLET_CORNERS = dict(zip(BASE_END_WALL, _OUTLET_BOTTOM_EDGE))
 _OPEN_OUTER_BOUNDARY = tuple(
     _BASE_OUTLET_CORNERS.get(point, point) for point in OUTER_BOUNDARY
 )
+_OPEN_MULTI_JUNCTION_BOUNDARY = tuple(
+    _BASE_OUTLET_CORNERS.get(point, point) for point in _MULTI_JUNCTION_BOUNDARY
+)
 
 
-def current_floor_boundary(*, base_end_wall_removed):
+def current_floor_boundary(*, base_end_wall_removed, multi_junction=False):
+    if multi_junction:
+        return _OPEN_MULTI_JUNCTION_BOUNDARY if base_end_wall_removed else _MULTI_JUNCTION_BOUNDARY
     return _OPEN_OUTER_BOUNDARY if base_end_wall_removed else OUTER_BOUNDARY
 
 
@@ -163,13 +177,20 @@ def _outer_wall_segments(boundary, *, opening=None):
 _OBSTACLE_WALL_SEGMENTS = _rect_wall_segments(OBSTACLE_RECT)
 _OUTER_WALL_SEGMENTS = _outer_wall_segments(OUTER_BOUNDARY)
 _OPEN_OUTER_WALL_SEGMENTS = _outer_wall_segments(_OPEN_OUTER_BOUNDARY, opening=_OUTLET_BOTTOM_EDGE)
+_MULTI_OUTER_WALL_SEGMENTS = _outer_wall_segments(_MULTI_JUNCTION_BOUNDARY)
+_OPEN_MULTI_OUTER_WALL_SEGMENTS = _outer_wall_segments(_OPEN_MULTI_JUNCTION_BOUNDARY, opening=_OUTLET_BOTTOM_EDGE)
 LIDAR_WALL_SEGMENTS = _OUTER_WALL_SEGMENTS + _OBSTACLE_WALL_SEGMENTS
 _OPEN_LIDAR_WALL_SEGMENTS = _OPEN_OUTER_WALL_SEGMENTS + _OBSTACLE_WALL_SEGMENTS
 
 
-def current_outer_wall_segments(*, base_end_wall_removed):
+def current_outer_wall_segments(*, base_end_wall_removed, multi_junction=False):
+    if multi_junction:
+        return _OPEN_MULTI_OUTER_WALL_SEGMENTS if base_end_wall_removed else _MULTI_OUTER_WALL_SEGMENTS
     return _OPEN_OUTER_WALL_SEGMENTS if base_end_wall_removed else _OUTER_WALL_SEGMENTS
 
 
-def current_wall_segments(*, base_end_wall_removed):
+def current_wall_segments(*, base_end_wall_removed, multi_junction=False):
+    if multi_junction:
+        return (current_outer_wall_segments(base_end_wall_removed=base_end_wall_removed, multi_junction=True)
+                + _OBSTACLE_WALL_SEGMENTS)
     return _OPEN_LIDAR_WALL_SEGMENTS if base_end_wall_removed else LIDAR_WALL_SEGMENTS

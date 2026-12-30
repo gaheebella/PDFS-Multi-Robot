@@ -1,9 +1,7 @@
 # [CURRENT] 현재 Root Junction의 Branch 선택·상태 기록과 물리 Marker/Guard
 # 관리를 돕는다. 일반 DFS가 그래프 상태만 방문하는 것과 달리 여기서는 Anchor가
 # 실제 Branch로 이동하고 입구 Guard와 Marker 로봇을 역할·위치에 고정한다.
-# 다만 이 파일과 final_pdfs Main Loop에서 Child Junction 등록, Parent context,
-# Junction stack push/pop 또는 ACTIVE_CHILD 전환은 확인되지 않는다. 완성된 임의
-# multi-junction 재귀 DFS나 Marker만으로 복귀하는 navigation을 뜻하지 않는다.
+# 하위 Junction 진입과 부모 Branch 복귀는 Anchor가 관측한 DFS 기록에 저장한다.
 #
 # 현재 확인된 흐름: Root Junction LiDAR 검출·중심 추정 → Branch 등록 및
 # initial_shepherd.py의 Guard 형성 → 이 파일의 Marker 생성 → 역순 branch_order →
@@ -20,9 +18,8 @@
 # junction_message_received_ids 인자를 누락해 도달 시 TypeError가 발생한다.
 # 해당 분기의 도달 여부는 별도이며 이 모듈에서 수정하지 않는다.
 #
-# 별도 클래스/Enum/dataclass나 Junction stack은 이 파일에 없다. Main Loop가
-# confirmed_branches, branch_states, branch_order 및 active_branch_id를 중앙에서
-# 보관한다. Branch ID는 perception이 B0 등으로 부여한다. branch descriptor는
+# Main Loop는 현재 Junction의 registered Branch geometry와 상태를 사용한다.
+# Root 외의 Branch ID에는 Junction ID를 붙인다. Branch descriptor는
 # Anchor-local 각도(도), mouth·입구 좌표(시뮬레이터 거리), axis/tangent를 담고,
 # 별도 junction_reference_yaw_deg는 world 기준 도 단위 heading이다. branch_states
 # 의 ID별 dict에는 initial_shepherd_ids, backtrack_shepherd_ids, initial_sealed,
@@ -37,6 +34,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 from pygame_simulator.modules.communication import RecoveryMessageType, is_recovery_broadcast_message_valid
@@ -69,7 +67,10 @@ from pygame_simulator.modules.initial_shepherd import (
 from pygame_simulator.modules.backtracking_shepherd import (
     release_shepherd_group,
 )
-from pygame_simulator.modules.utils import role_debug
+from pygame_simulator.modules.utils import role_debug, simulation_event
+
+if TYPE_CHECKING:
+    from pygame_simulator.modules.recovery_junction import BranchRecoverySession
 
 
 # [UNVERIFIED] Step 9 관리 기반이다. Main Loop와 무선 Broadcast에는 연결하지 않는다.
@@ -380,7 +381,7 @@ def record_branch_marker_visit(branch_id: str, branch_states: dict) -> None:
     state = branch_states[branch_id]
     if state.get("marker_id") is not None and state["marker_state"] != "VISITED":
         state["marker_state"] = "VISITED"
-        print(f"[BranchMarkerVisited] branch={branch_id} marker={state['marker_id']}")
+        simulation_event(f"[BranchMarkerVisited] branch={branch_id} marker={state['marker_id']}")
 
 
 def all_recovery_branches_reclosed(branch_states: dict) -> bool:
@@ -416,6 +417,18 @@ class AnchorBacktrackingRecord:
 class JunctionSetup:
     reference_yaw_deg: float
     branch_order: tuple[str, ...] = ()
+    parent_edge: environment.BranchEdge | None = None
+    return_yaw_deg: float | None = None
+    locally_explored: bool = False
+
+
+@dataclass
+class JunctionDescent:
+    edge: environment.BranchEdge
+    parent_recovery: BranchRecoverySession
+    exploration_session_id: int
+    approach_yaw_deg: float
+    returning: bool = False
 
 
 @dataclass
@@ -429,10 +442,14 @@ class DiscoveredDFSBranches:
     all_boundaries_logged: bool = False
     gate_open_emitted: bool = False
     junction_setups: dict[str, JunctionSetup] = field(default_factory=dict)
+    root_junction_id: str = environment.ROOT_JUNCTION_ID
+    next_junction_index: int = 1
+    descent_stack: list[JunctionDescent] = field(default_factory=list)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.__dict__.setdefault("junction_setups", {})
+        self.__dict__.setdefault("descent_stack", [])
 
     def register_junction(self, junction_id, descriptors, branch_states, *, reference_yaw_deg=None):
         """Keep the original Branch geometry and live DFS state on rediscovery."""
@@ -442,6 +459,49 @@ class DiscoveredDFSBranches:
 
     def record_branch_entry(self, junction_id, branch_id):
         self.exploration_stack.append((junction_id, branch_id))
+
+    def descend(self, recovery, exploration_session_id, approach_yaw_deg, traveled):
+        branch_id = recovery.branch_geometry['id']
+        if not self.exploration_stack or self.exploration_stack[-1] != (recovery.junction_id, branch_id):
+            raise ValueError('A child Junction must be reached through the active DFS Branch')
+        junction_id = f'J{self.next_junction_index}'
+        self.next_junction_index += 1
+        edge = environment.BranchEdge(
+            edge_id=f'{recovery.junction_id}/{branch_id}', source_junction_id=recovery.junction_id,
+            target_node_id=junction_id, direction=branch_id, length=traveled)
+        recovery.branch_geometry['child_junction_id'] = junction_id
+        recovery.branch_state['visit_state'] = 'ACTIVE_CHILD'
+        self.descent_stack.append(JunctionDescent(edge, recovery, exploration_session_id, approach_yaw_deg))
+        return junction_id
+
+    def root_exploration_finished(self, current_junction_id):
+        root = self.root_junction_id
+        return (current_junction_id == root and root in self.junctions
+                and not self.descent_stack and not self.exploration_stack
+                and all(state['visit_state'] == 'VISITED'
+                        for _, states in self.junctions.values() for state in states.values())
+                and all(descriptor.get('child_junction_id') is None
+                        or descriptor['child_junction_id'] in self.junctions
+                        for descriptors, _ in self.junctions.values() for descriptor in descriptors))
+
+    def current_descent(self, junction_id):
+        if self.descent_stack and self.descent_stack[-1].edge.target_node_id == junction_id:
+            return self.descent_stack[-1]
+        return None
+
+    def validate_restored_descent(self, current_junction_id):
+        parent_id = self.root_junction_id
+        for frame in self.descent_stack:
+            edge = frame.edge
+            recorded = self.junctions.get(parent_id)
+            if (edge.source_junction_id != parent_id or recorded is None
+                    or recorded[1].get(edge.direction) is not frame.parent_recovery.branch_state
+                    or (parent_id, edge.direction) not in self.exploration_stack
+                    or frame.parent_recovery.branch_geometry.get('child_junction_id') != edge.target_node_id):
+                raise ValueError('Checkpoint contains an inconsistent DFS parent edge')
+            parent_id = edge.target_node_id
+        if current_junction_id != parent_id:
+            raise ValueError('Checkpoint Junction does not match the active DFS path')
 
     def record_branch_terminal(self, junction_id, branch_id, branch_states, *, reason):
         mark_branch_visited(branch_id, branch_states, reason=reason)
@@ -473,11 +533,11 @@ class DiscoveredDFSBranches:
                 branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
                 recovery_session_id=context.session_id, filter_epoch=history.filter_epoch):
             history.initial_boundary_report = packet
-            print(f'[AnchorInitialBoundaryConfirmed] junction={history.junction_id} '
+            simulation_event(f'[AnchorInitialBoundaryConfirmed] junction={history.junction_id} '
                   f'branch={packet.branch_id} session={packet.recovery_session_id} '
-                  f'origin={packet.origin_sender_id}')
+                  f'origin={packet.origin_sender_id} t={current_time:.6f} message=BOUNDARY_ACTIVATED')
 
-    def base_gate_progress(self):
+    def base_gate_progress(self, current_junction_id=None):
         branches = {
             (junction_id, branch_id): state
             for junction_id, (_, states) in self.junctions.items()
@@ -501,29 +561,25 @@ class DiscoveredDFSBranches:
                 continue
             started += 1
             boundaries += history.initial_boundary_report is not None
-        pending_junction = any(
-            descriptor.get('child_junction_id') is not None
-            and descriptor['child_junction_id'] not in self.junctions
-            for descriptors, _ in self.junctions.values() for descriptor in descriptors
-        )
-        dfs_exhausted = (bool(targets) and not self.exploration_stack and not pending_junction
-                         and all(state['visit_state'] == 'VISITED' for state in branches.values()))
+        if current_junction_id is None:
+            current_junction_id = self.root_junction_id
+        dfs_exhausted = bool(targets) and self.root_exploration_finished(current_junction_id)
         return DFSBaseGateProgress(
             len(targets), explored, started, boundaries, dfs_exhausted and explored == len(targets))
 
-    def base_gate_event(self):
+    def base_gate_event(self, current_junction_id=None):
         """Emit the compatibility event for removal of the existing Base end wall."""
         if self.gate_open_emitted:
             return None
-        progress = self.base_gate_progress()
+        progress = self.base_gate_progress(current_junction_id)
         counts = (f'explored={progress.explored} branches={progress.total} '
                   f'boundary_created={progress.initial_boundaries} recovery_started={progress.recovery_started}')
         if progress.exploration_complete and not self.all_explored_logged:
             self.all_explored_logged = True
-            print(f'[AllBranchesExplored] {counts}')
+            simulation_event(f'[AllBranchesExplored] {counts}')
         if progress.total and progress.initial_boundaries == progress.total and not self.all_boundaries_logged:
             self.all_boundaries_logged = True
-            print(f'[AllBranchesBoundaryCreated] {counts}')
+            simulation_event(f'[AllBranchesBoundaryCreated] {counts}')
         if base_gate_open_allowed(progress, base_gate_opened=self.gate_open_emitted):
             self.gate_open_emitted = True
             return 'BASE_GATE_OPEN'
@@ -570,7 +626,7 @@ def mark_branch_visited(
         state["marker_state"] = "VISITED"
 
     # 어떤 Branch가 어떤 이유로 VISITED 처리되었는지 로그 출력
-    print(f"[BranchVisited] branch={branch_id} marker={state.get('marker_id')} "
+    simulation_event(f"[BranchVisited] branch={branch_id} marker={state.get('marker_id')} "
           f"marker_state={state.get('marker_state')} reason={reason}")
 
 
@@ -711,7 +767,7 @@ def create_initial_branch_markers(
         state["marker_state"] = "UNVISITED"
 
         # 생성된 Marker 정보 출력
-        print(
+        simulation_event(
             "[InitialMarkerCreated] "
             f"branch={branch_id} "
             f"marker_id={marker_id} "
@@ -786,14 +842,14 @@ def select_runtime_branch(
     state["visit_state"] = "ACTIVE"
 
     # Branch 선택 상태 출력
-    print(
+    simulation_event(
         "[BranchSelected] "
         f"branch={branch_id} "
         "state=ACTIVE"
     )
 
     # Anchor가 해당 Branch 탐색 시작 명령을 전달했음을 출력
-    print(
+    simulation_event(
         "[AnchorBroadcast] "
         f"EXPLORE {branch_id}"
     )
@@ -838,7 +894,7 @@ def open_selected_branch(
         raise ValueError("exploration session ID must be a nonnegative integer")
 
     # Branch 개방 시작 상태 출력
-    print(
+    simulation_event(
         "[BranchOpenStart] "
         f"branch={branch_id} "
         f"shepherd_count={len(shepherd_ids)} "
@@ -846,7 +902,7 @@ def open_selected_branch(
     )
 
     # Initial Shepherd들에게 역할 해제 명령을 전달했음을 출력
-    print(
+    simulation_event(
         "[AnchorBroadcast] "
         f"branch={branch_id} "
         "command=RELEASE_INITIAL_SHEPHERD "
@@ -867,7 +923,7 @@ def open_selected_branch(
             robot.initial_shepherd_seed_valid = True
             reset_seed_motion_evidence(robot)
             seeded_ids.append(robot_id)
-        print(
+        simulation_event(
             "[FormerInitialShepherd] "
             f"branch={branch_id} session={exploration_session_id} "
             f"ids={seeded_ids} delivery=SIMULATOR_RELEASE_POINT"
@@ -882,7 +938,7 @@ def open_selected_branch(
     state["opened"] = True
 
     # Marker를 유지한 채 Branch 개방 완료
-    print(
+    simulation_event(
         "[BranchOpened] "
         f"branch={branch_id} "
         f"marker_retained={marker_id}"

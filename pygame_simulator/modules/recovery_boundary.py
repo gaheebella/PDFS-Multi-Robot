@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 import math
 from types import SimpleNamespace
 
+from .utils import simulation_event
 from .communication import (
     RecoveryBroadcastMessage,
     RecoveryMessageType,
@@ -688,15 +689,15 @@ def update_dynamic_boundary(robot, neighbors, context, *, completed_attempt,
     robot.recovery_boundary_reason = direction.reason if direction is not None else direct.reason
     session = context.recovery_session_id
     if state.active and not was_active:
-        print(f'[DynamicBoundaryActivated] id={robot.robot_id} session={session} '
+        simulation_event(f'[DynamicBoundaryActivated] id={robot.robot_id} session={session} '
               f'predecessor={state.predecessor_id}')
     if successor_id is not None:
-        print(f'[DynamicBoundaryHandover] session={session} predecessor={robot.robot_id} successor={successor_id}')
+        simulation_event(f'[DynamicBoundaryHandover] session={session} predecessor={robot.robot_id} successor={successor_id}')
     if was_active and not state.active:
         reason = 'HANDOVER_CONFIRMED' if successor_id is not None else 'JUNCTION_ARRIVED'
-        print(f'[DynamicBoundaryReleased] id={robot.robot_id} session={session} reason={reason}')
+        simulation_event(f'[DynamicBoundaryReleased] id={robot.robot_id} session={session} reason={reason}')
         if successor_id is not None and can_navigate and not arrived:
-            print(f'[JunctionNavigationContinued] id={robot.robot_id} session={session} '
+            simulation_event(f'[JunctionNavigationContinued] id={robot.robot_id} session={session} '
                   f'direction_valid={direction is not None}')
     return direction, state.pending
 

@@ -70,7 +70,7 @@
 # [CURRENT] ANCHOR_MIN_FREE_GAP_WIDTH_DEG=12도, P의 유효 gap 최소 각폭.
 # [SHARED] ANCHOR_MAX_TURN_RATE_DEG=140도/초, A의 회전량 상한=값×dt.
 # [CURRENT] ANCHOR_MIN_EXPLORE_SPEED=3S=1.728 거리/초, A gap 속도 보간 하한.
-# [CURRENT] DEAD_END_CONFIRM_FRAMES=3, M의 gap 부재 연속 frame 기준.
+# [CURRENT] DEAD_END_CONFIRM_FRAMES=3, 동일한 LiDAR 끝 벽 형상 연속 확인 기준.
 # [CURRENT] ANCHOR_FRONT_TARGET_GAP_ROWS=2, A의 목표 선두 간격 배수.
 # [CURRENT] ANCHOR_FRONT_GAP_GAIN=1.5 1/s, A의 선두 간격 오차 속도 보정.
 # [CURRENT] ANCHOR_FRONT_LATERAL_MARGIN_ROWS=1, A의 후보 횡폭 여유 배수.
@@ -130,6 +130,12 @@ from .map_geometry import (
     KNOWN_CORRIDOR_WIDTH,
 )
 
+
+# Console output only. The summary interval is measured in simulation seconds.
+ENABLE_SIMULATION_EVENT_LOG = True
+ENABLE_SIMULATION_SUMMARY_LOG = True
+ENABLE_SIMULATION_VERBOSE_LOG = False
+SIMULATION_SUMMARY_INTERVAL = 1.0
 
 # The Anchor has the same 360-degree ray sensor used by the LiDAR reference
 # simulation.  Only the Anchor owns this long-range sensor.
@@ -260,6 +266,21 @@ ANCHOR_MAX_TURN_RATE_DEG = 140.0
 ANCHOR_MIN_EXPLORE_SPEED = 3.0 * SIMULATION_LENGTH_SCALE
 
 DEAD_END_CONFIRM_FRAMES = 3
+
+# Dead-end fitting uses raw ray spacing and the nominal corridor cross-section.
+# Keep the corner tolerance smaller than the wall-contact radius. The opening
+# margin is half a map pixel per side, in addition to the physical radius.
+DEAD_END_LINE_TOLERANCE = 0.025 * KNOWN_CORRIDOR_WIDTH
+DEAD_END_CORNER_TOLERANCE = 0.06 * KNOWN_CORRIDOR_WIDTH
+DEAD_END_MIN_WALL_SUPPORT = 0.25 * KNOWN_CORRIDOR_WIDTH
+DEAD_END_OPENING_MARGIN = 0.5
+DEAD_END_CORRIDOR_WIDTH_RATIO = (0.65, 1.35)
+DEAD_END_SIDE_HEADING_TOLERANCE_DEG = 25.0
+DEAD_END_SIDE_PARALLEL_TOLERANCE_DEG = 8.0
+DEAD_END_FRONT_TILT_TOLERANCE_DEG = 15.0
+DEAD_END_SAME_WALL_HEADING_TOLERANCE_DEG = 5.0
+DEAD_END_MAX_ANGULAR_GAP_STEPS = 1.5
+DEAD_END_WALL_SAMPLE_SPACING_FACTOR = 3.0
 
 # =========================================================
 # Anchor - swarm front following during branch exploration

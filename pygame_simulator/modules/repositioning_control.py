@@ -30,6 +30,7 @@ from .anchor_control import (
     stop_anchor,
 )
 
+from .config import ENABLE_SIMULATION_VERBOSE_LOG
 from .perception import (
     find_branch_free_gap,
 )
@@ -267,11 +268,12 @@ def update_anchor_repositioning(
     target_gap_angle = find_branch_free_gap(
         scan
     )
-    print(
-        "[RepositioningNavigation] "
-        f"yaw={yaw_degrees:.2f} "
-        f"target_gap={target_gap_angle}"
-    )
+    if ENABLE_SIMULATION_VERBOSE_LOG:
+        print(
+            "[RepositioningNavigation] "
+            f"yaw={yaw_degrees:.2f} "
+            f"target_gap={target_gap_angle}"
+        )
 
     # 5. 이동 가능한 방향이 없으면 정지
     if target_gap_angle is None:

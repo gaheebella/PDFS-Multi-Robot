@@ -42,6 +42,7 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.geometry import physical_is_walkable
+from .utils import simulation_event
 
 
 # This is selected from the initial deployment's row/column topology, before
@@ -149,7 +150,7 @@ def create_staggered_grid_robots(
     )
 
     # 선택된 초기 Anchor 정보 출력
-    print(
+    simulation_event(
         "[InitialAnchor] "
         f"id={INITIAL_ANCHOR_ID} "
         f"row={anchor_row} "
