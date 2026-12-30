@@ -9,11 +9,53 @@ tree connection or marks a DFS Branch VISITED.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 from .communication import RecoveryMessageType, is_recovery_broadcast_message_valid
 from .robot_fsm import RecoveryNavigationPhase
+from .map_geometry import BASE_OUTLET_RECT
+
+
+@dataclass
+class BaseReturnLedger:
+    """Simulator evidence only. Mobility and radio membership are separate."""
+
+    target_ids: frozenset[int]
+    gate_passed_ids: set[int] = field(default_factory=set)
+    arrived_ids: set[int] = field(default_factory=set)
+    initial_base_ids: set[int] = field(default_factory=set)
+
+    @property
+    def complete(self):
+        return self.target_ids <= self.arrived_ids
+
+    def observe(self, robot, *, initial=False):
+        rid = robot.robot_id
+        if rid not in self.target_ids:
+            return False
+        position, previous = robot.position, robot.previous_position
+        threshold_y = BASE_OUTLET_RECT.top
+        in_base = (BASE_OUTLET_RECT.left + robot.radius <= position.x
+                   <= BASE_OUTLET_RECT.right - robot.radius
+                   and threshold_y + robot.radius <= position.y
+                   <= BASE_OUTLET_RECT.bottom - 1 - robot.radius)
+        if initial and in_base:
+            # A deployed robot still on the Base side already has verified
+            # occupancy. Keep this evidence separate from a witnessed crossing.
+            self.initial_base_ids.add(rid)
+        if previous.y <= threshold_y < position.y:
+            fraction = (threshold_y - previous.y) / (position.y - previous.y)
+            crossing_x = previous.x + (position.x - previous.x) * fraction
+            if BASE_OUTLET_RECT.left <= crossing_x < BASE_OUTLET_RECT.right:
+                self.gate_passed_ids.add(rid)
+        arrived = in_base and (rid in self.gate_passed_ids or rid in self.initial_base_ids)
+        just_arrived = arrived and rid not in self.arrived_ids
+        if arrived:
+            self.arrived_ids.add(rid)
+        else:
+            self.arrived_ids.discard(rid)
+        return just_arrived
 
 
 @dataclass(frozen=True)

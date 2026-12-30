@@ -152,7 +152,6 @@ def physical_is_walkable(
     # 최소 1 pixel 이상이며 소수점 반경은 ceil하여 보수적으로 처리
     pixel_radius = max(1, int(math.ceil(contact_radius)))
 
-
     # 로봇 중심에서 대각선 방향으로도 같은 반경만큼 떨어진 점을 검사하기 위해
     # x, y 각각의 대각선 offset을 계산한다.
     # diagonal² + diagonal² ≈ pixel_radius²

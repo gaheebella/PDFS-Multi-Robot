@@ -1264,6 +1264,7 @@ floor_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
 floor_surface.fill((0, 0, 0, 0))
 pygame.draw.polygon(floor_surface, (255, 255, 255, 255), cross_points)
 walkable_mask = pygame.mask.from_surface(floor_surface)
+base_end_wall_removed = False
 
 
 def get_robot_region(position: pygame.Vector2) -> str:
@@ -1318,6 +1319,13 @@ def is_walkable(position: pygame.Vector2, radius: float) -> bool:
     clearance = float(radius)
     clearance_sq = clearance * clearance
     point = pygame.Vector2(position)
+
+    if base_end_wall_removed:
+        from .map_geometry import BASE_OUTLET_RECT, current_wall_segments
+
+        return (point.y + clearance < BASE_OUTLET_RECT.bottom
+                and all(_point_to_wall_segment_distance_squared(point, start, end) >= clearance_sq
+                        for start, end in current_wall_segments(base_end_wall_removed=True)))
 
     for index in range(len(cross_points)):
         start = pygame.Vector2(cross_points[index])
@@ -2073,8 +2081,6 @@ class BaseStation:
 # 별도의 self.mass 초기화는 확인되지 않는다. 밀도/압력은 SPH 모델 값이다.
 # RobotState Enum은 별도 self.state가 아니라 check_state_transition()에서
 # 문자열과 비교하고 문자열을 반환한다. role과 독립적으로 동기화할 state 속성은 없다.
-# role_branch/role_frozen/role_frozen_position은 이 생성자에 없으며 initial_shepherd
-# 및 해제 함수가 동적으로 설정한다. 호출 측은 일부 위치에서 getattr 기본값을 쓴다.
 class Robot:
     def __init__(self, x: float, y: float, robot_id: int):
         # ID 및 world 물리: position=(x,y), previous_position=복사, ingress_lane_x=x,
@@ -2148,6 +2154,9 @@ class Robot:
         self.last_forward_obstacle_contact_time = float("-inf")
         self.latest_contact_point: Optional[pygame.Vector2] = None
         self.role = "NORMAL"
+        self.role_frozen = False
+        self.role_frozen_position = None
+        self.role_branch = None
 
 
         # =================================================
@@ -2316,6 +2325,9 @@ class Robot:
         self.conditional_recruitment_reason = "NOT_EVALUATED"
         self.recovery_boundary_active = False
         self.recovery_boundary_detected = False
+        self.recovery_boundary_static_hold = False
+        self.recovery_static_boundary_guidance = None
+        self.recovery_boundary_branch_id = None
         self.recovery_boundary_navigation_active = False
         self.recovery_boundary_handover = None
         self.recovery_boundary_session_id = None
@@ -2574,6 +2586,16 @@ class Robot:
             "SHEPHERD": 0.0,
         }
 
+    def __setstate__(self, state):
+        """Restore saved role state and fill fields absent from older checkpoints."""
+        self.__dict__.update(state)
+        frozen_position = self.__dict__.setdefault("role_frozen_position", None)
+        # Only the role freeze operation records a fixed position.
+        frozen = self.__dict__.setdefault("role_frozen", frozen_position is not None)
+        self.__dict__.setdefault("role_branch", None)
+        if frozen and frozen_position is None:
+            raise ValueError(f"Frozen robot {self.robot_id} has no saved role_frozen_position")
+
     # [UNVERIFIED] 호출자가 선정한 참여자의 세션만 초기화한다. Branch 소속과
     # Marker가 실제 해당 Branch에 속하는지는 여기서 확인하지 않는다.
     def initialize_dmlst_recovery(self, session_id, branch_id, root_id):
@@ -2623,6 +2645,8 @@ class Robot:
         same Recovery session.  A different/new session clears all old RMM,
         Filter, recruitment, target, boundary, and navigation facts.
         """
+        if self.recovery_boundary_static_hold:
+            raise ValueError("Static Boundary remains owned until Global Recovery")
         preserve_marking = self.recovery_marking_session_id == preserve_session_id
         preserve_filter = self.recovery_filter_session_id == preserve_session_id
         preserve_rmm = self.recovery_rmm_session_id == preserve_session_id
@@ -2705,6 +2729,9 @@ class Robot:
         if not preserve_boundary:
             self.recovery_boundary_active = False
             self.recovery_boundary_detected = False
+            self.recovery_boundary_static_hold = False
+            self.recovery_static_boundary_guidance = None
+            self.recovery_boundary_branch_id = None
             self.recovery_boundary_navigation_active = False
             self.recovery_boundary_handover = None
             self.recovery_boundary_session_id = None
@@ -2725,6 +2752,8 @@ class Robot:
         preserve_recruitment=False,
         preserve_recovery_session_id=None,
     ):
+        if self.recovery_boundary_static_hold:
+            raise ValueError("Static Boundary remains owned until Global Recovery")
         self.dmlst_active = False
         self.dmlst_session_id = None
         self.dmlst_branch_id = None
@@ -12707,23 +12736,24 @@ def release_shepherd_line_at_junction(
 # 자기 기여만 가진다. final_pdfs의 swarm에는 Anchor가 제외되고 고정 Guard·
 # Marker/Shepherd는 포함될 수 있다. 개별 센싱 기반 local density와는 다르다.
 def compute_densities(robots, grid):
+    for robot in robots:
+        robot.density = compute_robot_density(robot, grid)
+
+
+def compute_robot_density(robot, grid, *, excluded_neighbor_ids=frozenset()):
     self_contribution = spiky_kernel(0.0, SMOOTHING_LENGTH)
     h_sq = SMOOTHING_LENGTH**2
-    for robot_i in robots:
-        if getattr(robot_i, "is_lidar_robot", False):
-            robot_i.density = self_contribution
+    if getattr(robot, "is_lidar_robot", False):
+        return self_contribution
+    density = self_contribution
+    for neighbor in iter_physics_neighbor_candidates(robot, grid):
+        if (robot is neighbor or neighbor.role == "PEBBLE" or getattr(neighbor, "is_lidar_robot", False)
+                or neighbor.robot_id in excluded_neighbor_ids):
             continue
-
-        density = self_contribution
-        for robot_j in iter_physics_neighbor_candidates(robot_i, grid):
-            if robot_i is robot_j or robot_j.role == "PEBBLE":
-                continue
-            if getattr(robot_j, "is_lidar_robot", False):
-                continue
-            distance_sq = robot_i.position.distance_squared_to(robot_j.position)
-            if distance_sq <= h_sq:
-                density += spiky_kernel(math.sqrt(distance_sq), SMOOTHING_LENGTH)
-        robot_i.density = max(density, EPSILON)
+        distance_sq = robot.position.distance_squared_to(neighbor.position)
+        if distance_sq <= h_sq:
+            density += spiky_kernel(math.sqrt(distance_sq), SMOOTHING_LENGTH)
+    return max(density, EPSILON)
 
 
 def robot_is_in_shepherd_packing_zone(

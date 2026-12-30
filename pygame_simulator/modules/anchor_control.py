@@ -167,6 +167,7 @@ def anchor_command_name(
 
         # Root Junction의 모든 탐색 완료 후 최종 복귀 준비
         "ROOT_COMPLETE": "PREPARE_FINAL_RETURN",
+        "ROOT_WAIT_INITIAL_BOUNDARIES": "HOLD_AT_JUNCTION_CENTER",
 
         # Base 방향 최종 복귀를 위한 push 역할 할당
         "FINAL_RETURN_PREP": "ASSIGN_FINAL_PUSH",

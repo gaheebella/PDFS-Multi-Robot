@@ -283,6 +283,8 @@ def compute_sph_only_forces(
     physics_grid,
     reference_density: float,
     smoothing_length: float | None = None,
+    *,
+    static_passage=None,
 ) -> None:
     """Shared NORMAL / Shepherd SPH pressure and viscosity forces."""
     # Main Loop는 모든 swarm 로봇과 동일 시점 grid를 전달한다. 이전 개별
@@ -308,7 +310,8 @@ def compute_sph_only_forces(
         # observation, but do not overwrite its verified zero acceleration
         # with a newly computed SPH force before the Main Loop can validate
         # HOLD_READY on the following physics substep.
-        if getattr(robot_i, 'recovery_filter_formation_hold', False):
+        if (getattr(robot_i, 'recovery_filter_formation_hold', False)
+                or getattr(robot_i, 'recovery_boundary_static_hold', False)):
             robot_i.acceleration.update(0.0, 0.0)
             robot_i.filtered_acceleration.update(0.0, 0.0)
             robot_i.last_sph_pressure_force = 0.0
@@ -317,12 +320,19 @@ def compute_sph_only_forces(
             continue
         pressure_force = pygame.Vector2()
         viscosity_force = pygame.Vector2()
+        excluded = static_passage.get(robot_i.robot_id, ()) if static_passage else ()
+        density_i, pressure_i = robot_i.density, robot_i.pressure
+        if excluded:
+            # Only this mover's force uses the reduced density. Other robots
+            # still see its ordinary SPH density and pressure.
+            density_i = environment.compute_robot_density(robot_i, physics_grid, excluded_neighbor_ids=excluded)
+            pressure_i = environment.compute_individual_pressure(density_i, reference_density)
 
         # Spatial grid의 주변 cell에서 이웃 후보 robot j 탐색
         for robot_j in environment.iter_physics_neighbor_candidates(robot_i, physics_grid):
 
             # 자기 자신은 이웃 계산에서 제외
-            if robot_i is robot_j:
+            if robot_i is robot_j or robot_j.robot_id in excluded:
                 continue
 
             # 두 로봇 사이의 상대 위치와 거리 계산
@@ -339,9 +349,9 @@ def compute_sph_only_forces(
             # 공통 SPH Pressure 계산 함수 재사용
             pressure_force += compute_sph_pair_pressure_force(
                 relative_offset=r_ij,
-                density_i=robot_i.density,
+                density_i=density_i,
                 density_j=robot_j.density,
-                pressure_i=robot_i.pressure,
+                pressure_i=pressure_i,
                 pressure_j=robot_j.pressure,
                 smoothing_length=h,
             )
@@ -361,8 +371,8 @@ def compute_sph_only_forces(
 
                 # c_i²=(P_i+PRESSURE_GAIN×ρ_i)/max(ρ_i,ε), j도 동일.
                 c_i_sq = (
-                    robot_i.pressure + environment.PRESSURE_GAIN * robot_i.density
-                ) / max(robot_i.density, environment.EPSILON)
+                    pressure_i + environment.PRESSURE_GAIN * density_i
+                ) / max(density_i, environment.EPSILON)
 
                 c_j_sq = (
                     robot_j.pressure + environment.PRESSURE_GAIN * robot_j.density
@@ -374,7 +384,7 @@ def compute_sph_only_forces(
                     math.sqrt(max(c_i_sq, 0.0))
                     + math.sqrt(max(c_j_sq, 0.0))
                 )
-                mean_density = 0.5 * (robot_i.density + robot_j.density)
+                mean_density = 0.5 * (density_i + robot_j.density)
 
                 # π_ij=(-ξ1 c_ij μ+ξ2 μ²)/max(평균 밀도,ε).
                 pi_ij = (

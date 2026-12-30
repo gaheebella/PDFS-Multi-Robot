@@ -1,12 +1,27 @@
 """Session-local handoff of a stationary Junction reference."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 import math
+import random
+from typing import TYPE_CHECKING
 
 import pygame
 
+from .anchor_control import RecoveryAnchorMotion
 from .communication import RecoveryMessageType, is_recovery_broadcast_message_valid
 from .dmlst_completion import LocalJunctionArrival, record_junction_arrival
+
+
+if TYPE_CHECKING:
+    from .centralized_bfs_runtime import CentralizedBFSRuntime
+    from .dfs_logic import DMLSTRecoveryContext
+    from .dmlst_completion import RecoveryCompletionLedger
+    from .recovery_boundary import RecoveryBoundaryContext
+    from .recovery_filter import RecoveryFilterContext
+    from .recovery_filter_two_hop_scheduler import TwoHopFormationScheduler
+    from .recovery_run_metrics import RecoveryRunMetrics
 
 
 def junction_interior_radius(center, corners, robot_radius):
@@ -55,6 +70,202 @@ class JunctionHandoff:
         return (self.settled_position is not None
                 and robot.position == self.settled_position
                 and robot.velocity.length_squared() == 0)
+
+
+@dataclass
+class DMLSTInitializationRuntime:
+    context: object
+    started_at: float
+    stage: str = 'BFS'
+    stable_rounds: int = 0
+    failure: str | None = None
+    last_report: tuple | None = None
+    discovery_outside_ids: frozenset[int] = frozenset()
+    discovery_unknown_ids: frozenset[int] = frozenset()
+    participant_scope_verified: bool = False
+    allow_unverified_scope_recovery: bool = False
+
+
+@dataclass
+class BranchRecoverySession:
+    """Recovery protocol state, retained from the terminal event through reclosure."""
+
+    junction_id: str
+    branch_state: dict = field(default_factory=dict)
+    branch_geometry: dict = field(default_factory=dict)
+    junction_reference_yaw_deg: float | None = None
+    recovery_complete: bool = False
+    reclosure_complete: bool = False
+    retired: bool = False
+    transferred_to_global_session_id: int | None = None
+    opened_guard_ids: frozenset[int] = frozenset()
+    target_membership: dict[int, frozenset[str]] = field(default_factory=dict)
+    metrics: RecoveryRunMetrics | None = None
+    reclosure_corrections: dict = field(default_factory=dict)
+    dmlst_runtime: DMLSTInitializationRuntime | None = None
+    bfs_runtime: CentralizedBFSRuntime | None = None
+    live_recovery_filter_context: RecoveryFilterContext | None = None
+    live_recovery_marking_context: DMLSTRecoveryContext | None = None
+    live_recovery_filter_attempt: int | None = None
+    bfs_commands: dict = field(default_factory=dict)
+    dmlst_stop_ids: set[int] = field(default_factory=set)
+    dmlst_stationary_positions: dict = field(default_factory=dict)
+    dmlst_recruitment_context: DMLSTRecoveryContext | None = None
+    dmlst_recruitment_received: dict = field(default_factory=dict)
+    dmlst_recruitment_sequence: int = 0
+    dmlst_recruitment_started_at: float | None = None
+    dmlst_recruitment_last_change_at: float | None = None
+    dmlst_recovery_motion_decisions: dict = field(default_factory=dict)
+    dmlst_recovery_last_status: tuple | None = None
+    dmlst_recovery_started_at: float | None = None
+    dmlst_recovery_last_progress_at: float | None = None
+    dmlst_rng: random.Random = field(default_factory=random.Random)
+    dmlst_initial_hold_started_at: float | None = None
+    dmlst_initial_hold_positions: dict = field(default_factory=dict)
+    dmlst_initial_hold_duration: float = 0.5
+    dmlst_initial_hold_timeout: float = 5.0
+    dmlst_initial_hold_deadline: float | None = None
+    recovery_initial_recruitment_started_at: float | None = None
+    recovery_initial_recruitment_deadline: float | None = None
+    recovery_initial_recruitment_last_ids: frozenset[int] = frozenset()
+    recovery_initial_recruitment_stable_rounds: int = 0
+    recovery_initial_recruitment_required_rounds: int = 3
+    recovery_initial_hold_started_at: float | None = None
+    recovery_initial_hold_positions: dict = field(default_factory=dict)
+    recovery_initial_hold_deadline: float | None = None
+    recovery_initial_hold_physics_observed: bool = False
+    recovery_initial_hold_ready_session_id: int | None = None
+    recovery_initial_recruitment_last_diagnostic_sequence: int = -1
+    recovery_filter_context: RecoveryFilterContext | None = None
+    recovery_filter_sequence: int = 0
+    recovery_filter_received: dict = field(default_factory=dict)
+    recovery_filter_last_report: object | None = None
+    recovery_filter_formation_complete: bool = False
+    recovery_filter_formation_last_membership: frozenset[int] | None = None
+    recovery_filter_formation_stable_rounds: int = 0
+    recovery_filter_formation_required_rounds: int = 3
+    recovery_filter_formation_attempt_id: int = 0
+    two_hop_formation: TwoHopFormationScheduler | None = None
+    recovery_filter_formation_started_at: float | None = None
+    recovery_filter_formation_control_sequence: int = 0
+    recovery_filter_formation_expected_ids: frozenset[int] = frozenset()
+    recovery_filter_formation_hold_sent: bool = False
+    recovery_filter_formation_abort_sent: bool = False
+    recovery_filter_formation_release_expected_ids: frozenset[int] = frozenset()
+    recovery_filter_formation_retry_count: int = 0
+    recovery_filter_formation_last_hold_diagnostic: tuple | None = None
+    recovery_filter_formation_release_started_at: float | None = None
+    recovery_marking_context: DMLSTRecoveryContext | None = None
+    recovery_marking_sequence: int = 0
+    recovery_marking_next_broadcast_at: float | None = None
+    recovery_marking_received: dict = field(default_factory=dict)
+    recovery_marking_rmm_terminated: bool = False
+    recovery_marking_return_yaw_deg: float | None = None
+    recovery_start_sequence: int = 0
+    recovery_start_sent_count: int = 0
+    recovery_start_next_broadcast_at: float | None = None
+    recovery_start_received: dict = field(default_factory=dict)
+    recovery_start_ack_received: dict = field(default_factory=dict)
+    recovery_start_acknowledged: bool = False
+    recovery_anchor_return_phase: str = 'INACTIVE'
+    recovery_jam_sequence: int = 0
+    recovery_jam_next_broadcast_at: float | None = None
+    recovery_jam_received: dict = field(default_factory=dict)
+    recovery_status_received: dict = field(default_factory=dict)
+    recovery_completion_ledger: RecoveryCompletionLedger | None = None
+    recovery_reclosure_authorized: bool = False
+    recovery_reclosure_slots: dict = field(default_factory=dict)
+    dmlst_recovery_runtime_active: bool = False
+    recovery_state_sequence: int = 0
+    recovery_state_next_broadcast_at: float | None = None
+    recovery_state_received: dict = field(default_factory=dict)
+    recovery_state_deliveries: dict = field(default_factory=dict)
+    recovery_boundary_context: RecoveryBoundaryContext | None = None
+    filter_recruitment_received: dict = field(default_factory=dict)
+    filter_recruitment_sequence: int = 0
+    filter_recruitment_started_at: float | None = None
+    filter_recruitment_last_change_at: float | None = None
+    recovery_next_opened_branch: str | None = None
+    recovery_selected_branch_id: str | None = None
+    recovery_center_corners: tuple[pygame.Vector2, ...] | None = None
+    recovery_center_arrival_radius: float = 0.0
+    recovery_anchor_motion: RecoveryAnchorMotion = field(default_factory=RecoveryAnchorMotion)
+    recovery_reclosure_branch_id: str | None = None
+    junction_handoff: JunctionHandoff = field(default_factory=JunctionHandoff)
+    attempted_witness_ids: set[int] = field(default_factory=set)
+    parallel_recovery_failure: str | None = None
+    initial_backtracking_shepherd_ids: set[int] = field(default_factory=set)
+
+    @property
+    def key(self):
+        context = self.recovery_marking_context
+        return (self.junction_id, context.branch_id, context.session_id)
+
+    @property
+    def session_id(self):
+        context = self.recovery_marking_context
+        return context.session_id if context is not None else None
+
+    @property
+    def initial_boundary_ids(self):
+        return self.bfs_runtime.initial_boundary_ids if self.bfs_runtime is not None else frozenset()
+
+    @property
+    def initial_boundary_created(self):
+        return self.initial_boundary_created_at is not None
+
+    @property
+    def initial_boundary_created_at(self):
+        return self.bfs_runtime.initial_boundary_created_at if self.bfs_runtime is not None else None
+
+    @property
+    def static_boundary_ids(self):
+        return self.bfs_runtime.static_boundary_ids if self.bfs_runtime is not None else frozenset()
+
+    @property
+    def static_boundary_hold_active(self):
+        return bool(self.static_boundary_ids)
+
+    def motion_ids(self):
+        """Own Tree participants through safe exit, plus the held Junction reference."""
+        if self.retired:
+            return set()
+        ids = {self.recovery_marking_context.root_id, *self.reclosure_corrections}
+        if self.junction_handoff.robot_id is not None and not (
+                self.junction_handoff.departed and self.recovery_complete):
+            ids.add(self.junction_handoff.robot_id)
+        if self.bfs_runtime is not None:
+            ids.update(self.bfs_runtime.active_ids | self.bfs_runtime.junction_approach_ids | self.static_boundary_ids)
+        return ids
+
+
+def recovery_motion_owners(sessions, robots):
+    """Map each physical controller to the globally allocated Recovery session ID."""
+    live = {session.session_id: session for session in sessions.values()
+            if not session.retired}
+    owners = {}
+
+    def claim(robot_id, session_id):
+        if owners.setdefault(robot_id, session_id) != session_id:
+            raise ValueError(f'Robot {robot_id} has conflicting Recovery motion owners')
+
+    for session_id, session in live.items():
+        for robot_id in session.motion_ids():
+            claim(robot_id, session_id)
+    for robot in robots:
+        for active, session_id in (
+            (robot.dmlst_active, robot.dmlst_session_id),
+            (robot.recovery_initial_shepherd_hold, robot.recovery_initial_shepherd_session_id),
+            (robot.recovery_filter_formation_hold, robot.recovery_filter_formation_session_id),
+            (robot.conditional_recruitment_active, robot.conditional_recruitment_session_id),
+        ):
+            if active and session_id in live:
+                session = live[session_id]
+                if (session.recovery_completion_ledger is not None
+                        and robot.robot_id in session.recovery_completion_ledger.arrived_ids):
+                    continue
+                claim(robot.robot_id, session_id)
+    return owners
 
 
 def valid_witness_message(messages, *, witness_id, current_time, timeout, anchor_id,
@@ -163,6 +374,8 @@ def clear_finished_recovery(context, robots, caches, *, preserve_session_id=None
         'recovery_status_session_id',
     )
     for robot in robots:
+        if getattr(robot, 'recovery_boundary_static_hold', False):
+            continue
         if not any(getattr(robot, name, None) == context.session_id for name in scope_fields):
             continue
         if getattr(robot, 'dmlst_session_id', None) not in (None, context.session_id):

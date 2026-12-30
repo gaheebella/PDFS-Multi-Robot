@@ -39,6 +39,7 @@ import math
 from dataclasses import dataclass, field
 
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
+from pygame_simulator.modules.communication import RecoveryMessageType, is_recovery_broadcast_message_valid
 from pygame_simulator.modules.dmlst_recruitment import reset_seed_motion_evidence
 
 from pygame_simulator.modules.config import (
@@ -393,6 +394,134 @@ def all_recovery_branches_reclosed(branch_states: dict) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class DFSBaseGateProgress:
+    total: int
+    explored: int
+    recovery_started: int
+    initial_boundaries: int
+    exploration_complete: bool
+
+
+@dataclass
+class AnchorBacktrackingRecord:
+    junction_id: str
+    context: DMLSTRecoveryContext
+    filter_epoch: int
+    started_at: float
+    initial_boundary_report: object | None = None
+
+
+@dataclass
+class DiscoveredDFSBranches:
+    """Anchor-local DFS history and received Recovery evidence."""
+
+    junctions: dict[str, tuple[list[dict], dict]] = field(default_factory=dict)
+    exploration_stack: list[tuple[str, str]] = field(default_factory=list)
+    backtracking_history: dict[tuple[str, int], AnchorBacktrackingRecord] = field(default_factory=dict)
+    all_explored_logged: bool = False
+    all_boundaries_logged: bool = False
+    gate_open_emitted: bool = False
+
+    def register_junction(self, junction_id, descriptors, branch_states):
+        self.junctions[junction_id] = (descriptors, branch_states)
+
+    def record_branch_entry(self, junction_id, branch_id):
+        self.exploration_stack.append((junction_id, branch_id))
+
+    def record_branch_terminal(self, junction_id, branch_id, branch_states, *, reason):
+        mark_branch_visited(branch_id, branch_states, reason=reason)
+        if self.exploration_stack and self.exploration_stack[-1] == (junction_id, branch_id):
+            self.exploration_stack.pop()
+
+    def record_backtracking_start(self, junction_id, context, filter_epoch, current_time):
+        key = (context.branch_id, context.session_id)
+        self.backtracking_history.setdefault(
+            key, AnchorBacktrackingRecord(junction_id, context, filter_epoch, current_time))
+        state = self.junctions[junction_id][1][context.branch_id]
+        state['recovery_started'] = True
+        state['recovery_session_id'] = context.session_id
+
+    def awaiting_initial_boundary(self, branch_id, recovery_session_id):
+        history = self.backtracking_history.get((branch_id, recovery_session_id))
+        return history is not None and history.initial_boundary_report is None
+
+    def receive_initial_boundary(self, packet, *, current_time, timeout):
+        if packet.message_type is not RecoveryMessageType.BOUNDARY_ACTIVATED:
+            return
+        key = (packet.branch_id, packet.recovery_session_id)
+        history = self.backtracking_history.get(key)
+        if history is None or history.initial_boundary_report is not None or packet.timestamp < history.started_at:
+            return
+        context = history.context
+        if is_recovery_broadcast_message_valid(
+                packet, current_time, timeout, anchor_id=context.anchor_id, marker_id=context.root_id,
+                branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
+                recovery_session_id=context.session_id, filter_epoch=history.filter_epoch):
+            history.initial_boundary_report = packet
+            print(f'[AnchorInitialBoundaryConfirmed] junction={history.junction_id} '
+                  f'branch={packet.branch_id} session={packet.recovery_session_id} '
+                  f'origin={packet.origin_sender_id}')
+
+    def base_gate_progress(self):
+        branches = {
+            (junction_id, branch_id): state
+            for junction_id, (_, states) in self.junctions.items()
+            for branch_id, state in states.items()
+        }
+        # An unopened mouth reached from the opposite side is another entrance
+        # of the already explored physical Branch. Its own state is untouched.
+        targets = {
+            key: state for key, state in branches.items()
+            if not (state.get('visited_from_opposite_side')
+                    and state.get('opposite_entry_of') in branches
+                    and state['opposite_entry_of'] != key
+                    and not branches[state['opposite_entry_of']].get('visited_from_opposite_side'))
+        }
+        explored = started = boundaries = 0
+        for (junction_id, branch_id), state in targets.items():
+            explored += (state.get('exploration_complete') is True and state.get('marker_state') == 'VISITED')
+            key = (branch_id, state.get('recovery_session_id'))
+            history = self.backtracking_history.get(key)
+            if history is None or history.junction_id != junction_id:
+                continue
+            started += 1
+            boundaries += history.initial_boundary_report is not None
+        pending_junction = any(
+            descriptor.get('child_junction_id') is not None
+            and descriptor['child_junction_id'] not in self.junctions
+            for descriptors, _ in self.junctions.values() for descriptor in descriptors
+        )
+        dfs_exhausted = (bool(targets) and not self.exploration_stack and not pending_junction
+                         and all(state['visit_state'] == 'VISITED' for state in branches.values()))
+        return DFSBaseGateProgress(
+            len(targets), explored, started, boundaries, dfs_exhausted and explored == len(targets))
+
+    def base_gate_event(self):
+        """Emit the compatibility event for removal of the existing Base end wall."""
+        if self.gate_open_emitted:
+            return None
+        progress = self.base_gate_progress()
+        counts = (f'explored={progress.explored} branches={progress.total} '
+                  f'boundary_created={progress.initial_boundaries} recovery_started={progress.recovery_started}')
+        if progress.exploration_complete and not self.all_explored_logged:
+            self.all_explored_logged = True
+            print(f'[AllBranchesExplored] {counts}')
+        if progress.total and progress.initial_boundaries == progress.total and not self.all_boundaries_logged:
+            self.all_boundaries_logged = True
+            print(f'[AllBranchesBoundaryCreated] {counts}')
+        if base_gate_open_allowed(progress, base_gate_opened=self.gate_open_emitted):
+            self.gate_open_emitted = True
+            return 'BASE_GATE_OPEN'
+        return None
+
+
+def base_gate_open_allowed(progress, *, base_gate_opened):
+    """Authorize end-wall removal from DFS, Recovery start and Boundary activation."""
+    return (not base_gate_opened and progress.exploration_complete
+            and progress.explored == progress.recovery_started == progress.initial_boundaries == progress.total)
+
+
 # [CURRENT/SHARED] Branch ID·상태 dict·사유 문자열을 받아 visit_state를
 # 무조건 VISITED로 바꾸고 marker_id가 있으면 marker_state도 VISITED로 설정한다.
 # 탐색 상태만 기록한다. 물리 입구와 Recovery 소유권은 그대로 유지한다.
@@ -402,10 +531,12 @@ def mark_branch_visited(
     reason: str,
     *,
     from_opposite_side: bool = False,
+    opposite_entry_of: tuple[str, str] | None = None,
 ) -> None:
 
     # 탐색이 완료된 Branch의 상태 정보 가져오기
     state = branch_states[branch_id]
+    state["exploration_complete"] = True
 
     if state["visit_state"] == "VISITED" and (
             state.get("marker_id") is None or state["marker_state"] == "VISITED"):
@@ -415,6 +546,7 @@ def mark_branch_visited(
     if (from_opposite_side and state["visit_state"] == "UNVISITED"
             and state["initial_sealed"] and not state["opened"]):
         state["visited_from_opposite_side"] = True
+        state["opposite_entry_of"] = opposite_entry_of
 
     # 해당 Branch 자체를 탐색 완료(VISITED) 상태로 변경
     state["visit_state"] = "VISITED"
@@ -587,6 +719,17 @@ def initialize_runtime_branch_states(branches):
     """
     return {
         branch["id"]: {
+            "initial_formation_phase": "INITIAL_RECRUITMENT",
+            "initial_seed_id": None,
+            "initial_seed_selected_at": None,
+            "initial_seed_local_pose": None,
+            "initial_max_recruitment_depth": None,
+            "initial_seed_cohort_ids": set(),
+            "initial_seed_hop_by_id": {},
+            "initial_seed_hop_counts": [],
+            "initial_cohort_frozen_at": None,
+            "progressive_shepherd_ids": set(),
+            "progressive_shepherd_hop_by_id": {},
             "initial_shepherd_ids": set(),
             "backtrack_shepherd_ids": set(),
             "initial_sealed": False,
@@ -594,6 +737,15 @@ def initialize_runtime_branch_states(branches):
             "marker_id": None,
             "marker_state": "UNVISITED",
             "visit_state": "UNVISITED",
+            "exploration_complete": False,
+            "recovery_started": False,
+            "recovery_session_id": None,
+            "initial_boundary_ids": frozenset(),
+            "initial_boundary_created": False,
+            "initial_boundary_created_at": None,
+            "static_boundary_ids": frozenset(),
+            "static_boundary_hold_active": False,
+            "recovery_complete": False,
             "recovery_reclosed": False,
         }
         for branch in branches

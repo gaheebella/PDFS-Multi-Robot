@@ -465,6 +465,11 @@ ENTRANCE_DEPTH_CAPTURE_MARGIN = (
 )
 
 INITIAL_SHEPHERD_HOPS = 3
+ENABLE_PROGRESSIVE_INITIAL_SHEPHERD_FORMATION = True
+
+# Initial Junction Shepherd coverage tolerances, in robot diameters.
+INITIAL_SHEPHERD_INTERNAL_GAP_FACTOR = 1.0
+INITIAL_SHEPHERD_EDGE_GAP_FACTOR = 1.2
 
 # Branch 안으로 가장 멀리 팽창한 front edge를
 # 한 개의 seed layer로 묶을 depth band.

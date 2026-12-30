@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pygame
 
+WINDOW_SIZE = (640, 420)
 
 # =========================================================
 # Map geometry
@@ -37,8 +38,8 @@ REFERENCE_OUTER_BOUNDARY = (
     (302, 500),
     (208, 500),
     (208, 346),
-    (78, 346),
-    (78, 253),
+    (-52, 346),
+    (-52, 253),
     (208, 253),
 )
 
@@ -86,6 +87,28 @@ BASE_CORRIDOR_RECT = pygame.Rect(
     ),
 )
 
+# The Base dead end is the bottom edge of the existing outer polygon.
+BASE_END_WALL = (BASE_CORRIDOR_RECT.bottomright, BASE_CORRIDOR_RECT.bottomleft)
+
+# The original map ends at the wall. Continue the corridor to the bottom of
+# the viewport after removal, with both sides aligned to the existing walls.
+BASE_OUTLET_RECT = pygame.Rect(
+    BASE_CORRIDOR_RECT.left, BASE_CORRIDOR_RECT.bottom,
+    BASE_CORRIDOR_RECT.width, WINDOW_SIZE[1] - BASE_CORRIDOR_RECT.bottom,
+)
+_OUTLET_BOTTOM_EDGE = (
+    (BASE_OUTLET_RECT.right, BASE_OUTLET_RECT.bottom - 1),
+    (BASE_OUTLET_RECT.left, BASE_OUTLET_RECT.bottom - 1),
+)
+_BASE_OUTLET_CORNERS = dict(zip(BASE_END_WALL, _OUTLET_BOTTOM_EDGE))
+_OPEN_OUTER_BOUNDARY = tuple(
+    _BASE_OUTLET_CORNERS.get(point, point) for point in OUTER_BOUNDARY
+)
+
+
+def current_floor_boundary(*, base_end_wall_removed):
+    return _OPEN_OUTER_BOUNDARY if base_end_wall_removed else OUTER_BOUNDARY
+
 
 KNOWN_CORRIDOR_WIDTH = (302.0 - 208.0) * MAP_SCALE
 KNOWN_JUNCTION_DEPTH = (346.0 - 253.0) * MAP_SCALE
@@ -129,10 +152,24 @@ def _rect_wall_segments(
 # 마지막 점은 첫 번째 점과 연결하여 닫힌 경계를 구성한다.
 # 여기에 _rect_wall_segments()로 생성한 사각형 장애물의 4개 벽 선분을 추가한다.
 # 최종 LIDAR_WALL_SEGMENTS는 LiDAR ray와 벽의 교차점 및 측정 거리를 계산할 때 사용된다.
-LIDAR_WALL_SEGMENTS = tuple(
-    (
-        pygame.Vector2(OUTER_BOUNDARY[index]),
-        pygame.Vector2(OUTER_BOUNDARY[(index + 1) % len(OUTER_BOUNDARY)]),
+def _outer_wall_segments(boundary, *, opening=None):
+    return tuple(
+        (pygame.Vector2(start), pygame.Vector2(end))
+        for start, end in zip(boundary, boundary[1:] + boundary[:1])
+        if (start, end) != opening
     )
-    for index in range(len(OUTER_BOUNDARY))
-) + _rect_wall_segments(OBSTACLE_RECT)
+
+
+_OBSTACLE_WALL_SEGMENTS = _rect_wall_segments(OBSTACLE_RECT)
+_OUTER_WALL_SEGMENTS = _outer_wall_segments(OUTER_BOUNDARY)
+_OPEN_OUTER_WALL_SEGMENTS = _outer_wall_segments(_OPEN_OUTER_BOUNDARY, opening=_OUTLET_BOTTOM_EDGE)
+LIDAR_WALL_SEGMENTS = _OUTER_WALL_SEGMENTS + _OBSTACLE_WALL_SEGMENTS
+_OPEN_LIDAR_WALL_SEGMENTS = _OPEN_OUTER_WALL_SEGMENTS + _OBSTACLE_WALL_SEGMENTS
+
+
+def current_outer_wall_segments(*, base_end_wall_removed):
+    return _OPEN_OUTER_WALL_SEGMENTS if base_end_wall_removed else _OUTER_WALL_SEGMENTS
+
+
+def current_wall_segments(*, base_end_wall_removed):
+    return _OPEN_LIDAR_WALL_SEGMENTS if base_end_wall_removed else LIDAR_WALL_SEGMENTS

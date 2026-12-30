@@ -19,10 +19,13 @@ from pygame_simulator.modules.map_geometry import (
     OUTER_BOUNDARY,
     OBSTACLE_RECT,
     BASE_POSITION,
+    WINDOW_SIZE,
+    current_floor_boundary,
+    current_outer_wall_segments,
 )
 
 from pygame_simulator.modules.perception import AnchorLidar
-from pygame_simulator.modules.robot_fsm import RecoveryNavigationPhase, TreeState
+from pygame_simulator.modules.robot_fsm import GlobalNavigationPhase, RecoveryNavigationPhase, TreeState
 
 
 COLORS = {
@@ -46,7 +49,7 @@ COLORS = {
 }
 
 BFS_RECOVERY_TARGET_COLOR = (147, 51, 234)
-DYNAMIC_BOUNDARY_COLOR = (22, 163, 74)
+STATIC_BOUNDARY_COLOR = (22, 163, 74)
 DMLST_LEAF_COLOR = (147, 51, 234)
 DMLST_INTERNAL_COLOR = (22, 163, 74)
 DMLST_UNDECIDED_COLOR = (156, 163, 175)
@@ -60,7 +63,6 @@ MARKER_BODY_RADIUS = 3
 MARKER_VISITED_RADIUS = MARKER_BODY_RADIUS + 4
 MARKER_VISITED_COLOR = (255, 0, 60)
 
-WINDOW_SIZE = (640, 420)
 MAP_PANEL = pygame.Rect(150, 25, 340, 320)
 
 
@@ -103,15 +105,19 @@ def get_robot_body_color(robot, anchor):
         return COLORS['leader']
     if robot.role == 'MARKER':
         return COLORS['marker']
+    if getattr(robot, 'global_recovery_session_id', None) is not None:
+        if getattr(robot, 'global_navigation_phase', None) is GlobalNavigationPhase.BASE_RETURN_COMPLETE:
+            return (220, 225, 230)
+        return BFS_RECOVERY_TARGET_COLOR
     filter_active, rmm_received, fr, target, target_session = _current_recovery_state(robot)
     if ENABLE_CENTRALIZED_BFS_RECOVERY:
         phase = getattr(robot, 'recovery_navigation_phase', None)
         if phase is RecoveryNavigationPhase.RETURNED_TO_NORMAL and robot.role == 'NORMAL':
             return (220, 225, 230)
         current_target = getattr(robot, 'recovery_target_member', False) and target_session is not None
-        if (current_target and getattr(robot, 'recovery_boundary_active', False)
+        if (current_target and getattr(robot, 'recovery_boundary_static_hold', False)
                 and getattr(robot, 'recovery_boundary_session_id', None) == target_session):
-            return DYNAMIC_BOUNDARY_COLOR
+            return STATIC_BOUNDARY_COLOR
         if current_target:
             return BFS_RECOVERY_TARGET_COLOR
     tree_session_matches_target = (
@@ -184,19 +190,20 @@ def draw_map(
     )
 
     # 로봇이 이동할 수 있는 맵 내부 영역 그리기
+    base_end_wall_removed = environment.base_end_wall_removed
+    floor_boundary = current_floor_boundary(base_end_wall_removed=base_end_wall_removed)
     pygame.draw.polygon(
         surface,
         COLORS["floor"],
-        OUTER_BOUNDARY,
+        floor_boundary,
     )
 
     # 맵의 외곽 벽 그리기
-    pygame.draw.polygon(
-        surface,
-        COLORS["wall"],
-        OUTER_BOUNDARY,
-        width=WALL_DRAW_WIDTH,
-    )
+    if base_end_wall_removed:
+        for start, end in current_outer_wall_segments(base_end_wall_removed=True):
+            pygame.draw.line(surface, COLORS["wall"], start, end, width=WALL_DRAW_WIDTH)
+    else:
+        pygame.draw.polygon(surface, COLORS["wall"], OUTER_BOUNDARY, width=WALL_DRAW_WIDTH)
 
     # 중앙 장애물의 내부 영역 그리기
     pygame.draw.rect(
@@ -470,3 +477,41 @@ def draw_controls(
             row_surface,
             (status_rect.left + 8, status_rect.top + 8 + row_index * row_height),
         )
+
+
+def draw_global_recovery_panel(surface, session, progress, base_end_wall_removed, active_branch_sessions):
+    """Display the final-return census and the current Anchor-rooted graph."""
+    tree = session.runtime.tree.snapshot if session.runtime is not None else None
+    normal_arrived = session.normal_return.arrived_ids if session.normal_return else set()
+    marker_arrived = session.marker_return.arrived_ids if session.marker_return else set()
+    rows = (
+        'Global Recovery',
+        f'DFS {progress.explored}/{progress.total}',
+        f'Boundaries {progress.initial_boundaries}/{progress.total}',
+        f'Base end wall {"removed" if base_end_wall_removed else "intact"}',
+        f'Branch sessions {active_branch_sessions}',
+        f'Targets {len(session.normal_ids | session.deferred_marker_ids)}',
+        f'Connected {len(tree.connected_ids) - 1 if tree else 0}',
+        f'Disconnected {len(tree.disconnected_ids) if tree else 0}',
+        f'Normal {len(normal_arrived)}/{len(session.normal_ids)}',
+        f'Shepherd {len(session.initial_shepherd_ids & normal_arrived)}/{len(session.initial_shepherd_ids)}',
+        f'Boundary {len(session.static_boundary_ids & normal_arrived)}/{len(session.static_boundary_ids)}',
+        f'Marker {len(marker_arrived)}/{len(session.deferred_marker_ids)}',
+        f'Pending {len(session.normal_ids - normal_arrived) + len(session.deferred_marker_ids - marker_arrived)}',
+        f'Unclassified {len(session.unknown_ids)}',
+    )
+    panel = pygame.Rect(MAP_PANEL.right + 8, 42, WINDOW_SIZE[0] - MAP_PANEL.right - 16, 16 * len(rows) + 16)
+    pygame.draw.rect(surface, COLORS['panel'], panel, border_radius=6)
+    font = pygame.font.Font(None, 16)
+    for index, text in enumerate(rows):
+        color = COLORS['open_beam'] if index == 0 else COLORS['stage_text']
+        surface.blit(font.render(text, True, color), (panel.x + 8, panel.y + 8 + 16 * index))
+
+
+def draw_global_recovery_links(surface, snapshot, robots_by_id):
+    if snapshot is None:
+        return
+    for child, parent in snapshot.parent_by_id.items():
+        if parent is not None:
+            pygame.draw.line(surface, BFS_RECOVERY_TARGET_COLOR,
+                             robots_by_id[child].position, robots_by_id[parent].position)

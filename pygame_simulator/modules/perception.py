@@ -10,7 +10,7 @@
 # build_local_observation은 입력된 전체 로봇을 거리/벽 필터 없이 포함한다.
 # 개별 및 Anchor 로봇 관측은 거리 제한만 사용하고 벽 LOS를 검사하지 않는다.
 # Sensing range와 통신 range는 별개이며 실제 통신은 별도 모듈이 판정한다.
-# LiDAR는 정적 LIDAR_WALL_SEGMENTS에 대한 이상적 기하 교차를 모사한다.
+# LiDAR는 현재 맵의 벽 선분에 대한 이상적 기하 교차를 모사한다.
 # 실제 센서의 잡음·반사·로봇 가림을 여기서 모델링한다고 가정할 수 없다.
 #
 # [SHARED] 관측과 커널 보조는 여러 단계가 공유한다. [UNVERIFIED]는 이전
@@ -48,7 +48,7 @@ from pygame_simulator.modules.config import (
 from pygame_simulator.modules.map_geometry import (
     KNOWN_CORRIDOR_WIDTH,
     KNOWN_JUNCTION_DEPTH,
-    LIDAR_WALL_SEGMENTS,
+    current_wall_segments,
 )
 
 from pygame_simulator.modules.geometry import (
@@ -610,6 +610,7 @@ class AnchorLidar:
         # =====================================================
 
         ranges: list[float] = []
+        wall_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed)
 
         for angle in self.angles:
 
@@ -629,7 +630,7 @@ class AnchorLidar:
                     direction,
                     wall,
                 )
-                for wall in LIDAR_WALL_SEGMENTS
+                for wall in wall_segments
             )
 
             # 여러 벽과 교차했다면 Anchor에서 가장 가까운 벽을
@@ -1145,6 +1146,8 @@ def build_individual_observation(
     robots,
     anchor,
     sensing_range,
+    *,
+    include_anchor_as_neighbor=False,
 ) -> IndividualObservation:
 
     # Anchor 관측 정보 초기화
@@ -1191,7 +1194,7 @@ def build_individual_observation(
             anchor_relative_heading = relative_heading
 
         # 7. 일반 이웃 로봇 정보 저장
-        else:
+        if other.robot_id != anchor.robot_id or include_anchor_as_neighbor:
 
             neighbors.append(
                 NeighborObservation(
@@ -1268,7 +1271,7 @@ def build_local_obstacle_observation(
     and does not alter SPH, DMLST, Recovery, or Anchor sensing state.
 
     ``static_segments`` is an optional simulator/test adapter input.  Runtime
-    callers omit it and use the map's static wall/obstacle segments.
+    callers omit it and use the current map walls, including the Base end wall until its removal.
     """
     if (isinstance(sensing_range, bool)
             or not isinstance(sensing_range, (int, float))
@@ -1277,7 +1280,7 @@ def build_local_obstacle_observation(
         raise ValueError('local obstacle sensing range must be a positive finite number')
 
     if static_segments is None:
-        static_segments = LIDAR_WALL_SEGMENTS
+        static_segments = current_wall_segments(base_end_wall_removed=environment.base_end_wall_removed)
 
     static_obstacles = []
     for segment in static_segments:

@@ -30,6 +30,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from functools import cache
 from types import SimpleNamespace
 
 import pygame
@@ -37,9 +40,12 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_PROGRESSIVE_INITIAL_SHEPHERD_FORMATION,
     ENTRANCE_CAPTURE_MARGIN,
     ENTRANCE_DEPTH_CAPTURE_MARGIN,
+    INITIAL_SHEPHERD_EDGE_GAP_FACTOR,
     INITIAL_SHEPHERD_HOPS,
+    INITIAL_SHEPHERD_INTERNAL_GAP_FACTOR,
     WALL_CONTACT_RADIUS,
 )
 
@@ -83,6 +89,10 @@ def robot_is_at_branch_entrance(local_position: pygame.Vector2, branch: dict) ->
 
     lateral_limit, min_depth = branch_entrance_capture_limits(branch)
     return abs(lateral) <= lateral_limit and depth >= min_depth
+
+
+def _valid_local_position(position: pygame.Vector2 | None) -> bool:
+    return position is not None and math.isfinite(position.x) and math.isfinite(position.y)
 
 
 # Anchor에서 로봇 방향으로 LiDAR를 쐈을 때, 벽을 만나기 전에 로봇이 있는가?”를 검사
@@ -165,15 +175,8 @@ def update_junction_broadcast_receivers(
 
 
 
-# [Initial Shepherd 부분_1]
-# "어떤 로봇들을 multi-hop으로 모집할 것인가?" -> INITIAL_SHEPHERD_HOPS에 설정된 값만큼 확장
-# 각 Branch에서 가장 안쪽까지 진입한 후보 로봇 1대를 Hop 0 seed로 선택하고,
-# 그 로봇을 시작점으로 robot-to-robot COMM_RANGE 연결을 따라
-# Hop 1 → Hop 2 → ... → INITIAL_SHEPHERD_HOPS까지 통신 영역을 확장한다.
-# 이렇게 연결된 로봇들을 해당 Branch의 Initial Shepherd 모집 영역으로 반환한다.
-# 모든 계산은 Anchor-relative local position을 사용하며 절대좌표는 사용하지 않는다.
-# [CURRENT] formation이 현재 후보 ID와 Anchor-local 관측·Branch를 전달한다.
-# 가장 깊은 depth를 seed Hop 0으로 고르고 동률이면 |lateral|이 작은 후보를 우선한다.
+# Formation이 현재 후보 ID와 Anchor-local 관측·Branch를 전달한다.
+# Batch에서는 가장 깊은 depth를 Hop 0으로 고르고, Progressive에서는 고정 ID를 받는다.
 # 이후 각 층의 후보와 거리<=COMM_RANGE인 미방문 후보를 최대 INITIAL_SHEPHERD_HOPS
 # 층까지 확장한다. 반환은 (전체 ID 집합, 층별 집합); 후보가 없으면 빈 집합이다.
 # 이는 중앙집중식 거리 그래프이며 Anchor Hop 0 기반 distributed broadcast와 다르다.
@@ -181,6 +184,9 @@ def collect_initial_shepherd_hop_region(
     observation: LocalObservation,
     branch: dict,
     candidate_ids: set[int],
+    *,
+    seed_id: int | None = None,
+    link_visible: Callable[[int, int], bool] | None = None,
 ) -> tuple[set[int], list[set[int]]]:
 
     # observation에서 각 로봇의 Anchor-relative local 위치를 ID별로 저장
@@ -190,49 +196,23 @@ def collect_initial_shepherd_hop_region(
         in zip(observation.robot_ids, observation.relative_positions)
     }
 
-    # Branch 입구 중심, Branch 진행 방향(axis), 입구 가로 방향(tangent)
-    entrance_midpoint = branch["entrance_midpoint"]
-    axis = branch["branch_axis"].normalize()
-    tangent = branch["entrance_tangent"].normalize()
-
-    # =================================================
-    # 1. 각 후보 로봇의 Branch-local depth / lateral 계산
-    # =================================================
-
-    depth_by_id: dict[int, float] = {}
-    lateral_by_id: dict[int, float] = {}
-
-    for robot_id in candidate_ids:
-        position = local_position_by_id.get(robot_id)
-
-        if position is None:
-            continue
-
-        offset = position - entrance_midpoint
-
-        # Branch 입구에서 안쪽으로 얼마나 깊이 들어갔는지
-        depth_by_id[robot_id] = offset.dot(axis)
-
-        # Branch centerline에서 좌우로 얼마나 떨어져 있는지
-        lateral_by_id[robot_id] = offset.dot(tangent)
-
-    # 사용할 수 있는 후보 로봇이 없으면 빈 Hop region 반환
-    if not depth_by_id:
-        return set(), [set()]
-
-    # =================================================
-    # 2. Hop 0 seed 선택
-    # =================================================
-
-    # Branch 안쪽으로 가장 깊이 들어간 로봇을 Hop 0 seed로 선택한다.
-    # depth가 같으면 Branch centerline에 더 가까운 로봇을 우선한다.
-    seed_id = max(
-        depth_by_id,
-        key=lambda robot_id: (
-            depth_by_id[robot_id],
-            -abs(lateral_by_id[robot_id]),
-        ),
-    )
+    max_hops = INITIAL_SHEPHERD_HOPS
+    if seed_id is None:
+        midpoint = branch["entrance_midpoint"]
+        axis = branch["branch_axis"].normalize()
+        tangent = branch["entrance_tangent"].normalize()
+        offsets = {
+            rid: position - midpoint for rid in candidate_ids
+            if (position := local_position_by_id.get(rid)) is not None
+        }
+        if not offsets:
+            return set(), [set()]
+        seed_id = max(offsets, key=lambda rid: (offsets[rid].dot(axis), -abs(offsets[rid].dot(tangent))))
+    else:
+        candidate_ids = {rid for rid in candidate_ids if _valid_local_position(local_position_by_id.get(rid))}
+        if seed_id not in candidate_ids:
+            return set(), [set()]
+        max_hops = min(max_hops, 3)
 
     # Hop 0에는 seed robot 한 대만 존재
     layers: list[set[int]] = [{seed_id}]
@@ -244,7 +224,7 @@ def collect_initial_shepherd_hop_region(
 
     # 이전 Hop의 로봇들과 COMM_RANGE 이내에 있는 새로운 후보 로봇들을
     # 다음 Hop으로 추가하여 robot-to-robot communication chain을 확장한다.
-    for _ in range(INITIAL_SHEPHERD_HOPS):
+    for _ in range(max_hops):
         previous_layer = layers[-1]
         next_layer: set[int] = set()
 
@@ -263,7 +243,9 @@ def collect_initial_shepherd_hop_region(
                     continue
 
                 # source robot과 직접 통신할 수 없는 후보는 현재 Hop에서 제외
-                if source_position.distance_to(candidate_position) > environment.COMM_RANGE:
+                if not _initial_shepherd_link(
+                    source_id, candidate_id, source_position, candidate_position, link_visible,
+                ):
                     continue
 
                 # COMM_RANGE 이내이면 다음 Hop의 통신 연결 로봇으로 추가
@@ -278,14 +260,19 @@ def collect_initial_shepherd_hop_region(
     return visited, layers
 
 
+def _initial_shepherd_link(first_id, second_id, first_position, second_position, link_visible):
+    if first_position.distance_to(second_position) > environment.COMM_RANGE:
+        return False
+    return link_visible is None or link_visible(first_id, second_id)
+
+
 # [Initial Shepherd 부분_2]
 # Multi-hop으로 형성된 특정 Hop layer의 로봇들이 Branch 입구 전체 폭을 충분히 덮고 있는지 검사한다.
-# 해당 layer 로봇들의 lateral coverage를 합친 뒤 가장 큰 빈틈(max_gap)을 계산하고,
-# 그 빈틈이 로봇 직경 이하이면 해당 Hop layer가 입구를 충분히 덮었다고 판단한다.
+# 해당 layer 로봇들의 lateral coverage를 합친 뒤 양 끝과 내부 빈틈을 계산한다.
 # [CURRENT] formation은 단일 층이 아니라 전체 cohort를 전달한다. 각 local 위치를
 # tangent에 투영한 중심 c=(p-midpoint)·tangent+폭/2에 대해 [c-r,c+r]을
 # [0,폭]으로 자른다. r=max(ROBOT_RADIUS,WALL_CONTACT_RADIUS). 정렬한 구간의
-# 양쪽 끝과 내부 빈틈 중 최대 max_gap<=2×ROBOT_RADIUS이면 True와 gap 반환.
+# 기본 판정은 양 끝과 내부 모두 직경 이하를 요구한다. 초기 형성만 양 끝 허용값을 완화한다.
 # 빈 집합은 (False,inf), 유효 구간이 없으면 (False,폭). gap은 거리 단위다.
 # 서로 다른 depth의 로봇도 같은 선에 투영하므로 실제 2차원 봉쇄를 보장하지 않는다.
 def shepherd_hop_layer_is_fully_covered(
@@ -293,10 +280,75 @@ def shepherd_hop_layer_is_fully_covered(
     branch: dict,
     layer_ids: set[int],
 ) -> tuple[bool, float]:
+    """Return the original uniform-diameter result for shared callers."""
+    coverage = _evaluate_shepherd_coverage(observation, branch, layer_ids)
+    return coverage.covered, coverage.max_gap
 
-    # 해당 Hop layer에 로봇이 없으면 coverage 실패
+
+@dataclass(frozen=True)
+class _ShepherdCoverage:
+    left_edge_gap: float
+    right_edge_gap: float
+    max_internal_gap: float
+    max_gap: float
+    edge_gap_tolerance: float
+    internal_gap_tolerance: float
+    has_intervals: bool = True
+    unmet_gaps: tuple[tuple[float, float], ...] = ()
+
+    @property
+    def left_edge_covered(self):
+        return self.has_intervals and self.left_edge_gap <= self.edge_gap_tolerance
+
+    @property
+    def right_edge_covered(self):
+        return self.has_intervals and self.right_edge_gap <= self.edge_gap_tolerance
+
+    @property
+    def internal_covered(self):
+        return self.has_intervals and self.max_internal_gap <= self.internal_gap_tolerance
+
+    @property
+    def covered(self):
+        return self.left_edge_covered and self.right_edge_covered and self.internal_covered
+
+    @property
+    def failure_reason(self):
+        if not self.has_intervals:
+            return "NO_VALID_COVERAGE_INTERVALS"
+        failed = [reason for covered, reason in (
+            (self.left_edge_covered, "LEFT_EDGE_GAP"),
+            (self.right_edge_covered, "RIGHT_EDGE_GAP"),
+            (self.internal_covered, "INTERNAL_GAP"),
+        ) if not covered]
+        if len(failed) > 1:
+            return "MULTIPLE_GAPS"
+        return failed[0] if failed else "NONE"
+
+
+def _shepherd_coverage_interval(lateral: float, width: float) -> tuple[float, float]:
+    half_span = max(environment.ROBOT_RADIUS, WALL_CONTACT_RADIUS)
+    center = lateral + 0.5 * width
+    return max(0.0, center - half_span), min(width, center + half_span)
+
+
+def _evaluate_shepherd_coverage(
+    observation: LocalObservation,
+    branch: dict,
+    layer_ids: set[int],
+    *,
+    initial_formation: bool = False,
+) -> _ShepherdCoverage:
+    robot_diameter = 2.0 * environment.ROBOT_RADIUS
+    edge_gap_tolerance = robot_diameter * (INITIAL_SHEPHERD_EDGE_GAP_FACTOR if initial_formation else 1.0)
+    internal_gap_tolerance = robot_diameter * (
+        INITIAL_SHEPHERD_INTERNAL_GAP_FACTOR if initial_formation else 1.0)
+    missing_gap = float("inf")
     if not layer_ids:
-        return False, float("inf")
+        return _ShepherdCoverage(
+            missing_gap, missing_gap, missing_gap, missing_gap,
+            edge_gap_tolerance, internal_gap_tolerance, has_intervals=False,
+        )
 
     # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
     local_position_by_id = {
@@ -309,13 +361,6 @@ def shepherd_hop_layer_is_fully_covered(
     entrance_midpoint = branch["entrance_midpoint"]
     tangent = branch["entrance_tangent"].normalize()
     entrance_width = (branch["entrance_b"] - branch["entrance_a"]).length()
-    half_width = 0.5 * entrance_width
-
-    # 로봇 한 대가 입구 가로 방향에서 덮는 것으로 인정할 반경
-    coverage_half_span = max(
-        environment.ROBOT_RADIUS,
-        WALL_CONTACT_RADIUS,
-    )
 
     intervals = []
 
@@ -330,42 +375,281 @@ def shepherd_hop_layer_is_fully_covered(
         # 입구 중심 기준으로 로봇의 좌우 위치를 계산
         lateral = (position - entrance_midpoint).dot(tangent)
 
-        # midpoint 기준 좌표를 입구 시작점 0 ~ entrance_width 범위로 변환
-        center = lateral + half_width
-
-        # 해당 로봇이 입구 폭에서 덮는 구간 계산
-        left = max(0.0, center - coverage_half_span)
-        right = min(entrance_width, center + coverage_half_span)
+        left, right = _shepherd_coverage_interval(lateral, entrance_width)
 
         if right >= left:
             intervals.append((left, right))
 
     # 해당 Hop layer가 입구를 덮는 구간이 하나도 없으면 실패
     if not intervals:
-        return False, entrance_width
+        return _ShepherdCoverage(
+            missing_gap, missing_gap, missing_gap, entrance_width,
+            edge_gap_tolerance, internal_gap_tolerance, has_intervals=False,
+            unmet_gaps=((0.0, entrance_width),),
+        )
 
     intervals.sort()
 
-    covered_until = 0.0
-    max_gap = 0.0
+    left_edge_gap, covered_until = intervals[0]
+    max_internal_gap = 0.0
+    unmet_gaps = []
+    if left_edge_gap > edge_gap_tolerance:
+        unmet_gaps.append((0.0, left_edge_gap))
 
-    # 각 로봇의 coverage를 연결하면서 입구에 남아 있는 가장 큰 빈틈 계산
-    for left, right in intervals:
+    # Overlapping intervals extend the merged end without adding an internal gap.
+    for left, right in intervals[1:]:
         if left > covered_until:
-            max_gap = max(max_gap, left - covered_until)
-
+            gap = left - covered_until
+            max_internal_gap = max(max_internal_gap, gap)
+            if gap > internal_gap_tolerance:
+                unmet_gaps.append((covered_until, left))
         covered_until = max(covered_until, right)
 
-    # 마지막 coverage 이후 입구 끝까지 남은 빈틈도 검사
-    if covered_until < entrance_width:
-        max_gap = max(max_gap, entrance_width - covered_until)
+    right_edge_gap = entrance_width - covered_until
+    if right_edge_gap > edge_gap_tolerance:
+        unmet_gaps.append((covered_until, entrance_width))
+    return _ShepherdCoverage(
+        left_edge_gap, right_edge_gap, max_internal_gap,
+        max(left_edge_gap, right_edge_gap, max_internal_gap),
+        edge_gap_tolerance, internal_gap_tolerance,
+        unmet_gaps=tuple(unmet_gaps),
+    )
 
-    # 최대 빈틈이 로봇 직경 이하이면 해당 Hop layer가 입구 폭을 충분히 덮은 것으로 인정
-    gap_tolerance = 2.0 * environment.ROBOT_RADIUS
-    covered = max_gap <= gap_tolerance
 
-    # 해당 Hop layer의 coverage 성공 여부와 가장 큰 빈틈 반환
-    return covered, max_gap
+def _freeze_initial_shepherd_cohort(cohort_ids, robots_by_id, branch_id):
+    for rid in cohort_ids:
+        robot = robots_by_id[rid]
+        if robot.role != "NORMAL":
+            raise RuntimeError(f"Initial Shepherd cohort contains non-NORMAL robot: id={rid} role={robot.role}")
+    for rid in cohort_ids:
+        robot = robots_by_id[rid]
+        assign_initial_shepherd_role(robot, branch_id)
+        freeze_role_robot(robot, "SHEPHERD", branch_id)
+
+
+def _shepherd_gap_details(coverage):
+    return (
+        f"left_edge_gap={coverage.left_edge_gap:.3f} right_edge_gap={coverage.right_edge_gap:.3f} "
+        f"max_internal_gap={coverage.max_internal_gap:.3f} max_gap={coverage.max_gap:.3f} "
+        f"edge_gap_tolerance={coverage.edge_gap_tolerance:.3f} "
+        f"internal_gap_tolerance={coverage.internal_gap_tolerance:.3f}"
+    )
+
+
+def _complete_progressive_initial_shepherd_formation(branch_id, state, cohort, layers, coverage):
+    state["initial_shepherd_ids"] = set(cohort)
+    state["initial_sealed"] = True
+    state["opened"] = False
+    state["initial_formation_phase"] = "FORMATION_COMPLETE"
+    hop_counts = [len(layer) for layer in layers]
+    gap_details = _shepherd_gap_details(coverage)
+    print(
+        "[InitialShepherdBoundaryLocked] "
+        f"branch={branch_id} count={len(cohort)} hop_counts={hop_counts} {gap_details} ids={sorted(cohort)}"
+    )
+    seed_depth, seed_lateral = state["initial_seed_local_pose"]
+    started_at = state["initial_formation_started_at"]
+    completed_at = environment.simulation_time
+    print(
+        "[InitialShepherdFormationCompleted] "
+        f"branch_id={branch_id} seed_id={state['initial_seed_id']} "
+        f"initial_cohort_count={len(state['initial_seed_cohort_ids'])} "
+        f"additional_cohort_count={len(state['progressive_shepherd_ids'])} final_cohort_count={len(cohort)} "
+        f"max_hop={max(hop for hop, layer in enumerate(layers) if layer)} {gap_details} "
+        f"seed_depth_at_selection={seed_depth:.3f} seed_lateral_at_selection={seed_lateral:.3f} "
+        f"seed_selected_at={state['initial_seed_selected_at']:.6f} "
+        f"max_recruitment_depth={state['initial_max_recruitment_depth']:.3f} "
+        f"frozen_at={state['initial_cohort_frozen_at']:.6f} started_at={started_at:.6f} "
+        f"completed_at={completed_at:.6f} formation_duration={completed_at - started_at:.6f}"
+    )
+
+
+def _advance_progressive_initial_shepherd_formation(
+    observation, robots_by_id, branch, state, local_positions, candidate_ids,
+    eligible_ids, link_visible,
+):
+    """Advance one Branch and return any live cohort reserved for this round."""
+    branch_id = branch["id"]
+    seed_id = state.get("initial_seed_id")
+    debug_key = f"initial-shepherd-progress-{branch_id}"
+    midpoint = branch["entrance_midpoint"]
+    axis = branch["branch_axis"].normalize()
+    tangent = branch["entrance_tangent"].normalize()
+    depths = {rid: (local_positions[rid] - midpoint).dot(axis) for rid in candidate_ids}
+    if seed_id is None:
+        inward_ids = [rid for rid in candidate_ids if depths[rid] > 0.0]
+        if not inward_ids:
+            role_debug(debug_key, f"[InitialShepherdRecruitmentDeferred] branch_id={branch_id} reason=NO_INSIDE_SEED")
+            return set()
+        seed_id = min(inward_ids, key=lambda rid: (depths[rid], rid))
+        selected_at = environment.simulation_time
+        lateral = (local_positions[seed_id] - midpoint).dot(tangent)
+        state["initial_seed_id"] = seed_id
+        state["initial_seed_selected_at"] = selected_at
+        state["initial_seed_local_pose"] = (depths[seed_id], lateral)
+        state["initial_formation_phase"] = "INITIAL_RECRUITMENT"
+        print(
+            "[InitialShepherdSeedSelected] "
+            f"branch_id={branch_id} seed_id={seed_id} seed_depth={depths[seed_id]:.3f} "
+            f"seed_lateral={lateral:.3f} selected_at={selected_at:.6f} seed_frozen=False"
+        )
+
+    frozen_phase = state["initial_formation_phase"] == "PROGRESSIVE_RECRUITMENT"
+    seed_position = local_positions.get(seed_id)
+    if seed_position is None:
+        seed_failure = "SEED_OBSERVATION_UNAVAILABLE"
+    elif not robot_is_at_branch_entrance(seed_position, branch):
+        seed_failure = "SEED_OUTSIDE_RECRUITMENT_AREA"
+    elif seed_id not in (eligible_ids if frozen_phase else candidate_ids):
+        seed_failure = "SEED_INELIGIBLE"
+    else:
+        seed_failure = None
+    if seed_failure:
+        role_debug(
+            debug_key,
+            f"[InitialShepherdRecruitmentDeferred] branch_id={branch_id} seed_id={seed_id} reason={seed_failure}",
+        )
+        return set()
+
+    if not frozen_phase:
+        cohort, layers = collect_initial_shepherd_hop_region(
+            observation, branch, candidate_ids, seed_id=seed_id, link_visible=link_visible,
+        )
+        hop_counts = [len(layer) for layer in layers]
+        hop_by_id = {rid: hop for hop, layer in enumerate(layers) for rid in layer}
+        coverage = _evaluate_shepherd_coverage(observation, branch, cohort, initial_formation=True)
+        max_depth = max(depths[rid] for rid in cohort)
+        previous_depth = state.get("initial_max_recruitment_depth")
+        state["initial_max_recruitment_depth"] = max_depth if previous_depth is None else max(previous_depth, max_depth)
+        role_debug(
+            debug_key,
+            "[InitialShepherdInitialRecruitment] "
+            f"branch_id={branch_id} seed_id={seed_id} candidate_count={len(candidate_ids)} "
+            f"hop_counts={hop_counts} max_hop={max(hop_by_id.values())} "
+            f"{_shepherd_gap_details(coverage)} cohort_covered={coverage.covered}",
+        )
+        if coverage.covered:
+            freeze_reason = "COVERAGE_COMPLETE"
+        elif len(layers) > 3 and layers[3]:
+            freeze_reason = "HOP3_FORMED_COVERAGE_INCOMPLETE"
+        else:
+            return cohort
+
+        _freeze_initial_shepherd_cohort(cohort, robots_by_id, branch_id)
+        frozen_at = environment.simulation_time
+        state["initial_seed_cohort_ids"] = cohort
+        state["initial_seed_hop_by_id"] = hop_by_id
+        state["initial_seed_hop_counts"] = hop_counts
+        state["initial_cohort_frozen_at"] = frozen_at
+        state["progressive_shepherd_ids"] = set()
+        state["progressive_shepherd_hop_by_id"] = {}
+        print(
+            "[InitialShepherdSeedCohortFrozen] "
+            f"branch_id={branch_id} seed_id={seed_id} freeze_reason={freeze_reason} "
+            f"hop_counts={hop_counts} initial_cohort_count={len(cohort)} frozen_at={frozen_at:.6f} "
+            f"{_shepherd_gap_details(coverage)}"
+        )
+        if coverage.covered:
+            _complete_progressive_initial_shepherd_formation(branch_id, state, cohort, layers, coverage)
+        else:
+            state["initial_formation_phase"] = "PROGRESSIVE_RECRUITMENT"
+        return set()
+
+    _recruit_progressive_initial_shepherds(
+        observation, robots_by_id, branch, state, local_positions, depths,
+        eligible_ids, link_visible, debug_key,
+    )
+    return set()
+
+
+def _recruit_progressive_initial_shepherds(
+    observation, robots_by_id, branch, state, local_positions, candidate_depths,
+    eligible_ids, link_visible, debug_key,
+):
+    branch_id = branch["id"]
+    seed_id = state["initial_seed_id"]
+    additional_ids = state["progressive_shepherd_ids"]
+    cohort = state["initial_seed_cohort_ids"] | additional_ids
+    invalid_ids = {
+        rid for rid in cohort
+        if rid not in eligible_ids or robots_by_id[rid].role != "SHEPHERD"
+        or not getattr(robots_by_id[rid], "role_frozen", False)
+        or getattr(robots_by_id[rid], "role_branch", None) != branch_id
+    }
+    if invalid_ids:
+        role_debug(
+            debug_key,
+            f"[InitialShepherdRecruitmentDeferred] branch_id={branch_id} seed_id={seed_id} "
+            f"reason=FROZEN_COHORT_MEMBER_UNAVAILABLE ids={sorted(invalid_ids)}",
+        )
+        return
+
+    width = (branch["entrance_b"] - branch["entrance_a"]).length()
+    tangent = branch["entrance_tangent"].normalize()
+    midpoint = branch["entrance_midpoint"]
+    coverage = _evaluate_shepherd_coverage(observation, branch, cohort, initial_formation=True)
+    max_hops = min(INITIAL_SHEPHERD_HOPS, 3)
+    while True:
+        connected, layers = collect_initial_shepherd_hop_region(
+            observation, branch, cohort, seed_id=seed_id, link_visible=link_visible,
+        )
+        if connected != cohort:
+            role_debug(
+                debug_key,
+                f"[InitialShepherdRecruitmentDeferred] branch_id={branch_id} seed_id={seed_id} "
+                f"reason=FROZEN_COHORT_NOT_CONNECTED ids={sorted(cohort - connected)}",
+            )
+            return
+        if coverage.covered:
+            _complete_progressive_initial_shepherd_formation(branch_id, state, cohort, layers, coverage)
+            return
+
+        best_id = None
+        best_hop = None
+        best_improvement = 0.0
+        has_hop_candidate = False
+        for rid in sorted(candidate_depths.keys() - cohort):
+            position = local_positions[rid]
+            neighbor_hop = next((
+                hop for hop, layer in enumerate(layers[:max_hops])
+                if any(_initial_shepherd_link(
+                    neighbor, rid, local_positions[neighbor], position, link_visible,
+                ) for neighbor in layer)
+            ), None)
+            if neighbor_hop is None:
+                continue
+            has_hop_candidate = True
+            left, right = _shepherd_coverage_interval((position - midpoint).dot(tangent), width)
+            # Count only the part of each unmet gap that this robot would cover.
+            improvement = sum(max(0.0, min(right, end) - max(left, start)) for start, end in coverage.unmet_gaps)
+            if improvement > best_improvement:
+                best_id, best_hop, best_improvement = rid, neighbor_hop + 1, improvement
+
+        if best_id is None:
+            reason = "NO_COVERAGE_IMPROVEMENT" if has_hop_candidate else "NO_ELIGIBLE_HOP_LINK"
+            role_debug(
+                debug_key,
+                f"[InitialShepherdRecruitmentDeferred] branch_id={branch_id} seed_id={seed_id} "
+                f"reason={reason} coverage_failure={coverage.failure_reason}",
+            )
+            return
+
+        _freeze_initial_shepherd_cohort({best_id}, robots_by_id, branch_id)
+        additional_ids.add(best_id)
+        state["progressive_shepherd_hop_by_id"][best_id] = best_hop
+        state["initial_max_recruitment_depth"] = max(
+            state["initial_max_recruitment_depth"], candidate_depths[best_id],
+        )
+        cohort.add(best_id)
+        previous_coverage = coverage
+        coverage = _evaluate_shepherd_coverage(observation, branch, cohort, initial_formation=True)
+        print(
+            "[InitialShepherdProgressiveRecruitment] "
+            f"branch_id={branch_id} seed_id={seed_id} added_robot_id={best_id} added_robot_hop={best_hop} "
+            f"additional_cohort_count={len(additional_ids)} total_cohort_count={len(cohort)} "
+            f"coverage_before=({_shepherd_gap_details(previous_coverage)}) "
+            f"coverage_after=({_shepherd_gap_details(coverage)})"
+        )
 
 
 
@@ -384,7 +668,7 @@ def shepherd_hop_layer_is_fully_covered(
 #
 # 3. shepherd_hop_layer_is_fully_covered()
 #    → 현재 구현에서는 개별 Hop 하나가 아니라 hop_region_ids 전체를 입력받음
-#    → 전체 multi-hop cohort의 lateral coverage를 계산하여 Branch 입구의 최대 빈틈(max_gap)을 검사
+#    → 전체 multi-hop cohort의 lateral coverage를 계산하여 양 끝과 내부 빈틈을 검사
 #    → 입구가 충분히 막혔으면 cohort_covered=True
 #
 # 4. 아직 입구가 막히지 않은 경우
@@ -420,7 +704,8 @@ def shepherd_hop_layer_is_fully_covered(
 # 실제 조건에 포함되지 않는다. 앞서 봉쇄한 Branch 로봇은 SHEPHERD로 바뀌므로
 # 다음 Branch의 NORMAL 후보에서 제외된다. 중앙에서 집단 전체를 선정한다.
 # 초기 형성과 재폐쇄 모두 Hop 확장 후 전체 모집 집합의 Coverage를 검사한다.
-# Branch READY의 Coverage 기준은 투영 최대 gap<=직경이다. 미충족이면 역할을 바꾸지 않고
+# 최초 형성에서는 벽면 빈틈과 내부 빈틈을 별도로 판정한다. 재폐쇄는 기존 직경 기준을 쓴다.
+# 미충족이면 역할을 바꾸지 않고
 # 다음 호출에서 재평가한다. 충족 시 cohort 전체를 SHEPHERD로 바꿔 현재 world
 # 위치에 고정하고 initial_sealed=True; 전체 Branch가 sealed일 때만 True 반환.
 # 고정 전 NORMAL 이동은 Main Loop의 SPH 적분과 벽 검사에 의존하며 이 함수는
@@ -434,6 +719,8 @@ def form_initial_junction_shepherd_boundaries(
     *,
     required_cohort: set[int] | None = None,
     reclosure: bool = False,
+    recovery_owned_ids: Collection[int] = (),
+    line_of_sight: Callable[[environment.Robot, environment.Robot], bool] | None = None,
 ) -> bool:
 
     # 각 로봇의 Anchor-relative local 위치를 ID별로 저장
@@ -441,6 +728,39 @@ def form_initial_junction_shepherd_boundaries(
         robot_id: local_position
         for robot_id, local_position in zip(observation.robot_ids, observation.relative_positions)
     }
+
+    progressive_branches = set()
+    if ENABLE_PROGRESSIVE_INITIAL_SHEPHERD_FORMATION and required_cohort is None and not reclosure:
+        progressive_branches = {
+            branch["id"] for branch in branches
+            if not (state := branch_states[branch["id"]])["initial_sealed"]
+            and not state.get("opened") and state.get("marker_id") is None
+            and state.get("initial_formation_phase") != "FORMATION_COMPLETE"
+        }
+    seed_ids = {
+        branch_states[branch_id].get("initial_seed_id") for branch_id in progressive_branches
+    } - {None}
+    reserved_ids: set[int] = set()
+    observed_positions = {}
+    eligible_ids: set[int] = set()
+    if progressive_branches:
+        observed_positions = {
+            rid: position for rid, position in local_position_by_id.items()
+            if _valid_local_position(position)
+        }
+        eligible_ids = {
+            rid for rid in observed_positions if rid != observation.lidar_robot_id
+            and rid not in recovery_owned_ids and (robot := robots_by_id.get(rid)) is not None
+            and not getattr(robot, "dmlst_active", False)
+            and getattr(robot, "global_recovery_session_id", None) is None
+        }
+
+    @cache
+    def visible_pair(first_id: int, second_id: int) -> bool:
+        return line_of_sight is None or line_of_sight(robots_by_id[first_id], robots_by_id[second_id])
+
+    def link_visible(first_id: int, second_id: int) -> bool:
+        return visible_pair(min(first_id, second_id), max(first_id, second_id))
 
     # 각 Branch의 Initial Shepherd boundary를 독립적으로 형성
     for branch in branches:
@@ -457,6 +777,24 @@ def form_initial_junction_shepherd_boundaries(
                 "[InitialShepherdFormationStarted] "
                 f"branch={branch_id} started_at={environment.simulation_time:.6f}"
             )
+
+        if branch_id in progressive_branches:
+            # Fixed seeds keep their Branch reservation across observation rounds.
+            # The rest of each moving cohort is rebuilt and reserved for this round only.
+            other_seeds = seed_ids - {state.get("initial_seed_id")}
+            candidate_ids = {
+                rid for rid in eligible_ids - other_seeds - reserved_ids
+                if (robot := robots_by_id[rid]).role == "NORMAL" and not getattr(robot, "role_frozen", False)
+                and getattr(robot, "role_branch", None) in (None, branch_id)
+                and robot_is_at_branch_entrance(observed_positions[rid], branch)
+            }
+            reserved_ids.update(_advance_progressive_initial_shepherd_formation(
+                observation, robots_by_id, branch, state, observed_positions, candidate_ids,
+                eligible_ids, link_visible if line_of_sight is not None else None,
+            ))
+            if state.get("initial_seed_id") is not None:
+                seed_ids.add(state["initial_seed_id"])
+            continue
 
         # =================================================
         # 1. Branch entrance에 진입한 NORMAL 후보 수집
@@ -505,18 +843,26 @@ def form_initial_junction_shepherd_boundaries(
         # 통신상 연결만으로는 입구 봉쇄를 보장할 수 없으므로,
         # 전체 cohort의 lateral coverage를 이용해 Branch 입구의 최대 빈틈(max_gap)을 검사한다.
         # =================================================
-        cohort_covered, max_gap = shepherd_hop_layer_is_fully_covered(
-            observation, branch, hop_region_ids
+        # The legacy reclosure can also revisit the initial formation call
+        # site. Keep the uniform tolerance for an opened or marked Branch.
+        initial_formation = not reclosure and not state.get("opened") and state.get("marker_id") is None
+        coverage = _evaluate_shepherd_coverage(
+            observation, branch, hop_region_ids, initial_formation=initial_formation,
         )
-        sealed = cohort_covered and (required_cohort is None or hop_region_ids == required_cohort)
+        cohort_matches = required_cohort is None or hop_region_ids == required_cohort
+        sealed = coverage.covered and cohort_matches
+        gap_details = _shepherd_gap_details(coverage)
 
         role_debug(
             f"initial-shepherd-{branch_id}",
             (
                 "[InitialShepherdCoverage] "
-                f"branch={branch_id} candidate_count={len(candidate_ids)} "
+                f"branch_id={branch_id} candidate_count={len(candidate_ids)} "
                 f"hop_counts={hop_counts} cohort_count={len(hop_region_ids)} "
-                f"cohort_covered={cohort_covered} max_gap={max_gap:.3f} sealed={sealed}"
+                f"{gap_details} "
+                f"left_edge_covered={coverage.left_edge_covered} right_edge_covered={coverage.right_edge_covered} "
+                f"internal_covered={coverage.internal_covered} cohort_covered={coverage.covered} "
+                f"coverage_failure={coverage.failure_reason} required_cohort_matched={cohort_matches} sealed={sealed}"
             ),
         )
 
@@ -532,22 +878,7 @@ def form_initial_junction_shepherd_boundaries(
         # =================================================
         frozen_ids = set(hop_region_ids)
 
-        # NORMAL → SHEPHERD 역할 변경
-        for robot_id in frozen_ids:
-            robot = robots_by_id[robot_id]
-
-            if robot.role != "NORMAL":
-                raise RuntimeError(
-                    "Initial Shepherd cohort contains "
-                    f"non-NORMAL robot: id={robot_id} role={robot.role}"
-                )
-
-            assign_initial_shepherd_role(robot, branch_id)
-
-        # 확정된 Initial Shepherd들을 현재 위치에 고정
-        for robot_id in frozen_ids:
-            robot = robots_by_id[robot_id]
-            freeze_role_robot(robot, "SHEPHERD", branch_id)
+        _freeze_initial_shepherd_cohort(frozen_ids, robots_by_id, branch_id)
 
         # 해당 Branch의 Initial Shepherd ID와 봉쇄 완료 상태 저장
         state["initial_shepherd_ids"] = set(frozen_ids)
@@ -557,7 +888,7 @@ def form_initial_junction_shepherd_boundaries(
         print(
             "[InitialShepherdBoundaryLocked] "
             f"branch={branch_id} count={len(frozen_ids)} "
-            f"hop_counts={hop_counts} max_gap={max_gap:.3f} "
+            f"hop_counts={hop_counts} {gap_details} "
             f"ids={sorted(frozen_ids)}"
         )
 
@@ -577,6 +908,7 @@ def form_initial_junction_shepherd_boundaries(
                 f"seed_id={seed_id} seed_depth={depths[seed_id]:.3f} "
                 f"shepherd_min_depth={min(depths.values()):.3f} "
                 f"shepherd_max_depth={max(depths.values()):.3f} "
+                f"{gap_details} "
                 f"started_at={started_at:.6f} completed_at={completed_at:.6f}"
             )
 

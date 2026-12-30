@@ -24,6 +24,7 @@ class ParentObservation:
     generation: int
     link_valid: bool
     revision: int | None = None
+    allow_overlap: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ def compute_reconnection_target(*, visible_direction, remembered_direction, corr
 
 def limit_parent_approach(velocity, parent, robot_radius, dt):
     """Cap only inward motion. Tangential and separating motion remain available."""
+    if getattr(parent, 'allow_overlap', False):
+        return velocity
     px, py = parent.relative_position_local
     distance = math.hypot(px, py)
     if distance <= 1e-12:
@@ -140,6 +143,9 @@ def compute_parent_following(snapshot: BFSTreeSnapshot | ConstraintTreeSnapshot,
         return stop('PARENT_OBSERVATION_INVALID', parent)
     if distance <= 1.0e-12:
         return stop('ZERO_PARENT_DIRECTION', parent)
+    if observation.allow_overlap:
+        return ParentFollowingCommand((recovery_speed * x / distance, recovery_speed * y / distance),
+                                      parent, 'FOLLOW_PARENT')
     clearance = distance - robot_radius - observation.parent_radius
     if clearance <= 0:
         return stop('PARENT_STOP_DISTANCE', parent)

@@ -9,7 +9,8 @@ from .centralized_bfs_recovery import (
     validate_constraint_tree_snapshot,
 )
 from .recovery_target_evidence import classify_recovery_target
-from .recovery_boundary import boundary_tree_exit_allowed
+from .recovery_boundary import activate_static_boundary, boundary_tree_exit_allowed
+from .robot_fsm import RecoveryNavigationPhase
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class BFSMotionEligibility:
 
 def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, snapshot,
                                  *, link_valid, leaf_only=False, filter_context=None,
-                                 snapshot_validator=None):
+                                 snapshot_validator=None, moving_root=False):
     """Validate the published tree and common recovery motion restrictions.
 
     ``link_valid`` must be a fresh direct connectivity observation; none of
@@ -35,15 +36,17 @@ def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, 
             or (graph_input.recovery_session_id, graph_input.branch_id, graph_input.root_id)
             != (context.session_id, context.branch_id, context.root_id)
             or root is None or root.robot_id != context.root_id
-            or getattr(root, 'role', None) != 'MARKER'
-            or getattr(root, 'role_branch', None) != context.branch_id
-            or context.anchor_id == context.root_id):
+            or (moving_root and context.anchor_id != context.root_id)
+            or (not moving_root and (getattr(root, 'role', None) != 'MARKER'
+                                    or getattr(root, 'role_branch', None) != context.branch_id
+                                    or context.anchor_id == context.root_id))):
         return stop('INVALID_CONTEXT_OR_ROOT')
     try:
         if snapshot_validator is not None:
             snapshot_validator(graph_input, snapshot)
         elif isinstance(snapshot, ConstraintTreeSnapshot):
-            validate_constraint_tree_snapshot(graph_input, snapshot, anchor_id=context.anchor_id)
+            validate_constraint_tree_snapshot(
+                graph_input, snapshot, anchor_id=None if moving_root else context.anchor_id)
         else:
             validate_bfs_snapshot(graph_input, snapshot)
     except (TypeError, ValueError, KeyError):
@@ -55,19 +58,23 @@ def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, 
                     and getattr(robot, 'recovery_marking_session_id', None) == context.session_id)
     filter_eligible = ('FILTER' in classify_recovery_target(
         robot, context, filter_context).basis) if filter_context is not None else False
+    in_session = (getattr(robot, 'global_recovery_session_id', None) == context.session_id
+                  if moving_root else
+                  getattr(robot, 'recovery_target_member', False)
+                  and getattr(robot, 'recovery_target_session_id', None) == context.session_id
+                  and (rmm_received or filter_eligible))
     if (rid == context.anchor_id or rid not in target_ids
             or rid not in graph_input.recovery_target_ids
-            or not getattr(robot, 'recovery_target_member', False)
-            or getattr(robot, 'recovery_target_session_id', None) != context.session_id
-            or not (rmm_received or filter_eligible)
+            or not in_session
             or getattr(robot, 'role', None) not in ('NORMAL', 'SHEPHERD')
             or getattr(robot, 'role_frozen', False)):
         return stop('NOT_CURRENT_TARGET')
-    if (getattr(robot, 'recovery_boundary_hold', False)
+    if (getattr(robot, 'recovery_boundary_static_hold', False)
+            or getattr(robot, 'recovery_boundary_hold', False)
             or getattr(robot, 'recovery_initial_shepherd_hold', False)
             or getattr(robot, 'recovery_filter_formation_hold', False)
-            or getattr(robot, 'dmlst_recovery_complete', False)
-            or getattr(robot, 'recovery_junction_return_complete', False)):
+            or (not moving_root and (getattr(robot, 'dmlst_recovery_complete', False)
+                                    or getattr(robot, 'recovery_junction_return_complete', False)))):
         return stop('COMMON_RECOVERY_HOLD')
     state = snapshot.node_state_by_id.get(rid)
     if (state not in (BFSNodeState.LEAF, BFSNodeState.INTERNAL)
@@ -85,28 +92,42 @@ def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, 
 class CentralizedBFSRuntime:
     """One ACK-authorized, frozen-target recovery session, independent of DMLST."""
 
-    def __init__(self, context, target_ids, *, start_acknowledged, use_constraint_tree=False):
+    def __init__(self, context, target_ids, *, start_acknowledged, use_constraint_tree=False, moving_root=False):
         if start_acknowledged is not True:
             raise ValueError('Recovery Start ACK is required')
         if (type(context.session_id) is not int or context.session_id < 0
                 or not isinstance(context.branch_id, str) or not context.branch_id
                 or type(context.root_id) is not int or type(context.anchor_id) is not int
-                or context.root_id == context.anchor_id):
+                or (context.root_id == context.anchor_id) != moving_root
+                or (moving_root and not use_constraint_tree)):
             raise ValueError('invalid recovery session or branch')
         self.context = context
+        self.moving_root = moving_root
         self.target_ids = frozenset(target_ids)
         if not self.target_ids or context.root_id in self.target_ids or context.anchor_id in self.target_ids:
             raise ValueError('invalid finalized target set')
         self.active_ids = set(self.target_ids)
+        self.stationary_ids = set()
+        self.deferred_ids = frozenset()
+        self.route_bearings = {}
         self.boundary_ids = set()
+        self.boundary_history_ids = set()
+        self.initial_boundary_ids = frozenset()
+        self.initial_boundary_created_at = None
+        self.static_boundary_ids = frozenset()
+        self.junction_guidance_relays = {}
         self.exited_ids = set()
-        self.tree = (DynamicConstraintTree(anchor_id=context.anchor_id)
+        self.tree = (DynamicConstraintTree(anchor_id=self.excluded_anchor_id)
                      if use_constraint_tree else DynamicBFSTree())
         self.generation = 0
         self.graph_input = None
         self.update_count = 0
         self.parent_switches = 0
         self.role_switches = 0
+
+    @property
+    def excluded_anchor_id(self):
+        return None if self.moving_root else self.context.anchor_id
 
     @property
     def uses_constraint_tree(self):
@@ -127,33 +148,46 @@ class CentralizedBFSRuntime:
         if not self.uses_constraint_tree or current is None:
             raise ValueError('a live Constraint Tree is required')
         candidate = build_constraint_tree(
-            self.graph_input, parent_by_id, anchor_id=self.context.anchor_id,
+            self.graph_input, parent_by_id, anchor_id=self.excluded_anchor_id,
             generation=current.generation, revision=current.revision + 1,
         )
         return ConstraintReparentCandidate(current, candidate)
 
     def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight):
         ctx = self.context
-        if (root is None or root.robot_id != ctx.root_id or root.role != 'MARKER'
-                or getattr(root, 'role_branch', None) != ctx.branch_id
+        if (root is None or root.robot_id != ctx.root_id
+                or (not self.moving_root and (root.role != 'MARKER'
+                                             or getattr(root, 'role_branch', None) != ctx.branch_id))
                 or anchor_id != ctx.anchor_id):
             raise ValueError('invalid recovery root or anchor')
         index = {robot.robot_id: robot for robot in robots}
         if len(index) != len(robots) or not self.target_ids <= index.keys():
             raise ValueError('missing or duplicated recovery target')
-        for rid in self.target_ids:
+        # Exited, arrived targets remain in the frozen ledger. Their live
+        # Robot state can now belong to another Branch.
+        for rid in self.active_ids | self.junction_approach_ids:
             robot = index[rid]
-            if (not getattr(robot, 'recovery_target_member', False)
-                    or getattr(robot, 'recovery_target_session_id', None) != ctx.session_id):
+            owned = (getattr(robot, 'global_recovery_session_id', None) == ctx.session_id
+                     if self.moving_root else
+                     getattr(robot, 'recovery_target_member', False)
+                     and getattr(robot, 'recovery_target_session_id', None) == ctx.session_id)
+            if not owned:
                 raise ValueError('target membership changed')
+        return self.refresh_measured_graph(robots, comm_range=comm_range, line_of_sight=line_of_sight)
+
+    def refresh_measured_graph(self, robots, *, comm_range, line_of_sight):
+        """Refresh the measured graph, including a staged Global ownership transfer."""
+        ctx = self.context
         graph = build_connectivity_graph(
             robots, root_id=ctx.root_id, recovery_target_ids=self.active_ids,
-            anchor_id=anchor_id, comm_range=comm_range, line_of_sight=line_of_sight)
+            anchor_id=self.excluded_anchor_id, comm_range=comm_range, line_of_sight=line_of_sight)
         data = BFSRecoveryInput(ctx.session_id, ctx.branch_id, ctx.root_id, self.active_ids, graph)
         before = self.tree.snapshot
         if self.uses_constraint_tree:
             prior_links = getattr(self, 'detached_links', ())
-            candidate = self.tree.update_graph(data, generation=self.generation + 1, detached_links=prior_links)
+            candidate = self.tree.update_graph(
+                data, generation=self.generation + 1, detached_links=prior_links,
+                allow_target_additions=self.moving_root)
         else:
             candidate = self.tree.update_graph(data, generation=self.generation + 1)
         if before is not None:
@@ -209,13 +243,54 @@ class CentralizedBFSRuntime:
                 return bearing
         return None
 
+    @property
+    def initial_boundary_created(self):
+        return self.initial_boundary_created_at is not None
+
+    @property
+    def static_boundary_hold_active(self):
+        return bool(self.static_boundary_ids)
+
+    def commit_initial_boundary(self, candidates, robots_by_id, context, *, current_time):
+        """Freeze the first nonempty candidate set without changing its Tree links."""
+        if self.initial_boundary_created or not candidates:
+            return
+        if ((context.recovery_session_id, context.branch_id, context.root_marker_id,
+             context.exploration_session_id, context.anchor_id)
+                != (self.context.session_id, self.context.branch_id, self.context.root_id,
+                    self.context.exploration_session_id, self.context.anchor_id)
+                or not candidates.keys() <= self.active_ids | self.junction_approach_ids):
+            raise ValueError("Static Boundary candidates must belong to the active Recovery session")
+        self.initial_boundary_ids = self.static_boundary_ids = frozenset(candidates)
+        self.initial_boundary_created_at = current_time
+        for rid, direction in candidates.items():
+            activate_static_boundary(robots_by_id[rid], context, direction)
+
+    def release_static_boundaries_for_global_recovery(self, robots_by_id):
+        """Global Recovery entry point. Ordinary Branch completion keeps the hold."""
+        for rid in self.static_boundary_ids:
+            robot = robots_by_id[rid]
+            robot.recovery_boundary_static_hold = False
+            robot.recovery_boundary_active = robot.recovery_boundary_detected = False
+            robot.recovery_boundary_session_id = robot.recovery_boundary_branch_id = None
+            robot.recovery_static_boundary_guidance = None
+            robot.recovery_boundary_direction_valid = False
+            robot.recovery_boundary_direction_local = None
+            robot.recovery_boundary_reason = 'GLOBAL_RECOVERY_STARTED'
+            approaching = rid in self.junction_approach_ids
+            robot.recovery_boundary_navigation_active = approaching
+            robot.recovery_navigation_phase = (
+                RecoveryNavigationPhase.JUNCTION_APPROACH if approaching else RecoveryNavigationPhase.INACTIVE)
+        self.static_boundary_ids = frozenset()
+
     def enter_boundary(self, robot_id):
-        """Switch navigation while keeping the robot and its radio links in the Tree."""
+        """Start Junction navigation while keeping the existing radio links."""
         snapshot = self.tree.snapshot
-        if (snapshot is None or robot_id not in self.active_ids
+        if (snapshot is None or robot_id in self.static_boundary_ids or robot_id not in self.active_ids
                 or robot_id not in snapshot.connected_ids):
             return False
         self.boundary_ids.add(robot_id)
+        self.boundary_history_ids.add(robot_id)
         return True
 
     @property
@@ -242,6 +317,32 @@ class CentralizedBFSRuntime:
         return (self.matches_completion_ledger(ledger) and self.tree_exit_complete
                 and ledger.completion_verified(participant_scope_verified=participant_scope_verified))
 
+    def ordinary_recovery_complete(self, ledger):
+        """All non-Boundary targets have arrived and safely exited the Tree."""
+        return (self.matches_completion_ledger(ledger)
+                and (self.target_ids - self.static_boundary_ids) <= ledger.arrived_ids
+                and (self.active_ids | self.junction_approach_ids) <= self.static_boundary_ids)
+
+    def static_passage(self, robots_by_id):
+        """Identify moving targets and held endpoints still owned by this Tree runtime."""
+        endpoints = frozenset(
+            rid for rid in self.static_boundary_ids
+            if robots_by_id[rid].recovery_boundary_static_hold
+            and robots_by_id[rid].recovery_boundary_session_id == self.context.session_id
+            and robots_by_id[rid].recovery_boundary_branch_id == self.context.branch_id)
+        if not endpoints:
+            return {}
+        return {
+            rid: endpoints for rid in (self.active_ids | self.junction_approach_ids) - endpoints
+            if robots_by_id[rid].recovery_target_member
+            and robots_by_id[rid].recovery_target_session_id == self.context.session_id
+            and not (robots_by_id[rid].recovery_initial_shepherd_hold
+                     or robots_by_id[rid].recovery_filter_formation_hold
+                     or robots_by_id[rid].recovery_boundary_hold
+                     or robots_by_id[rid].recovery_junction_return_complete
+                     or getattr(robots_by_id[rid], 'role_frozen', False))
+        }
+
     def release_boundary(self, robot):
         """Release a connected navigator once the caller has fresh exit guidance."""
         rid = robot.robot_id
@@ -254,7 +355,9 @@ class CentralizedBFSRuntime:
 
     def exit_arrived(self, robot):
         """Commit a Tree without this arrived relay only if reachability is preserved."""
-        if (not getattr(robot, 'recovery_junction_return_complete', False)
+        if (self.moving_root or getattr(robot, 'recovery_initial_shepherd_hold', False)
+                or getattr(robot, 'role_frozen', False)
+                or not getattr(robot, 'recovery_junction_return_complete', False)
                 or not getattr(robot, 'recovery_target_member', False)
                 or getattr(robot, 'recovery_target_session_id', None) != self.context.session_id
                 or not boundary_tree_exit_allowed(robot, self.context, junction_arrived=True)):

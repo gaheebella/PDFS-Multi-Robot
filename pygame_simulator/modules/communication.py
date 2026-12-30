@@ -366,6 +366,8 @@ def relay_broadcast_round(
     comm_range,
     current_time,
     timeout,
+    *,
+    link_allowed=None,
 ):
     """Relay the Anchor's common task message only."""
 
@@ -396,6 +398,8 @@ def relay_broadcast_round(
                 continue
             if (sender.position - receiver.position).length() > comm_range:
                 continue
+            if link_allowed is not None and not link_allowed(sender, receiver):
+                continue
             if is_new_message(message, newest_message):
                 newest_message = message
 
@@ -420,6 +424,8 @@ def relay_neighbor_broadcast_round(
     timeout,
     session_id=None,
     sequence=None,
+    *,
+    link_allowed=None,
 ):
     """Deliver local broadcasts by range, separately from the Anchor relay.
 
@@ -452,7 +458,8 @@ def relay_neighbor_broadcast_round(
                 sequence,
             ):
                 continue
-            if (sender.position - receiver.position).length() <= comm_range:
+            if ((sender.position - receiver.position).length() <= comm_range
+                    and (link_allowed is None or link_allowed(sender, receiver))):
                 received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
 
@@ -1122,6 +1129,8 @@ class RecoveryMessageType(IntEnum):
     FILTER_CONTROL_RELAY = 15
     FILTER_STATUS_RELAY = 16
     JUNCTION_WITNESS = 17
+    JUNCTION_GUIDANCE = 18
+    BOUNDARY_ACTIVATED = 19
 
 
 # RECOVERY_STATE uses the existing filter_hop slot. None is an unknown
@@ -1304,6 +1313,20 @@ def _validate_recovery_broadcast_message(message):
                 or message.sender_id in (message.anchor_id, message.marker_id)
                 or message.junction_arrival_radius <= 0):
             raise ValueError('invalid stationary Junction witness')
+    elif message.message_type is RecoveryMessageType.JUNCTION_GUIDANCE:
+        if (message.origin_sender_id in (None, message.sender_id, message.anchor_id, message.marker_id)
+                or message.sender_id in (message.anchor_id, message.marker_id)
+                or not message.target_member or message.boundary_active or message.boundary_ready
+                or message.boundary_predecessor_id is not None or message.boundary_bearing_deg is None
+                or message.recovery_hop is None or message.recovery_hop < 1):
+            raise ValueError('invalid Junction guidance relay')
+    elif message.message_type is RecoveryMessageType.BOUNDARY_ACTIVATED:
+        if (message.origin_sender_id in (None, message.anchor_id, message.marker_id)
+                or message.sender_id == message.anchor_id
+                or not message.target_member or not message.boundary_active or message.boundary_ready
+                or message.boundary_predecessor_id is not None or message.boundary_bearing_deg is not None
+                or message.boundary_evidence_at != 0.0):
+            raise ValueError('invalid Static Boundary activation report')
     elif message.origin_sender_id is not None:
         raise ValueError('unexpected Recovery message origin sender')
     if message.message_type is RecoveryMessageType.RECOVERY_STATE:
@@ -1322,13 +1345,14 @@ def _validate_recovery_broadcast_message(message):
             or message.sender_id in (message.anchor_id, message.marker_id)):
         raise ValueError('invalid Outside NORMAL evidence')
     if message.boundary_ready or message.boundary_bearing_deg is not None or message.boundary_predecessor_id is not None:
-        if (message.message_type is not RecoveryMessageType.BOUNDARY_STATE
+        if (message.message_type not in (RecoveryMessageType.BOUNDARY_STATE, RecoveryMessageType.JUNCTION_GUIDANCE)
                 or not message.target_member or message.sender_id in (message.anchor_id, message.marker_id)):
             raise ValueError('invalid Boundary State sender')
     if message.boundary_ready and message.boundary_active:
         raise ValueError('active Boundary cannot request a role')
     if message.boundary_bearing_deg is not None:
-        if (not message.boundary_active or not _finite_number(message.boundary_bearing_deg)
+        if ((not message.boundary_active and message.message_type is not RecoveryMessageType.JUNCTION_GUIDANCE)
+                or not _finite_number(message.boundary_bearing_deg)
                 or not -180.0 <= message.boundary_bearing_deg <= 180.0
                 or not _finite_number(message.boundary_evidence_at)
                 or not 0.0 <= message.boundary_evidence_at <= message.timestamp):
@@ -1453,7 +1477,8 @@ def is_new_recovery_broadcast_message(incoming_message, previous_message):
                 incoming_message.formation_attempt_id,
                 (incoming_message.origin_sender_id
                  if incoming_message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
-                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)) != (
+                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY,
+                     RecoveryMessageType.JUNCTION_GUIDANCE) else None)) != (
                 previous_message.sender_id, previous_message.message_type,
                 previous_message.anchor_id, previous_message.marker_id,
                 previous_message.branch_id, previous_message.filter_epoch,
@@ -1462,7 +1487,8 @@ def is_new_recovery_broadcast_message(incoming_message, previous_message):
                 previous_message.formation_attempt_id,
                 (previous_message.origin_sender_id
                  if previous_message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
-                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)):
+                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY,
+                     RecoveryMessageType.JUNCTION_GUIDANCE) else None)):
             return False
         return incoming_message.sequence > previous_message.sequence
     except (ValueError, TypeError, OverflowError):
@@ -1515,7 +1541,8 @@ def relay_recovery_broadcast_round(
             key = (message.sender_id, message.message_type,
                    message.origin_sender_id
                    if message.message_type in (RecoveryMessageType.RECOVERY_STATUS,
-                       RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY) else None)
+                       RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY,
+                       RecoveryMessageType.JUNCTION_GUIDANCE) else None)
             if message.message_type in (RecoveryMessageType.FILTER_FORMATION,
                     RecoveryMessageType.FILTER_FORMATION_CONTROL,
                     RecoveryMessageType.FILTER_CONTROL_RELAY, RecoveryMessageType.FILTER_STATUS_RELAY):

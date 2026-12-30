@@ -388,8 +388,8 @@ def _constraint_tree_relations(data, parents, hops):
 def build_constraint_tree(data: BFSRecoveryInput, parent_by_id, *, anchor_id, generation=None, revision=0):
     """Rebuild a spanning tree from one parent entry per scoped participant.
 
-    The root in data must be the current Branch Marker. Use None for the
-    Marker and for targets outside its communication component.
+    The root in data is the Branch Marker or the Global Anchor. Use a None
+    parent for the root and for targets outside its communication component.
     """
     if not isinstance(data, BFSRecoveryInput):
         raise TypeError("data must be BFSRecoveryInput")
@@ -471,7 +471,7 @@ def _repair_constraint_parents(data, previous, *, detached_links=()):
     parents = dict.fromkeys(nodes)
     children = {node: set() for node in nodes}
     for node in nodes - {data.root_id}:
-        parent = previous.parent_by_id[node]
+        parent = previous.parent_by_id.get(node)
         if parent in graph[node]:
             parents[node] = parent
             children[parent].add(node)
@@ -534,7 +534,8 @@ def _repair_constraint_parents(data, previous, *, detached_links=()):
     return parents
 
 
-def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id, generation, detached_links=()):
+def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id, generation,
+                             detached_links=(), allow_target_additions=False):
     """Initialize from BFS or repair the last validated tree on a newer graph."""
     if not isinstance(data, BFSRecoveryInput):
         raise TypeError("data must be BFSRecoveryInput")
@@ -545,8 +546,11 @@ def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id
     else:
         if not isinstance(previous, ConstraintTreeSnapshot):
             raise TypeError("previous must be a ConstraintTreeSnapshot")
-        if (previous.root_id, previous.recovery_session_id, previous.branch_id, previous.participant_ids) != (
-                data.root_id, data.recovery_session_id, data.branch_id, data.participant_ids):
+        same_scope = (previous.root_id, previous.recovery_session_id, previous.branch_id) == (
+            data.root_id, data.recovery_session_id, data.branch_id)
+        same_members = previous.participant_ids == data.participant_ids
+        valid_expansion = allow_target_additions and previous.participant_ids <= data.participant_ids
+        if not same_scope or not (same_members or valid_expansion):
             raise ValueError("recovery context or target scope changed")
         if previous.generation is None or generation <= previous.generation:
             raise ValueError("generation must increase")
@@ -572,9 +576,10 @@ class DynamicConstraintTree:
     def graph_input(self):
         return self._data
 
-    def update_graph(self, data, *, generation, detached_links=()):
+    def update_graph(self, data, *, generation, detached_links=(), allow_target_additions=False):
         snapshot = maintain_constraint_tree(
             data, self.snapshot, anchor_id=self._anchor_id, generation=generation, detached_links=detached_links,
+            allow_target_additions=allow_target_additions,
         )
         self._data, self._snapshot = data, snapshot
         return snapshot

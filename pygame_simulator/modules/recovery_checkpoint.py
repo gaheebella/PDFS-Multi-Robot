@@ -9,14 +9,21 @@ import pickle
 import tempfile
 from collections import deque
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 DEFAULT_CHECKPOINT = Path("recovery_checkpoint.pkl")
 DEFAULT_BACKTRACKING_CHECKPOINT = Path("backtracking_start_checkpoint.pkl")
 DEFAULT_FILTER_CHECKPOINT = Path("marker_filter_checkpoint.pkl")
-FILTER_FORMAT = b"PDFS marker filter checkpoint v1\n"
-FORMAT = b"PDFS recovery checkpoint v1\n"
-BACKTRACKING_FORMAT = b"PDFS backtracking start checkpoint v1\n"
+FILTER_FORMAT = b"PDFS marker filter checkpoint v7\n"
+FORMAT = b"PDFS recovery checkpoint v7\n"
+BACKTRACKING_FORMAT = b"PDFS backtracking start checkpoint v7\n"
+
+
+class _CheckpointUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "pygame_simulator.modules.dfs_logic" and name == "BaseRecoveryGate":
+            return SimpleNamespace
+        return super().find_class(module, name)
 
 
 def new_motion_history():
@@ -73,31 +80,16 @@ def save_checkpoint(path, state, *, backtracking=False, filter_checkpoint=False)
     if backtracking and filter_checkpoint:
         raise ValueError("Conflicting checkpoint modes")
     version = FILTER_FORMAT if filter_checkpoint else BACKTRACKING_FORMAT if backtracking else FORMAT
-    if filter_checkpoint:
-        if path.resolve() in (DEFAULT_CHECKPOINT.resolve(), DEFAULT_BACKTRACKING_CHECKPOINT.resolve()):
-            raise ValueError("Filter checkpoint cannot overwrite existing checkpoint modes")
-        if path.exists():
-            with path.open('rb') as existing:
-                if existing.readline() != FILTER_FORMAT:
-                    raise ValueError("Filter checkpoint cannot overwrite a different file format")
-    if backtracking or filter_checkpoint:
-        if path.resolve() == DEFAULT_CHECKPOINT.resolve():
-            raise ValueError("Backtracking checkpoint cannot overwrite the Recovery checkpoint")
-        if path.exists():
-            with path.open("rb") as existing:
-                if existing.readline(len(FORMAT)) == FORMAT:
-                    raise ValueError("Backtracking checkpoint cannot overwrite the Recovery checkpoint")
-        # A later Branch can still have inactive tree snapshots from the
-        # previous Branch. Preserve their read-only maps without a global reducer.
-        stream = io.BytesIO()
-        pickler = pickle.Pickler(stream, protocol=pickle.HIGHEST_PROTOCOL)
-        pickler.dispatch_table = copyreg.dispatch_table.copy()
-        pickler.dispatch_table[MappingProxyType] = lambda mapping: (
-            _restore_mapping_proxy, (dict(mapping),))
-        pickler.dump(state)
-        payload = stream.getvalue()
-    else:
-        payload = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+    if path.exists():
+        raise FileExistsError(f"Checkpoint already exists: {path}. Choose a new --checkpoint-path.")
+    # Live and completed sessions can both contain read-only Tree snapshots.
+    stream = io.BytesIO()
+    pickler = pickle.Pickler(stream, protocol=pickle.HIGHEST_PROTOCOL)
+    pickler.dispatch_table = copyreg.dispatch_table.copy()
+    pickler.dispatch_table[MappingProxyType] = lambda mapping: (
+        _restore_mapping_proxy, (dict(mapping),))
+    pickler.dump(state)
+    payload = stream.getvalue()
     digest = hashlib.sha256(payload).hexdigest()
     path.parent.mkdir(parents=True, exist_ok=True)
     output = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
@@ -107,7 +99,13 @@ def save_checkpoint(path, state, *, backtracking=False, filter_checkpoint=False)
             output.write(version + digest.encode("ascii") + b"\n" + payload)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, path)
+        # Publish the complete file atomically while refusing a concurrent writer.
+        try:
+            os.link(temporary, path)
+        except FileExistsError as error:
+            raise FileExistsError(
+                f"Checkpoint already exists: {path}. Choose a new --checkpoint-path."
+            ) from error
     finally:
         temporary.unlink(missing_ok=True)
     return digest
@@ -120,11 +118,23 @@ def load_checkpoint(path, *, backtracking=False, filter_checkpoint=False):
         expected = source.readline().strip()
         payload = source.read()
     if version != (FILTER_FORMAT if filter_checkpoint else BACKTRACKING_FORMAT if backtracking else FORMAT):
-        raise ValueError(f"Unsupported recovery checkpoint format: {path}")
+        raise ValueError(f"Unsupported Recovery checkpoint format: {path}. "
+                         "Branch handoff and Global Recovery state require a v7 checkpoint.")
     digest = hashlib.sha256(payload).hexdigest()
     if digest.encode("ascii") != expected:
         raise ValueError(f"Recovery checkpoint checksum mismatch: {path}")
-    state = pickle.loads(payload)
+    state = _CheckpointUnpickler(io.BytesIO(payload)).load()
+    legacy_gate = state.pop("base_recovery_gate", None)
+    global_recovery = state.get("global_recovery")
+    if legacy_gate is not None and global_recovery is not None:
+        # The old strip was inside the corridor. Its crossing and occupancy
+        # evidence cannot establish arrival beyond the actual end wall.
+        for ledger in (global_recovery.anchor_return, global_recovery.normal_return,
+                       global_recovery.marker_return):
+            if ledger is not None:
+                ledger.gate_passed_ids.clear()
+                ledger.arrived_ids.clear()
+                ledger.initial_base_ids.clear()
     if not 1 <= state["next_substep"] <= 8:
         raise ValueError("Invalid recovery checkpoint substep")
     return {**state, "digest": digest}
