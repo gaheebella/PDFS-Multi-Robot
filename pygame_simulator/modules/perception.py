@@ -28,6 +28,7 @@ import pygame
 import pygame_simulator.modules.single_junction_sph_dfs_environment as environment
 
 from pygame_simulator.modules.config import (
+    ENABLE_SPATIAL_HASH_GRID,
     ENABLE_SIMULATION_VERBOSE_LOG,
     ADAPTIVE_W_MARGIN_RATIO,
     ANCHOR_EXPLORE_HALF_FOV_DEG,
@@ -56,6 +57,7 @@ from pygame_simulator.modules.config import (
     W_TAU_ALPHA,
     W_TAU_NOISE_FRACTION,
 )
+from .spatial_hash_grid import SpatialHashGrid
 
 from pygame_simulator.modules.map_geometry import (
     KNOWN_CORRIDOR_WIDTH,
@@ -1149,8 +1151,15 @@ class LocalObservationBuilder:
 # Individual Robot Sensing
 # =========================================================
 
+def build_observation_grid(robots):
+    """Index one unchanged batch of simulator-side robot positions."""
+    if ENABLE_SPATIAL_HASH_GRID:
+        return SpatialHashGrid(robots, max(1.0, environment.COMM_RANGE, ROBOT_SENSING_RANGE))
+    return None
+
+
 # [CURRENT] 분산 통신 업데이트가 각 참여 NORMAL/SHEPHERD에 대해 호출한다.
-# 전체 로봇을 순회하며 자신을 제외하고 거리 <= sensing_range를 관측한다.
+# 후보에서 자신을 제외하고 거리 <= sensing_range를 관측한다.
 # world offset을 자기 heading에 맞춰 local로 투영하고 상대 heading은
 # normalize(other.heading_deg - robot.heading_deg). Anchor는 별도 필드로,
 # 나머지는 neighbors에 저장한다. 거리만 검사하며 벽 차폐/LOS는 검사하지 않는다.
@@ -1161,6 +1170,7 @@ def build_individual_observation(
     sensing_range,
     *,
     include_anchor_as_neighbor=False,
+    spatial_grid=None,
 ) -> IndividualObservation:
 
     # Anchor 관측 정보 초기화
@@ -1172,7 +1182,8 @@ def build_individual_observation(
     neighbors = []
 
     # 센서 관측 모사
-    for other in robots:
+    candidates = robots if spatial_grid is None else spatial_grid.candidates(robot.position, sensing_range)
+    for other in candidates:
 
         # 1. 자기 자신은 관측 대상에서 제외
         if other.robot_id == robot.robot_id:

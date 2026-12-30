@@ -137,6 +137,9 @@ ENABLE_SIMULATION_SUMMARY_LOG = True
 ENABLE_SIMULATION_VERBOSE_LOG = False
 SIMULATION_SUMMARY_INTERVAL = 1.0
 
+# Optional broad phase for existing full scans over stationary position snapshots.
+ENABLE_SPATIAL_HASH_GRID = False
+
 # The Anchor has the same 360-degree ray sensor used by the LiDAR reference
 # simulation.  Only the Anchor owns this long-range sensor.
 LIDAR_RAYS = 360

@@ -500,7 +500,7 @@ def boundary_state_broadcast(robot, context, *, sequence, current_time, timeout)
 
 
 def relay_initial_boundary_activation(anchor, swarm, context, *, sequence, current_time, timeout,
-                                      comm_range, line_of_sight):
+                                      comm_range, line_of_sight, positions_stable=False):
     """Deliver proof of actual activation over successive one-hop radio rounds."""
     scope = dict(anchor_id=context.anchor_id, marker_id=context.root_marker_id,
                  branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
@@ -524,7 +524,7 @@ def relay_initial_boundary_activation(anchor, swarm, context, *, sequence, curre
     while outgoing:
         delivered = relay_recovery_broadcast_round(
             nodes, outgoing, comm_range, current_time, timeout,
-            line_of_sight=line_of_sight, **scope)
+            line_of_sight=line_of_sight, positions_stable=positions_stable, **scope)
         if delivered.get(anchor.robot_id):
             return delivered[anchor.robot_id]
         outgoing = {rid: replace(packets[0], sender_id=rid)

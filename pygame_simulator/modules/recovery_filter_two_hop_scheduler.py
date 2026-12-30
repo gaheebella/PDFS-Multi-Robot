@@ -32,7 +32,7 @@ class TwoHopFormationScheduler:
         self.known_hop2 = defaultdict(set)
         self.hop1_neighbors = defaultdict(set)
 
-    def step(self, anchor, swarm, *, now, comm_range, line_of_sight):
+    def step(self, anchor, swarm, *, now, comm_range, line_of_sight, positions_stable=False):
         ctx, tracker = self.context, self.tracker
         if tracker.stage == 'COMPLETE' and now - tracker.started_at >= tracker.timeout:
             return 'FAILED'
@@ -57,7 +57,7 @@ class TwoHopFormationScheduler:
                       line_of_sight=line_of_sight, anchor_id=ctx.anchor_id,
                       marker_id=ctx.root_marker_id, branch_id=ctx.branch_id,
                       filter_epoch=ctx.filter_epoch, exploration_session_id=ctx.exploration_session_id,
-                      recovery_session_id=ctx.recovery_session_id)
+                      recovery_session_id=ctx.recovery_session_id, positions_stable=positions_stable)
         outgoing = defaultdict(list)
         if getattr(root, 'recovery_filter_formation_attempt_id', 0) != attempt:
             outgoing[anchor.robot_id].append(build_filter_formation_control(

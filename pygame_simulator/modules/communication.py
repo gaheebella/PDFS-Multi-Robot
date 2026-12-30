@@ -24,6 +24,7 @@ from .robot_fsm import (
     RecruitmentInformation,
     TreeState,
 )
+from .spatial_hash_grid import SpatialHashGrid
 
 
 # =========================================================
@@ -359,6 +360,18 @@ def build_neighbor_broadcast(
 # Broadcast Relay [CURRENT]
 # =========================================================
 
+def _index_transmitters(transmitters, comm_range, positions_stable):
+    """Index packet slots for a round whose receivers and callbacks cannot move robots."""
+    if not positions_stable:
+        return None
+    from .config import ENABLE_SPATIAL_HASH_GRID
+
+    if (not ENABLE_SPATIAL_HASH_GRID or not isinstance(comm_range, (int, float))
+            or not math.isfinite(comm_range) or comm_range < 0 or len(transmitters) <= 9):
+        return None
+    return SpatialHashGrid(transmitters, max(1.0, comm_range), position_of=lambda item: item[0].position)
+
+
 def relay_broadcast_round(
     anchor,
     robots,
@@ -368,6 +381,7 @@ def relay_broadcast_round(
     timeout,
     *,
     link_allowed=None,
+    positions_stable=False,
 ):
     """Relay the Anchor's common task message only."""
 
@@ -390,10 +404,12 @@ def relay_broadcast_round(
         if is_message_valid(message, current_time, timeout):
             transmitters.append((robot, message))
 
+    grid = _index_transmitters(transmitters, comm_range, positions_stable)
     received_ids = set()
     for receiver in participants:
         newest_message = None
-        for sender, message in transmitters:
+        candidates = transmitters if grid is None else grid.candidates(receiver.position, comm_range)
+        for sender, message in candidates:
             if sender.robot_id == receiver.robot_id:
                 continue
             if (sender.position - receiver.position).length() > comm_range:
@@ -426,6 +442,7 @@ def relay_neighbor_broadcast_round(
     sequence=None,
     *,
     link_allowed=None,
+    positions_stable=False,
 ):
     """Deliver local broadcasts by range, separately from the Anchor relay.
 
@@ -442,10 +459,12 @@ def relay_neighbor_broadcast_round(
         (robot, outgoing_messages.get(robot.robot_id))
         for robot in robots
     ]
+    grid = _index_transmitters(transmitters, comm_range, positions_stable)
     deliveries = {}
     for receiver in robots:
         received = []
-        for sender, message in transmitters:
+        candidates = transmitters if grid is None else grid.candidates(receiver.position, comm_range)
+        for sender, message in candidates:
             if sender.robot_id == receiver.robot_id:
                 continue
             if not isinstance(message, NeighborBroadcastMessage):
@@ -1066,7 +1085,7 @@ def build_dmlst_recruitment_relay(*, sender_id, sequence, timestamp, received_me
 def relay_dmlst_recruitment_broadcast_round(
         robots, outgoing_messages, comm_range, current_time, timeout, *, line_of_sight,
         root_id=None, branch_id=None, exploration_session_id=None, recovery_session_id=None,
-        received_messages_by_robot=None):
+        received_messages_by_robot=None, positions_stable=False):
     """Deliver one-hop recruitment broadcasts under simulator range and LOS.
 
     No role or ``dmlst_active`` filter is applied: unjoined NORMAL robots may
@@ -1079,11 +1098,13 @@ def relay_dmlst_recruitment_broadcast_round(
     if not _finite_number(comm_range) or comm_range < 0:
         raise ValueError('invalid communication range')
     transmitters = tuple((robot, outgoing_messages.get(robot.robot_id)) for robot in robots)
+    grid = _index_transmitters(transmitters, comm_range, positions_stable)
     deliveries = {}
     for receiver in robots:
         received = []
         store = None if received_messages_by_robot is None else received_messages_by_robot.setdefault(receiver.robot_id, {})
-        for sender, message in transmitters:
+        candidates = transmitters if grid is None else grid.candidates(receiver.position, comm_range)
+        for sender, message in candidates:
             if sender.robot_id == receiver.robot_id or not isinstance(message, DMLSTRecruitmentMessage):
                 continue
             if message.sender_id != sender.robot_id or not is_dmlst_recruitment_message_valid(
@@ -1499,7 +1520,7 @@ def relay_recovery_broadcast_round(
         robots, outgoing_messages, comm_range, current_time, timeout, *,
         line_of_sight, anchor_id=None, marker_id=None, branch_id=None, filter_epoch=None,
         exploration_session_id=None,
-        recovery_session_id=None, received_messages_by_robot=None):
+        recovery_session_id=None, received_messages_by_robot=None, positions_stable=False):
     """Deliver direct one-hop Recovery packets after sender, range, and LOS checks.
 
     This function never constructs a relay.  A caller may supply a
@@ -1521,11 +1542,13 @@ def relay_recovery_broadcast_round(
         elif outgoing is None:
             outgoing = ()
         transmitters.extend((robot, message) for message in tuple(outgoing))
+    grid = _index_transmitters(transmitters, comm_range, positions_stable)
     deliveries = {}
     for receiver in robots:
         received = []
         store = None if received_messages_by_robot is None else received_messages_by_robot.setdefault(receiver.robot_id, {})
-        for sender, message in transmitters:
+        candidates = transmitters if grid is None else grid.candidates(receiver.position, comm_range)
+        for sender, message in candidates:
             if sender.robot_id == receiver.robot_id or not isinstance(message, RecoveryBroadcastMessage):
                 continue
             if (message.sender_id != sender.robot_id

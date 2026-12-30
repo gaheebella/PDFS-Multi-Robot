@@ -134,6 +134,7 @@ from pygame_simulator.modules.robot_fsm import (
 
 from pygame_simulator.modules.perception import (
     build_individual_observation,
+    build_observation_grid,
     build_anchor_robot_observation,
 )
 
@@ -387,6 +388,7 @@ def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_ter
     if marker is None:
         raise ValueError('DMLST_RECRUITMENT_ROOT_MISSING')
     nodes = (anchor, *swarm_robots)
+    observation_grid = build_observation_grid(nodes)
     node_by_id = {robot.robot_id: robot for robot in nodes}
     outgoing = {
         anchor.robot_id: build_dmlst_recruitment_session_announcement(
@@ -414,7 +416,7 @@ def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_ter
         if source is None:
             continue
         sender_observation = build_individual_observation(
-            robot, nodes, anchor, ROBOT_SENSING_RANGE)
+            robot, nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=observation_grid)
         sender_root = next((item for item in sender_observation.neighbors
                             if item.robot_id == context.root_id), None)
         marker_one_hop = (
@@ -522,6 +524,7 @@ def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_ter
         line_of_sight=_marker_sensor_line_of_sight, root_id=context.root_id,
         branch_id=context.branch_id, exploration_session_id=context.exploration_session_id,
         recovery_session_id=context.session_id, received_messages_by_robot=received_messages,
+        positions_stable=True,
     )
 
     def session_received(robot):
@@ -552,7 +555,7 @@ def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_ter
                 robot.dmlst_recruitment_session_id = None
             if getattr(robot, 'was_initial_shepherd', False):
                 observation = build_individual_observation(
-                    robot, nodes, anchor, ROBOT_SENSING_RANGE)
+                    robot, nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=observation_grid)
                 history_valid = (former_initial_shepherd_history_valid(
                     robot, branch_id=context.branch_id,
                     exploration_session_id=context.exploration_session_id)
@@ -564,7 +567,8 @@ def run_local_dmlst_recruitment_round(anchor, swarm_robots, context, initial_ter
                     former_seed_evidence_valid=history_valid,
                     reject_reason='SESSION_ANNOUNCEMENT_NOT_RECEIVED')
             continue
-        observation = build_individual_observation(robot, nodes, anchor, ROBOT_SENSING_RANGE)
+        observation = build_individual_observation(
+            robot, nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=observation_grid)
         observed = {item.robot_id: item for item in observation.neighbors}
         neighbors = tuple(
             DirectRecruitmentNeighbor(
@@ -698,6 +702,7 @@ def broadcast_direct_recovery_marking(
         exploration_session_id=recovery_context.exploration_session_id,
         recovery_session_id=recovery_context.session_id,
         received_messages_by_robot=received_messages,
+        positions_stable=True,
     )
     for robot in swarm_robots:
         if not deliveries.get(robot.robot_id):
@@ -768,6 +773,7 @@ def run_filter_based_recovery_recruitment_round(
         exploration_session_id=context.exploration_session_id,
         recovery_session_id=context.session_id,
         received_messages_by_robot=received_messages,
+        positions_stable=True,
     )
     for robot in swarm_robots:
         receive_recruitment_start_control(
@@ -805,6 +811,7 @@ def run_filter_based_recovery_recruitment_round(
         exploration_session_id=context.exploration_session_id,
         recovery_session_id=context.session_id,
         received_messages_by_robot=received_messages,
+        positions_stable=True,
     )
     changed = 0
     for robot in swarm_robots:
@@ -942,12 +949,15 @@ def run_recovery_state_and_boundary_round(
         exploration_session_id=context.exploration_session_id,
         recovery_session_id=context.session_id,
         received_messages_by_robot=received_messages,
+        positions_stable=True,
     )
     if ENABLE_CENTRALIZED_BFS_RECOVERY:
         return deliveries, boundary_context
+    nodes = (anchor, *swarm_robots)
+    observation_grid = build_observation_grid(nodes)
     for robot in swarm_robots:
         observation = build_individual_observation(
-            robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+            robot, nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=observation_grid)
         direct_by_id = {neighbor.robot_id: neighbor for neighbor in observation.neighbors}
         local_neighbors = []
         for message in deliveries.get(robot.robot_id, ()):
@@ -1178,7 +1188,7 @@ def broadcast_junction_witness(session, robots, robots_by_id):
         robots, {witness.robot_id: packet}, environment.COMM_RANGE,
         environment.simulation_time, DMLST_MESSAGE_TIMEOUT,
         line_of_sight=_marker_sensor_line_of_sight, **scope,
-        received_messages_by_robot=session.recovery_jam_received)
+        received_messages_by_robot=session.recovery_jam_received, positions_stable=True)
     handoff.next_broadcast_at = environment.simulation_time + RECOVERY_MARKING_BROADCAST_INTERVAL
     handoff.sequence += 1
     return packet, deliveries
@@ -1513,9 +1523,11 @@ def advance_static_boundary_formation(session, anchor, swarm, robots_by_id, *,
                      else {rid for rid in runtime.active_ids | runtime.junction_approach_ids
                            if session.target_membership.get(rid) == {'FILTER'}})
     nodes = (anchor, *swarm)
+    observation_grid = build_observation_grid(nodes) if len(candidate_ids) > 1 else None
     for rid in sorted(candidate_ids):
         robot = robots_by_id[rid]
-        local = build_individual_observation(robot, nodes, anchor, ROBOT_SENSING_RANGE)
+        local = build_individual_observation(
+            robot, nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=observation_grid)
         neighbors = observe_direct_boundary_neighbors(
             robot, robots_by_id, {peer.robot_id: peer for peer in local.neighbors},
             session.recovery_state_deliveries.get(rid, ()), root_id=context.root_marker_id,
@@ -1594,12 +1606,14 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
     # centralized safety calculation. The graph remains a separate input.
     local_observations = {}
     observed_ids = runtime.active_ids | runtime.boundary_ids | {context.root_id}
+    observation_grid = build_observation_grid(nodes) if len(observed_ids) > 1 else None
     for node in nodes:
         if node.robot_id not in observed_ids:
             continue
         sensing_range = max(ROBOT_SENSING_RANGE, environment.COMM_RANGE) if moving_root else ROBOT_SENSING_RANGE
         individual = build_individual_observation(
-            node, nodes, anchor, sensing_range, include_anchor_as_neighbor=moving_root)
+            node, nodes, anchor, sensing_range, include_anchor_as_neighbor=moving_root,
+            spatial_grid=observation_grid)
         # Cover a full radio link and one possible endpoint displacement.
         obstacles = build_local_obstacle_observation(
             node, nodes, anchor, sensing_range=environment.COMM_RANGE + dt * DMLST_MAX_SPEED,
@@ -3145,6 +3159,7 @@ def update_distributed_backtracking_states(
             comm_range=environment.COMM_RANGE,
             current_time=current_time,
             timeout=timeout,
+            positions_stable=True,
         )
 
         # 새로운 메시지 수신자가 없으면 종료
@@ -3167,6 +3182,7 @@ def update_distributed_backtracking_states(
             and not getattr(robot, "role_frozen", False)
         )
     ]
+    observation_grid = build_observation_grid(all_robots) if len(participants) > 1 else None
     for robot in participants:
         robot.local_observation = (
             build_individual_observation(
@@ -3179,6 +3195,7 @@ def update_distributed_backtracking_states(
                 # for this existing distributed-hop input; relay validity is
                 # still enforced independently below.
                 sensing_range=max(ROBOT_SENSING_RANGE, environment.COMM_RANGE),
+                spatial_grid=observation_grid,
             )
         )
         robot.anchor_directly_connected = (
@@ -3232,6 +3249,7 @@ def update_distributed_backtracking_states(
             timeout=timeout,
             session_id=session_id,
             sequence=sequence,
+            positions_stable=True,
         )
 
         for robot in participants:
@@ -5193,7 +5211,8 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                         max_retries=RECOVERY_FILTER_FORMATION_MAX_RETRIES)
                 formation_state = recovery.two_hop_formation.step(
                     anchor, exploration_swarm, now=environment.simulation_time,
-                    comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+                    comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+                    positions_stable=True)
                 if formation_state == 'COMPLETE':
                     recovery.recovery_filter_formation_complete = True
                     recovery.recovery_start_sequence = 0
@@ -5262,7 +5281,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                         filter_epoch=recovery.recovery_filter_context.filter_epoch,
                         exploration_session_id=recovery.recovery_filter_context.exploration_session_id,
                         recovery_session_id=recovery.recovery_filter_context.recovery_session_id,
-                        received_messages_by_robot=recovery.recovery_filter_received)
+                        received_messages_by_robot=recovery.recovery_filter_received, positions_stable=True)
                     for robot in (anchor, *exploration_swarm):
                         apply_filter_formation_control(
                             robot, deliveries.get(robot.robot_id, ()), recovery.recovery_filter_context,
@@ -5380,7 +5399,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                                 filter_epoch=recovery.recovery_filter_context.filter_epoch,
                                 exploration_session_id=recovery.recovery_filter_context.exploration_session_id,
                                 recovery_session_id=recovery.recovery_filter_context.recovery_session_id,
-                                received_messages_by_robot=recovery.recovery_filter_received)
+                                received_messages_by_robot=recovery.recovery_filter_received, positions_stable=True)
                             for robot in (anchor, *exploration_swarm):
                                 apply_filter_formation_control(
                                     robot, complete_deliveries.get(robot.robot_id, ()),
@@ -5424,7 +5443,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                             filter_epoch=recovery.recovery_filter_context.filter_epoch,
                             exploration_session_id=recovery.recovery_filter_context.exploration_session_id,
                             recovery_session_id=recovery.recovery_filter_context.recovery_session_id,
-                            received_messages_by_robot=recovery.recovery_filter_received)
+                            received_messages_by_robot=recovery.recovery_filter_received, positions_stable=True)
                         for robot in exploration_swarm:
                             apply_filter_formation_control(
                                 robot, abort_deliveries.get(robot.robot_id, ()),
@@ -5459,7 +5478,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                     filter_epoch=recovery.recovery_filter_context.filter_epoch,
                     exploration_session_id=recovery.recovery_filter_context.exploration_session_id,
                     recovery_session_id=recovery.recovery_filter_context.recovery_session_id,
-                    received_messages_by_robot=recovery.recovery_filter_received)
+                    received_messages_by_robot=recovery.recovery_filter_received, positions_stable=True)
                 for robot in (anchor, *exploration_swarm):
                     apply_filter_formation_control(
                         robot, complete_deliveries.get(robot.robot_id, ()), recovery.recovery_filter_context,
@@ -5507,7 +5526,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                     filter_epoch=recovery.recovery_filter_context.filter_epoch,
                     exploration_session_id=recovery.recovery_filter_context.exploration_session_id,
                     recovery_session_id=recovery.recovery_filter_context.recovery_session_id,
-                    received_messages_by_robot=recovery.recovery_filter_received)
+                    received_messages_by_robot=recovery.recovery_filter_received, positions_stable=True)
                 released = {message.sender_id for message in deliveries.get(root_marker.robot_id, ())
                             if (message.message_type is RecoveryMessageType.FILTER_FORMATION
                                 and message.formation_attempt_id == recovery.recovery_filter_formation_attempt_id
@@ -5641,6 +5660,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                         exploration_session_id=recovery.recovery_marking_context.exploration_session_id,
                         recovery_session_id=recovery.recovery_marking_context.session_id,
                         received_messages_by_robot=recovery.recovery_start_received,
+                        positions_stable=True,
                     )
                     root_marker = robots_by_id.get(recovery.recovery_marking_context.root_id)
                     root_messages = () if root_marker is None else deliveries.get(root_marker.robot_id, ())
@@ -5709,6 +5729,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                                 exploration_session_id=recovery.recovery_marking_context.exploration_session_id,
                                 recovery_session_id=recovery.recovery_marking_context.session_id,
                                 received_messages_by_robot=recovery.recovery_start_ack_received,
+                                positions_stable=True,
                             )
                             for received_ack in ack_deliveries.get(anchor.robot_id, ()):
                                 if (received_ack.message_type is RecoveryMessageType.RECOVERY_START_ACK
@@ -6505,7 +6526,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                                 branch_id=context.branch_id, filter_epoch=recovery.live_recovery_filter_context.filter_epoch,
                                 exploration_session_id=recovery.live_recovery_marking_context.exploration_session_id,
                                 recovery_session_id=context.session_id,
-                                received_messages_by_robot=recovery.recovery_jam_received)
+                                received_messages_by_robot=recovery.recovery_jam_received, positions_stable=True)
                             recovery.recovery_jam_sequence += 1
                             if recovery.recovery_jam_sequence == 1:
                                 simulation_event(f'[RecoveryJAMBroadcast] t={environment.simulation_time:.3f} '
@@ -8470,7 +8491,8 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                         reports = relay_initial_boundary_activation(
                             anchor, swarm_robots, scope, sequence=sequence,
                             current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT,
-                            comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+                            comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+                            positions_stable=True)
                         for report in reports:
                             dfs_branches.receive_initial_boundary(
                                 report, current_time=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT)
@@ -8785,6 +8807,7 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                         # Arrival needs evidence from the centered Anchor or its Witness.
                         arrival_candidates = (() if use_boundary_motion_start and not session.recovery_jam_sequence
                                               else active)
+                        arrival_nodes = arrival_grid = None
                         for robot in arrival_candidates:
                             if (robot.robot_id == context.root_id or robot.recovery_boundary_static_hold
                                     or robot.recovery_initial_shepherd_hold
@@ -8792,8 +8815,12 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                                     or (ENABLE_CENTRALIZED_BFS_RECOVERY
                                         and robot.recovery_junction_return_complete)):
                                 continue
+                            # Arrival evaluation writes completion state only.
+                            if arrival_nodes is None:
+                                arrival_nodes = (anchor, *swarm_robots)
+                                arrival_grid = build_observation_grid(arrival_nodes)
                             local = build_individual_observation(
-                                robot, (anchor, *swarm_robots), anchor, ROBOT_SENSING_RANGE)
+                                robot, arrival_nodes, anchor, ROBOT_SENSING_RANGE, spatial_grid=arrival_grid)
                             anchor_distance = (local.anchor_relative_position.length()
                                                if local.anchor_visible
                                                and _marker_sensor_line_of_sight(robot, anchor) else float('inf'))
@@ -8892,7 +8919,8 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                             branch_id=context.branch_id, filter_epoch=session.live_recovery_filter_context.filter_epoch,
                             exploration_session_id=session.live_recovery_marking_context.exploration_session_id,
                             recovery_session_id=context.session_id,
-                            received_messages_by_robot=session.recovery_status_received) if status_outgoing else {}
+                            received_messages_by_robot=session.recovery_status_received,
+                            positions_stable=True) if status_outgoing else {}
                         if session.recovery_completion_ledger is not None and not ENABLE_CENTRALIZED_BFS_RECOVERY:
                             root_reports = status_deliveries.get(context.root_id, ())
                             for report in root_reports:
