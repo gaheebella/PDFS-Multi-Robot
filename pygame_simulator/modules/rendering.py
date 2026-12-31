@@ -24,7 +24,8 @@ from pygame_simulator.modules.map_geometry import (
 )
 
 from pygame_simulator.modules.perception import AnchorLidar
-from pygame_simulator.modules.robot_fsm import GlobalNavigationPhase, RecoveryNavigationPhase, TreeState
+from pygame_simulator.modules.centralized_bfs_recovery import BFSNodeState
+from pygame_simulator.modules.robot_fsm import RecoveryNavigationPhase, TreeState
 
 
 COLORS = {
@@ -102,12 +103,13 @@ def get_robot_body_color(robot, anchor):
     """Choose exactly one body color using the specified Recovery precedence."""
     if robot is anchor:
         return COLORS['leader']
+    if getattr(robot, 'global_recovery_session_id', None) is not None:
+        return BFS_RECOVERY_TARGET_COLOR
     if robot.role == 'MARKER':
         return COLORS['marker']
-    if getattr(robot, 'global_recovery_session_id', None) is not None:
-        if getattr(robot, 'global_navigation_phase', None) is GlobalNavigationPhase.BASE_RETURN_COMPLETE:
-            return (220, 225, 230)
-        return BFS_RECOVERY_TARGET_COLOR
+    if (robot.role == 'NORMAL' and getattr(anchor, 'global_recovery_session_id', None) is not None
+            and not getattr(robot, 'recovery_boundary_static_hold', False)):
+        return (220, 225, 230)
     filter_active, rmm_received, fr, target, target_session = _current_recovery_state(robot)
     if ENABLE_CENTRALIZED_BFS_RECOVERY:
         phase = getattr(robot, 'recovery_navigation_phase', None)
@@ -485,23 +487,30 @@ def draw_global_recovery_panel(surface, session, progress, base_end_wall_removed
     tree = session.runtime.tree.snapshot if session.runtime is not None else None
     arrived = session.target_return.arrived_ids if session.target_return is not None else set()
     anchor_arrived = bool(session.anchor_return and session.anchor_return.complete)
-    total_deployment = len(session.target_ids) + len(session.unknown_ids) + 1
+    total_deployment = len(session.deployment_ids)
     returned = len(arrived) + int(anchor_arrived)
+    states = tuple(tree.node_state_by_id.values()) if tree else ()
     rows = (
         'Global Recovery',
         f'DFS {progress.explored}/{progress.total}',
         f'Boundaries {progress.initial_boundaries}/{progress.total}',
         f'Base end wall {"removed" if base_end_wall_removed else "intact"}',
         f'Branch sessions {active_branch_sessions}',
-        f'Targets {len(session.target_ids)}',
+        f'Total deployment {total_deployment}',
+        f'Inherited Branch targets {len(session.inherited_ids)}',
+        f'GRM recruited {len(session.grm_recruited_ids)}',
+        f'Total Global targets {len(session.target_ids)}',
+        f'Not yet recruited {len(session.not_recruited_ids)}',
         f'Connected {len(tree.connected_ids) - 1 if tree else 0}',
         f'Disconnected {len(tree.disconnected_ids) if tree else 0}',
-        f'Base returned {len(arrived)}',
-        f'Pending followers {len(session.target_ids - arrived)}',
+        f'Internal {states.count(BFSNodeState.INTERNAL)}',
+        f'Leaf {states.count(BFSNodeState.LEAF)}',
+        f'Base arrived {len(arrived)}',
+        f'Remaining robots {total_deployment - returned}',
         f'Former Markers {len(session.marker_ids & arrived)}/{len(session.marker_ids)}',
         f'Anchor {"returned" if anchor_arrived else "en route"}',
         f'Unconfirmed IDs {len(session.unknown_ids)}',
-        f'Progress {returned}/{total_deployment} ({returned / total_deployment:.0%})',
+        f'Progress {returned}/{total_deployment} ({returned / total_deployment if total_deployment else 0:.0%})',
     )
     panel = pygame.Rect(MAP_PANEL.right + 8, 42, WINDOW_SIZE[0] - MAP_PANEL.right - 16, 16 * len(rows) + 16)
     pygame.draw.rect(surface, COLORS['panel'], panel, border_radius=6)

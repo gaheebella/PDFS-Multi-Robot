@@ -138,4 +138,12 @@ def load_checkpoint(path, *, backtracking=False, filter_checkpoint=False):
                 ledger.initial_base_ids.clear()
     if not 1 <= state["next_substep"] <= 8:
         raise ValueError("Invalid recovery checkpoint substep")
-    return {**state, "digest": digest}
+    # v7 already serializes the Global controller with its Tree and ledgers.
+    # The deployment field distinguishes snapshots that also carry GRM state.
+    dynamic_global = global_recovery is not None and "deployment_ids" in vars(global_recovery)
+    if dynamic_global and not {"grm_received", "last_grm_sent_at", "grm_sequence", "relay_peers",
+                               "inherited_ids", "grm_recruited_ids", "pending_branch_owners",
+                               "legacy_target_ids", "pending_hold_ids", "anchor_progress",
+                               "base_route_bearings", "junction_route_bearings"} <= vars(global_recovery).keys():
+        raise ValueError("Incomplete Global Recovery GRM checkpoint state")
+    return {**state, "digest": digest, "dynamic_global": dynamic_global}

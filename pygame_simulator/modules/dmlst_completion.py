@@ -30,6 +30,16 @@ class BaseReturnLedger:
     def complete(self):
         return self.target_ids <= self.arrived_ids
 
+    def add_targets(self, target_ids):
+        """Extend the ledger without discarding any physical arrival evidence."""
+        self.target_ids |= frozenset(target_ids)
+
+    def merge_evidence(self, other, ids):
+        scope = self.target_ids & ids
+        self.gate_passed_ids.update(other.gate_passed_ids & scope)
+        self.arrived_ids.update(other.arrived_ids & scope)
+        self.initial_base_ids.update(other.initial_base_ids & scope)
+
     def observe(self, robot, *, initial=False):
         rid = robot.robot_id
         if rid not in self.target_ids:

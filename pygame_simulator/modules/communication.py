@@ -13,7 +13,7 @@
 # Neighbor의 바이트 직렬화 함수는 별도로 있으나 현재 relay에서 호출하지 않는다.
 # [SHARED] robot_fsm의 mode, phase 및 모집 정보 자료형을 사용한다.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum, IntFlag
 import math
 import struct
@@ -1558,8 +1558,7 @@ def relay_recovery_broadcast_round(
                         exploration_session_id=exploration_session_id,
                         recovery_session_id=recovery_session_id)):
                 continue
-            if ((sender.position - receiver.position).length() > comm_range
-                    or not line_of_sight(sender, receiver)):
+            if not _recovery_radio_link(sender, receiver, comm_range, line_of_sight):
                 continue
             key = (message.sender_id, message.message_type,
                    message.origin_sender_id
@@ -1577,6 +1576,83 @@ def relay_recovery_broadcast_round(
                 store[key] = message
             received.append(message)
         deliveries[receiver.robot_id] = tuple(received)
+    return deliveries
+
+
+def _recovery_radio_link(sender, receiver, comm_range, line_of_sight):
+    return not ((sender.position - receiver.position).length() > comm_range
+                or not line_of_sight(sender, receiver))
+
+
+@dataclass(frozen=True)
+class GlobalRecoveryMessage:
+    """Anchor-originated GRM; relays change only the immediate sender."""
+
+    session_id: int
+    anchor_id: int
+    sender_id: int
+    sequence: int
+    timestamp: float
+    request_participation: bool
+    base_bearing_deg: float
+    anchor_progress: float
+
+
+def is_global_recovery_message_valid(message, now, timeout, *, session_id, anchor_id):
+    if not isinstance(message, GlobalRecoveryMessage):
+        return False
+    try:
+        for value in (message.session_id, message.anchor_id, message.sender_id, message.sequence):
+            _dmlst_uint(value, 'Global Recovery message ID or sequence')
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (message.session_id == session_id and message.anchor_id == anchor_id
+            and message.request_participation is True
+            and all(_finite_number(value) for value in (
+                now, timeout, message.timestamp, message.base_bearing_deg, message.anchor_progress))
+            and message.timestamp >= 0
+            and -180 <= message.base_bearing_deg <= 180
+            and 0 <= now - message.timestamp <= timeout)
+
+
+def broadcast_global_recovery_round(anchor, swarm, message, *, session_id, comm_range,
+                                    now, timeout, line_of_sight, relay_peers, received):
+    """Deliver one sequence directly, then across the authorized Branch radio links."""
+    if (not callable(line_of_sight) or not _finite_number(comm_range) or comm_range < 0
+            or not is_global_recovery_message_valid(message, now, timeout, session_id=session_id,
+                                                    anchor_id=anchor.robot_id)
+            or message.sender_id != anchor.robot_id):
+        raise ValueError('invalid Anchor GRM')
+    deliveries = {}
+    frontier = []
+
+    def deliver(sender, receiver, packet):
+        rid = receiver.robot_id
+        earlier = received.get(rid)
+        if ((earlier is not None and packet.sequence <= earlier.sequence)
+                or not _recovery_radio_link(sender, receiver, comm_range, line_of_sight)):
+            return
+        received[rid] = deliveries[rid] = packet
+        if rid in relay_peers:
+            frontier.append(rid)
+
+    for receiver in swarm:
+        if receiver.robot_id != anchor.robot_id:
+            deliver(anchor, receiver, message)
+    if not frontier:
+        return deliveries
+    by_id = {robot.robot_id: robot for robot in swarm}
+    grid = _index_transmitters([(robot, message) for robot in swarm], comm_range, True)
+    # A receiver can join this queue only once for the Anchor sequence. Relays
+    # can send only to their Branch peers, even after the Global handoff.
+    for rid in frontier:
+        relay = replace(message, sender_id=rid)
+        sender = by_id[rid]
+        peers = relay_peers[rid]
+        receivers = (by_id[peer] for peer in sorted(peers & by_id.keys())) if grid is None else (
+            peer for peer, _ in grid.candidates(sender.position, comm_range) if peer.robot_id in peers)
+        for receiver in receivers:
+            deliver(sender, receiver, relay)
     return deliveries
 
 

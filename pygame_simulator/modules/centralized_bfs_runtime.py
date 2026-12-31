@@ -104,7 +104,8 @@ class CentralizedBFSRuntime:
         self.context = context
         self.moving_root = moving_root
         self.target_ids = frozenset(target_ids)
-        if not self.target_ids or context.root_id in self.target_ids or context.anchor_id in self.target_ids:
+        if ((not self.target_ids and not moving_root)
+                or context.root_id in self.target_ids or context.anchor_id in self.target_ids):
             raise ValueError('invalid finalized target set')
         self.active_ids = set(self.target_ids)
         self.stationary_ids = set()
@@ -158,6 +159,15 @@ class CentralizedBFSRuntime:
             self.pending_parent_reviews = {}
         for rid in ids:
             self.pending_parent_reviews[rid] = (reason, set())
+
+    def add_global_targets(self, ids):
+        """Stage Global membership for the next measured graph update."""
+        ids = frozenset(ids)
+        if (not self.moving_root or self.context.root_id in ids
+                or any(type(rid) is not int or rid < 0 for rid in ids)):
+            raise ValueError('invalid Global target expansion')
+        self.target_ids |= ids
+        self.active_ids.update(ids)
 
     def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight, prefer_shallow_repairs=False):
         ctx = self.context

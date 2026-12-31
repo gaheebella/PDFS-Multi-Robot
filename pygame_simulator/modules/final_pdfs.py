@@ -1573,7 +1573,8 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
                                        jam_deliveries=None, filter_attempt=None,
                                        sph_accelerations=None, metrics=None, witness_id=None,
                                        completion_ledger=None, foreign_recovery_ids=frozenset(),
-                                       root_command=(0.0, 0.0)):
+                                       root_command=(0.0, 0.0), global_recovery=None, measured_tree=None,
+                                       sensor_line_of_sight=_marker_sensor_line_of_sight):
     """Build one physics-substep BFS snapshot and independent local commands."""
     context = runtime.context
     constraint_mode = runtime.uses_constraint_tree
@@ -1584,10 +1585,9 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
         raise ValueError("BFS completion ledger does not match the frozen Recovery targets")
     by_id = {robot.robot_id: robot for robot in robots}
     root = by_id.get(context.root_id)
-    tree = runtime.refresh(robots, root=root, anchor_id=anchor.robot_id,
-                           comm_range=environment.COMM_RANGE,
-                           line_of_sight=_marker_sensor_line_of_sight,
-                           prefer_shallow_repairs=ranked_parent_selection)
+    tree = measured_tree if measured_tree is not None else runtime.refresh(
+        robots, root=root, anchor_id=anchor.robot_id, comm_range=environment.COMM_RANGE,
+        line_of_sight=sensor_line_of_sight, prefer_shallow_repairs=ranked_parent_selection)
     live_edges = runtime.graph_input.connectivity_graph
     detached_links = runtime.detached_links if constraint_mode else ()
     if ENABLE_SIMULATION_EVENT_LOG and constraint_mode and (runtime.repaired_parent_ids or runtime.rejoined_ids or runtime.newly_detached_ids):
@@ -1606,7 +1606,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             return True
         key = (first.robot_id, second.robot_id, tuple(first.position), tuple(second.position))
         if key not in directed_visibility:
-            directed_visibility[key] = _marker_sensor_line_of_sight(first, second)
+            directed_visibility[key] = sensor_line_of_sight(first, second)
         return directed_visibility[key]
 
     nodes = (anchor, *swarm_robots)
@@ -1627,10 +1627,48 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
         obstacles = build_local_obstacle_observation(
             node, nodes, anchor, sensing_range=environment.COMM_RANGE + dt * recovery_speed,
             include_robot_neighbors=False)
+        if moving_root and global_recovery is not None:
+            obstacles = replace(obstacles, robot_neighbors=tuple(
+                peer for peer in individual.neighbors
+                if peer.robot_id not in runtime.target_ids and peer.robot_id != context.root_id))
         neighbors = {item.robot_id: item for item in individual.neighbors}
         own_velocity = node.velocity.rotate(-node.heading_deg)
         local_observations[node.robot_id] = (individual, LocalSafetyObservation(
             node.robot_id, node.radius, neighbors, obstacles, tuple(own_velocity)))
+
+    base_directions = {}
+    junction_directions = {}
+    if moving_root and global_recovery is not None:
+        known_base_routes = dict(global_recovery.base_route_bearings)
+        for rid in runtime.active_ids:
+            _, local = local_observations[rid]
+            robot = by_id[rid]
+            packet = global_recovery.grm_received.get(rid)
+            if (rid not in known_base_routes and packet is not None
+                    and 0 <= current_time - packet.timestamp <= DMLST_MESSAGE_TIMEOUT):
+                base_axis = pygame.Vector2(1, 0).rotate(packet.base_bearing_deg - robot.heading_deg)
+                anchor_peer = local.neighbors.get(context.root_id)
+                directly_on_route = (packet.sender_id == context.root_id and packet.timestamp == current_time
+                    and anchor_peer is not None
+                    and abs(base_axis.cross(anchor_peer.relative_position)) <= KNOWN_CORRIDOR_WIDTH / 2
+                    and packet.anchor_progress - anchor_peer.relative_position.dot(base_axis) >= -robot.radius)
+                # A live peer on the same axis can establish the downstream side of the corridor.
+                if directly_on_route or any(
+                    known_base_routes.get(peer.robot_id) == packet.base_bearing_deg
+                    and peer.robot_id in live_edges[rid]
+                    and abs(base_axis.cross(peer.relative_position)) <= KNOWN_CORRIDOR_WIDTH / 2
+                    and peer.relative_position.dot(base_axis) <= 0
+                    for peer in local.neighbors.values()
+                ):
+                    global_recovery.base_route_bearings[rid] = packet.base_bearing_deg
+            if rid in global_recovery.base_route_bearings:
+                # Keep the established corridor axis when the Anchor goes out of radio range.
+                base_directions[rid] = tuple(pygame.Vector2(1, 0).rotate(
+                    global_recovery.base_route_bearings[rid] - robot.heading_deg))
+            elif (evidence := global_recovery.junction_route_bearings.get(rid)) is not None:
+                bearing, observed_at, max_age = evidence
+                if 0 <= current_time - observed_at <= max_age:
+                    junction_directions[rid] = tuple(pygame.Vector2(bearing).rotate(-robot.heading_deg))
     boundary_enabled = (ENABLE_RECOVERY_BOUNDARY_NAVIGATION
                         and boundary_context_matches_recovery(boundary_context, context))
     for rid in sorted(runtime.active_ids | runtime.junction_approach_ids):
@@ -1825,6 +1863,9 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
     def reconnection_plan(rid, *, collect_alternatives, tracking_output):
         target, reason = reconnection_targets[rid]
         zero = (0.0, 0.0)
+        base_direction = base_directions.get(rid)
+        if base_direction is not None and sum(v * d for v, d in zip(target, base_direction)) < 0:
+            target, reason = zero, 'GLOBAL_WAIT_FOR_ROUTE_LINK'
         if target == zero:
             return BFSLocalAvoidanceCommand(zero, zero, None, reason, None)
         if dt > DMLST_AVOIDANCE_PREDICTION_TIME:
@@ -1833,6 +1874,8 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
         obstacles = local_observations[rid][1].obstacles
 
         def wall_risk(velocity):
+            if base_direction is not None and sum(v * d for v, d in zip(velocity, base_direction)) < 0:
+                return 'GLOBAL_ROUTE_NO_PROGRESS'
             return recovery_wall_risk(rid, velocity)
 
         candidates = []
@@ -1902,6 +1945,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             parent.radius, tree.generation, link, tree.revision if constraint_mode else None,
             allow_overlap=rid in directions and parent_id in passage.get(rid, ()))
         obstacles = local_observations[rid][1].obstacles
+        navigation_direction = base_directions.get(rid, junction_directions.get(rid))
         contact_directions = []
         if constraint_mode and observed.distance <= robot.radius + parent.radius + recovery_speed * dt:
             own_velocity = robot.velocity.rotate(-robot.heading_deg)
@@ -1920,6 +1964,8 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
                 contact_directions.append(tuple(upstream.relative_position))
 
         def coupled_wall_risk(velocity):
+            if navigation_direction is not None and sum(v * d for v, d in zip(velocity, navigation_direction)) < 0:
+                return 'GLOBAL_ROUTE_NO_PROGRESS'
             return recovery_wall_risk(rid, velocity)
 
         command = compute_bfs_local_avoidance(
@@ -1929,7 +1975,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             safe_communication_range=environment.COMM_RANGE * DMLST_COMM_SAFETY_RATIO,
             contact_directions=contact_directions,
             physical_wall_risk=(lambda velocity: physical_wall_risk(rid, velocity)) if constraint_mode else None,
-            collect_alternatives=collect_alternatives)
+            collect_alternatives=collect_alternatives, navigation_direction=navigation_direction)
         target = command.velocity_local
         if target != (0, 0) or (not constraint_mode and command.reason in (
                 'PARENT_STOP_DISTANCE', 'ZERO_PARENT_DIRECTION')):
@@ -2828,54 +2874,59 @@ def apply_centralized_bfs_physics(robot, runtime, commands, robots_by_id, anchor
             'realized_velocity': pygame.Vector2()}, already_lost
 
 
-def carry_global_route_evidence(global_recovery, sessions, robots_by_id, *, previous_runtime=None):
+def carry_global_route_evidence(global_recovery, sessions, robots_by_id, ids, *, line_of_sight):
     """Carry measured local bearings into the disconnected navigation fallback."""
+    if not ids:
+        return
     now = environment.simulation_time
     runtime = global_recovery.runtime
     routes = runtime.route_bearings
     parent_bearing_max_age = environment.COMM_RANGE / bfs_recovery_speed(runtime)
 
-    def remember(rid, direction, observed_at, max_age, *, local=False):
-        if rid not in runtime.target_ids or observed_at is None or not 0 <= now - observed_at <= max_age:
-            return
-        if rid in routes and routes[rid][1] > observed_at:
+    def remember(rid, direction, observed_at, max_age, *, local=False, junction=False):
+        if rid not in ids or observed_at is None or not 0 <= now - observed_at <= max_age:
             return
         bearing = pygame.Vector2(direction)
         if local:
             bearing = bearing.rotate(robots_by_id[rid].heading_deg)
-        routes[rid] = (tuple(bearing), observed_at, max_age)
-
-    if previous_runtime is not None:
-        for rid, (_, bearing, observed_at) in getattr(previous_runtime, 'last_parent_bearing', {}).items():
-            remember(rid, bearing, observed_at, parent_bearing_max_age)
+        evidence = (tuple(bearing), observed_at, max_age)
+        if rid not in routes or routes[rid][1] <= observed_at:
+            routes[rid] = evidence
+        junction_routes = global_recovery.junction_route_bearings
+        if junction and (rid not in junction_routes or junction_routes[rid][1] <= observed_at):
+            junction_routes[rid] = evidence
 
     for branch in sessions:
         bfs = branch.bfs_runtime
         if bfs is None:
             continue
-        for rid, (_, bearing, observed_at) in getattr(bfs, 'last_parent_bearing', {}).items():
+        parent_bearings = getattr(bfs, 'last_parent_bearing', {})
+        for rid in ids & parent_bearings.keys():
+            _, bearing, observed_at = parent_bearings[rid]
             remember(rid, bearing, observed_at, parent_bearing_max_age)
 
         scope = branch.recovery_boundary_context
         if not boundary_context_matches_recovery(scope, bfs.context):
             continue
-        for rid, (direction, packet) in bfs.junction_guidance_relays.items():
+        for rid in ids & bfs.junction_guidance_relays.keys():
+            direction, packet = bfs.junction_guidance_relays[rid]
             if direction.valid and is_recovery_broadcast_message_valid(
                     packet, now, DMLST_MESSAGE_TIMEOUT, anchor_id=scope.anchor_id, marker_id=scope.root_marker_id,
                     branch_id=scope.branch_id, filter_epoch=scope.filter_epoch,
                     exploration_session_id=scope.exploration_session_id,
                     recovery_session_id=scope.recovery_session_id):
-                remember(rid, direction.direction_local, direction.evidence_at, DMLST_MESSAGE_TIMEOUT, local=True)
-        for rid in bfs.static_boundary_ids & runtime.target_ids:
+                remember(rid, direction.direction_local, direction.evidence_at,
+                         DMLST_MESSAGE_TIMEOUT, local=True, junction=True)
+        for rid in bfs.static_boundary_ids & ids:
             robot = robots_by_id[rid]
             guidance = robot.recovery_static_boundary_guidance
             if (robot.recovery_boundary_static_hold and robot.recovery_boundary_direction_valid
                     and guidance is not None and guidance.context == scope):
                 remember(rid, robot.recovery_boundary_direction_local, guidance.evidence_at,
-                         DMLST_MESSAGE_TIMEOUT, local=True)
+                         DMLST_MESSAGE_TIMEOUT, local=True, junction=True)
 
         marker = robots_by_id.get(bfs.context.root_id)
-        if marker is None or marker.role != 'MARKER':
+        if marker is None or marker.robot_id not in ids or marker.role != 'MARKER':
             continue
         incoming = branch.recovery_state_deliveries.get(marker.robot_id, ())
         anchor = robots_by_id[bfs.context.anchor_id]
@@ -2885,7 +2936,7 @@ def carry_global_route_evidence(global_recovery, sessions, robots_by_id, *, prev
         observations = observe_direct_boundary_neighbors(
             marker, robots_by_id, {peer.robot_id: peer for peer in local.neighbors}, incoming,
             root_id=marker.robot_id, foreign_recovery_ids=frozenset(),
-            line_of_sight=_marker_sensor_line_of_sight)
+            line_of_sight=line_of_sight)
         direct = direct_outside_junction_direction(
             observations, scope, current_time=now, timeout=DMLST_MESSAGE_TIMEOUT)
         received = static_boundary_navigation_direction(
@@ -2894,30 +2945,60 @@ def carry_global_route_evidence(global_recovery, sessions, robots_by_id, *, prev
         direction = received[0] if received is not None else direct
         if direction.valid:
             remember(marker.robot_id, direction.direction_local, direction.evidence_at,
-                     DMLST_MESSAGE_TIMEOUT, local=True)
+                     DMLST_MESSAGE_TIMEOUT, local=True, junction=True)
 
 
-def initialize_global_tree_and_transfer(global_recovery, robots, robots_by_id, anchor, branch_history,
-                                        active_sessions, *, initial_follower_ids=None, previous_runtime=None):
+def global_substep_line_of_sight():
+    """Share directed sensor queries while a Global substep's positions are fixed."""
+    measured = {}
+
+    def line_of_sight(sender, receiver):
+        key = sender.robot_id, receiver.robot_id
+        if key not in measured:
+            measured[key] = _marker_sensor_line_of_sight(sender, receiver)
+        return measured[key]
+
+    return line_of_sight
+
+
+def initialize_global_tree_and_transfer(global_recovery, robots, robots_by_id, anchor, swarm, dfs_branches,
+                                        branch_history, active_sessions, branch_owners, *, line_of_sight):
+    global_recovery.capture_deployment(swarm, dfs_branches, branch_history)
+    deliveries = global_recovery.broadcast_due(
+        anchor, swarm, now=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT,
+        line_of_sight=line_of_sight)
+    global_recovery.collect_targets(swarm, active_sessions.values(), deliveries)
     # The measured graph uses current positions. Validate it before releasing roles.
     tree = global_recovery.runtime.refresh_measured_graph(
-        robots, comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+        robots, comm_range=environment.COMM_RANGE, line_of_sight=line_of_sight,
         prefer_shallow_repairs=ENABLE_HOP_DISTANCE_PARENT_SELECTION)
-    carry_global_route_evidence(global_recovery, branch_history, robots_by_id, previous_runtime=previous_runtime)
-    global_recovery.transfer_motion(anchor, robots_by_id, active_sessions, initial_follower_ids=initial_follower_ids)
-    if ENABLE_HOP_DISTANCE_PARENT_SELECTION and previous_runtime is None:
+    carry_global_route_evidence(global_recovery, branch_history, robots_by_id,
+                                global_recovery.target_ids, line_of_sight=line_of_sight)
+    global_recovery.transfer_motion(anchor, robots_by_id, global_recovery.target_ids,
+                                    active_sessions=active_sessions, branch_owners=branch_owners)
+    if ENABLE_HOP_DISTANCE_PARENT_SELECTION:
         global_recovery.runtime.queue_parent_review(global_recovery.runtime.active_ids, 'INITIAL')
     simulation_event(f'[GlobalTreeInitialized] session={global_recovery.context.session_id} '
           f'root={tree.root_id} connected={len(tree.connected_ids) - 1} '
           f'disconnected={len(tree.disconnected_ids)}')
+    return tree
 
 
 def run_global_recovery_substep(global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, dt, *,
-                                reference_density):
+                                reference_density, branch_history, line_of_sight, measured_tree=None):
     """Advance the shared planner and integrate each Global-owned robot once."""
     if global_recovery.phase is GlobalRecoveryPhase.COMPLETE:
         stop_anchor(anchor)
         return
+    if measured_tree is None:
+        deliveries = global_recovery.broadcast_due(
+            anchor, swarm_robots, now=environment.simulation_time, timeout=DMLST_MESSAGE_TIMEOUT,
+            line_of_sight=line_of_sight)
+        added = global_recovery.add_grm_targets(deliveries)
+        if added:
+            carry_global_route_evidence(global_recovery, branch_history, robots_by_id, added,
+                                        line_of_sight=line_of_sight)
+            global_recovery.transfer_motion(anchor, robots_by_id, added)
     runtime = global_recovery.runtime
     root_command = global_base_root_command(anchor, scan, dt)
     prepare_swarm_sph(swarm_robots, reference_density)
@@ -2925,14 +3006,27 @@ def run_global_recovery_substep(global_recovery, robots, robots_by_id, anchor, s
         runtime, robots, anchor, swarm_robots, boundary_context=None, state_deliveries={},
         current_time=environment.simulation_time, dt=dt,
         sph_accelerations={robot.robot_id: robot.acceleration.copy() for robot in swarm_robots},
-        root_command=root_command)
+        root_command=root_command, global_recovery=global_recovery, measured_tree=measured_tree,
+        sensor_line_of_sight=line_of_sight)
     # The shared joint preview checks all endpoint fractions. The physical
     # integrator also checks the live links before and after each committed pose.
     for rid in (anchor.robot_id, *sorted(global_recovery.target_ids)):
-        _, link_lost = apply_centralized_bfs_physics(
+        result, link_lost = apply_centralized_bfs_physics(
             robots_by_id[rid], runtime, commands, robots_by_id, anchor, swarm_robots, dt)
+        if rid == anchor.robot_id:
+            global_recovery.anchor_progress += result['realized_velocity'].rotate(-anchor.heading_deg).x * dt
         if link_lost:
             commands = {}
+    for robot in swarm_robots:
+        if robot.robot_id in global_recovery.target_ids:
+            continue
+        if (robot.role == 'NORMAL' and not robot.role_frozen
+                and not robot.recovery_boundary_static_hold and not robot.recovery_boundary_hold
+                and not robot.recovery_initial_shepherd_hold and not robot.recovery_filter_formation_hold
+                and robot.robot_id not in global_recovery.pending_hold_ids):
+            integrate_sph_only_robot(robot, dt)
+        else:
+            stop_static_boundary_motion(robot)
     global_recovery.observe_returns(anchor, robots_by_id, commands)
 
 
@@ -4234,21 +4328,30 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
         if robot_digest != saved.get('robot_digest', robot_digest):
             raise ValueError("Restored robot positions, velocities, roles or RMM state differ")
         if resume_global:
-            if global_recovery.legacy_marker_staging:
+            if not saved['dynamic_global']:
                 branch_history = (*global_recovery.transferred_sessions.values(),
                                   *completed_recovery_sessions.values())
                 previous_runtime = global_recovery.runtime
-                initial_follower_ids = global_recovery.upgrade_legacy_census(swarm_robots, dfs_branches, branch_history)
-                initialize_global_tree_and_transfer(
-                    global_recovery, robots, robots_by_id, anchor, branch_history, active_recovery_sessions,
-                    initial_follower_ids=initial_follower_ids, previous_runtime=previous_runtime)
+                global_recovery.upgrade_checkpoint(swarm_robots, dfs_branches, branch_history)
+                if (previous_runtime.target_ids != global_recovery.target_ids
+                        or previous_runtime.active_ids != global_recovery.target_ids):
+                    # Older staged checkpoints can have a Tree scope different from saved ownership.
+                    runtime = CentralizedBFSRuntime(global_recovery.context, global_recovery.target_ids,
+                                                    start_acknowledged=True, use_constraint_tree=True, moving_root=True)
+                    for attr in ('route_bearings', 'last_parent_bearing'):
+                        setattr(runtime, attr, {rid: evidence for rid, evidence in
+                                               getattr(previous_runtime, attr, {}).items()
+                                               if rid in runtime.target_ids})
+                    runtime.refresh_measured_graph(
+                        robots, comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+                        prefer_shallow_repairs=ENABLE_HOP_DISTANCE_PARENT_SELECTION)
+                    global_recovery.runtime = runtime
                 anchor_motion_mode = global_recovery.phase.value
-            else:
-                global_recovery.validate_tree()
-                if (global_recovery.target_ids != {robot.robot_id for robot in swarm_robots}
-                        or any(robot.role != 'NORMAL' or robot.role_frozen or robot.recovery_boundary_static_hold
-                               for robot in swarm_robots)):
-                    raise ValueError("Global checkpoint followers must match the released deployment census")
+            global_recovery.validate_tree()
+            global_recovery.validate_checkpoint_membership(robots_by_id)
+            if saved['dynamic_global'] and robot_recovery_owners != global_recovery.pending_branch_owners:
+                raise ValueError('Global checkpoint retained Branch ownership is inconsistent')
+            robot_recovery_owners = dict(global_recovery.pending_branch_owners)
         swarm_control.INITIAL_ANCHOR_ID = anchor.robot_id
         random.setstate(saved['random'])
         resume_substep = saved['next_substep']
@@ -4508,7 +4611,9 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
             swarm_sph_prepared = False
             legacy_recovery_to_start = None
             departing_recovery = None
-            robot_recovery_owners = recovery_motion_owners(active_recovery_sessions, swarm_robots)
+            robot_recovery_owners = (dict(global_recovery.pending_branch_owners)
+                                     if global_recovery is not None and global_recovery.owns_motion else
+                                     recovery_motion_owners(active_recovery_sessions, swarm_robots))
             exploration_swarm = [
                 robot for robot in swarm_robots
                 if robot_recovery_owners.get(robot.robot_id) in (None, recovery.session_id)
@@ -4531,27 +4636,29 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                     and (recovery.recovery_anchor_return_phase == 'JUNCTION_CENTERED'
                          or anchor_motion_mode in ('SELECT_NEXT_BRANCH', 'ROOT_WAIT_INITIAL_BOUNDARIES'))
                 ) if not global_recovery.owns_motion else False
-                if anchor_at_junction:
-                    branch_history = (*active_recovery_sessions.values(), *completed_recovery_sessions.values())
-                    if global_recovery.phase is GlobalRecoveryPhase.INITIALIZATION:
-                        global_recovery.phase = GlobalRecoveryPhase.TARGET_COLLECTION
-                    elif global_recovery.phase is GlobalRecoveryPhase.TARGET_COLLECTION:
-                        global_recovery.collect_targets(swarm_robots, dfs_branches, branch_history)
-                    elif global_recovery.phase is GlobalRecoveryPhase.TREE_INITIALIZATION:
+                if anchor_at_junction or global_recovery.owns_motion:
+                    environment.simulation_time += substep_dt
+                    line_of_sight = global_substep_line_of_sight()
+                    branch_history = (*active_recovery_sessions.values(), *completed_recovery_sessions.values(),
+                                      *global_recovery.transferred_sessions.values())
+                    measured_tree = None
+                    if anchor_at_junction:
                         stop_anchor(anchor)
                         root_setup = dfs_branches.junction_setups[dfs_branches.root_junction_id]
                         anchor_yaw_deg = (root_setup.return_yaw_deg if root_setup.return_yaw_deg is not None
                                           else normalize_angle(root_setup.reference_yaw_deg + 180.0))
-                        initialize_global_tree_and_transfer(
-                            global_recovery, robots, robots_by_id, anchor, branch_history, active_recovery_sessions)
-                        robot_recovery_owners = {}
-                if global_recovery.owns_motion:
-                    environment.simulation_time += substep_dt
+                        anchor.heading_deg = anchor_yaw_deg
+                        measured_tree = initialize_global_tree_and_transfer(
+                            global_recovery, robots, robots_by_id, anchor, swarm_robots, dfs_branches,
+                            branch_history, active_recovery_sessions, robot_recovery_owners,
+                            line_of_sight=line_of_sight)
                     anchor.heading_deg = anchor_yaw_deg
                     scan = anchor_lidar.scan(anchor.position, anchor_yaw_deg)
                     run_global_recovery_substep(
                         global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, substep_dt,
-                        reference_density=reference_density)
+                        reference_density=reference_density, branch_history=branch_history, measured_tree=measured_tree,
+                        line_of_sight=line_of_sight)
+                    robot_recovery_owners = dict(global_recovery.pending_branch_owners)
                     anchor_motion_mode = global_recovery.phase.value
                     if save_global_checkpoint:
                         digest = save_checkpoint(

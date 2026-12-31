@@ -4,7 +4,7 @@ This module computes a command only. The caller captures local observations
 for the same step and must still run the existing physical collision checks.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from types import SimpleNamespace
 
@@ -27,7 +27,8 @@ def compute_bfs_local_avoidance(snapshot, graph_input, robot_id, parent_observat
                                 obstacle_observation, *, observation_generation,
                                 robot_radius, recovery_speed, dt, communication_range,
                                 safe_communication_range, previous_avoidance_bearing=None,
-                                contact_directions=(), physical_wall_risk=None, collect_alternatives=False):
+                                contact_directions=(), physical_wall_risk=None, collect_alternatives=False,
+                                navigation_direction=None):
     """Run Parent Following then the existing local avoidance candidate search.
 
     Obstacles and Parent positions must be freshly sensed in the same local
@@ -40,13 +41,18 @@ def compute_bfs_local_avoidance(snapshot, graph_input, robot_id, parent_observat
     zero = (0.0, 0.0)
     contact = nominal.reason in ('PARENT_STOP_DISTANCE', 'ZERO_PARENT_DIRECTION')
     targets = []
-    if nominal.velocity_local != zero:
-        targets.append((nominal.velocity_local, False))
-    if recovery_speed > 0 and (contact or nominal.reason == 'FOLLOW_PARENT'):
-        targets.extend((target, True) for target in parent_contact_targets(contact_directions, recovery_speed))
+    if navigation_direction is not None and (contact or nominal.reason == 'FOLLOW_PARENT'):
+        targets.extend((target, True) for target in parent_contact_targets((navigation_direction,), recovery_speed))
+    else:
+        if nominal.velocity_local != zero:
+            targets.append((nominal.velocity_local, False))
+        if recovery_speed > 0 and (contact or nominal.reason == 'FOLLOW_PARENT'):
+            targets.extend((target, True) for target in parent_contact_targets(contact_directions, recovery_speed))
     if not targets:
         reason = f'{nominal.reason}:NO_CONTACT_GUIDANCE' if contact and physical_wall_risk is not None else nominal.reason
         return BFSLocalAvoidanceCommand(zero, zero, nominal.parent_id, reason, None)
+    if navigation_direction is not None:
+        nominal = replace(nominal, velocity_local=targets[0][0])
 
     from .config import DMLST_AVOIDANCE_COLLISION_MARGIN, DMLST_AVOIDANCE_PREDICTION_TIME
     from .dmlst_collision_avoidance import choose_local_avoidance_velocity
@@ -89,6 +95,8 @@ def compute_bfs_local_avoidance(snapshot, graph_input, robot_id, parent_observat
             targets.extend((target, True) for target in parent_contact_targets(((px, py),), recovery_speed))
 
     def candidate_risk(velocity):
+        if navigation_direction is not None and sum(v * d for v, d in zip(velocity, navigation_direction)) < 0:
+            return 'GLOBAL_ROUTE_NO_PROGRESS'
         if release:
             limited = limit_parent_approach(velocity, parent_observation, robot_radius, dt)
             if math.dist(limited, velocity) > 1e-10:
@@ -144,6 +152,9 @@ def compute_bfs_local_avoidance(snapshot, graph_input, robot_id, parent_observat
         return BFSLocalAvoidanceCommand(zero, nominal.velocity_local, nominal.parent_id,
                                        'PARENT_RANGE_EXCEEDED', result)
     if release:
+        if navigation_direction is not None:
+            return BFSLocalAvoidanceCommand(result.corrected_velocity_local, nominal.velocity_local, nominal.parent_id,
+                                            'GLOBAL_ROUTE', result, alternatives=options)
         note = nominal.reason if contact else 'PARENT_APPROACH_LIMIT'
         return BFSLocalAvoidanceCommand(result.corrected_velocity_local, heading, nominal.parent_id,
                                         'PARENT_CONTACT_RELEASE', result, note, options)
