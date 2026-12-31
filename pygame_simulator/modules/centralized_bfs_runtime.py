@@ -169,7 +169,8 @@ class CentralizedBFSRuntime:
         self.target_ids |= ids
         self.active_ids.update(ids)
 
-    def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight, prefer_shallow_repairs=False):
+    def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight,
+                prefer_shallow_repairs=False, review_parent_changes=False):
         ctx = self.context
         if (root is None or root.robot_id != ctx.root_id
                 or (not self.moving_root and (root.role != 'MARKER'
@@ -191,9 +192,10 @@ class CentralizedBFSRuntime:
                 raise ValueError('target membership changed')
         return self.refresh_measured_graph(
             robots, comm_range=comm_range, line_of_sight=line_of_sight,
-            prefer_shallow_repairs=prefer_shallow_repairs)
+            prefer_shallow_repairs=prefer_shallow_repairs, review_parent_changes=review_parent_changes)
 
-    def refresh_measured_graph(self, robots, *, comm_range, line_of_sight, prefer_shallow_repairs=False):
+    def refresh_measured_graph(self, robots, *, comm_range, line_of_sight,
+                               prefer_shallow_repairs=False, review_parent_changes=False):
         """Refresh the measured graph, including a staged Global ownership transfer."""
         ctx = self.context
         graph = build_connectivity_graph(
@@ -208,9 +210,10 @@ class CentralizedBFSRuntime:
                 allow_target_additions=self.moving_root, prefer_shallow_repairs=prefer_shallow_repairs)
         else:
             candidate = self.tree.update_graph(data, generation=self.generation + 1)
+        review_repairs = self.uses_constraint_tree and (review_parent_changes or prefer_shallow_repairs)
         if before is not None:
             shared = before.participant_ids & candidate.participant_ids
-            if self.uses_constraint_tree and prefer_shallow_repairs:
+            if review_repairs:
                 changed_parents = {rid for rid in shared - {ctx.root_id}
                                    if before.parent_by_id[rid] != candidate.parent_by_id[rid]}
                 self.parent_switches += len(changed_parents)
@@ -239,7 +242,7 @@ class CentralizedBFSRuntime:
                                  if before is not None else frozenset())
             self.newly_detached_ids = (before.connected_ids & candidate.disconnected_ids
                                        if before is not None else candidate.disconnected_ids)
-            if prefer_shallow_repairs and before is not None:
+            if review_repairs and before is not None:
                 repaired = candidate.connected_ids & (changed_parents | (candidate.participant_ids - shared))
                 if repaired:
                     self.queue_parent_review(repaired, 'REPAIR')
@@ -370,7 +373,7 @@ class CentralizedBFSRuntime:
                      or getattr(robots_by_id[rid], 'role_frozen', False))
         }
 
-    def release_boundary(self, robot, *, prefer_shallow_repairs=False):
+    def release_boundary(self, robot, *, prefer_shallow_repairs=False, review_parent_changes=False):
         """Release a connected navigator once the caller has fresh exit guidance."""
         rid = robot.robot_id
         snapshot = self.tree.snapshot
@@ -378,9 +381,10 @@ class CentralizedBFSRuntime:
                 or getattr(robot, 'recovery_boundary_hold', False)
                 or not boundary_tree_exit_allowed(robot, self.context)):
             return False
-        return self._exit_tree(robot, prefer_shallow_repairs=prefer_shallow_repairs)
+        return self._exit_tree(robot, prefer_shallow_repairs=prefer_shallow_repairs,
+                               review_parent_changes=review_parent_changes)
 
-    def exit_arrived(self, robot, *, prefer_shallow_repairs=False):
+    def exit_arrived(self, robot, *, prefer_shallow_repairs=False, review_parent_changes=False):
         """Commit a Tree without this arrived relay only if reachability is preserved."""
         if (self.moving_root or getattr(robot, 'recovery_initial_shepherd_hold', False)
                 or getattr(robot, 'role_frozen', False)
@@ -393,12 +397,13 @@ class CentralizedBFSRuntime:
         if rid not in self.junction_approach_ids:
             snapshot = self.tree.snapshot
             if (snapshot is None or rid not in snapshot.connected_ids
-                    or not self._exit_tree(robot, prefer_shallow_repairs=prefer_shallow_repairs)):
+                    or not self._exit_tree(robot, prefer_shallow_repairs=prefer_shallow_repairs,
+                                           review_parent_changes=review_parent_changes)):
                 return False
         self.boundary_ids.discard(rid)
         return True
 
-    def _exit_tree(self, robot, *, prefer_shallow_repairs=False):
+    def _exit_tree(self, robot, *, prefer_shallow_repairs=False, review_parent_changes=False):
         rid = robot.robot_id
         if (self.tree.snapshot is None or self.graph_input is None or rid not in self.active_ids
                 or not getattr(robot, 'recovery_target_member', False)
@@ -433,7 +438,7 @@ class CentralizedBFSRuntime:
                                     for node in remaining)
         self.role_switches += sum(before.node_state_by_id[node] != candidate.node_state_by_id[node]
                                   for node in remaining)
-        if self.uses_constraint_tree and prefer_shallow_repairs:
+        if self.uses_constraint_tree and (review_parent_changes or prefer_shallow_repairs):
             getattr(self, 'pending_parent_reviews', {}).pop(rid, None)
             repaired = {node for node in remaining & candidate.connected_ids
                         if before.parent_by_id[node] != candidate.parent_by_id[node]}
