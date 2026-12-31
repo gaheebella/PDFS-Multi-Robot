@@ -464,7 +464,7 @@ def build_constraint_reparent_candidate(data, snapshot, node, parent, *, anchor_
     return ConstraintReparentCandidate(snapshot, candidate)
 
 
-def _repair_constraint_parents(data, previous, *, detached_links=()):
+def _repair_constraint_parents(data, previous, *, detached_links=(), prefer_shallow_repairs=False):
     """Keep the live parent forest and attach orphan components to the root."""
     graph = data.connectivity_graph
     nodes = data.participant_ids
@@ -501,18 +501,28 @@ def _repair_constraint_parents(data, previous, *, detached_links=()):
     rooted = set()
     pending = deque([data.root_id])
     frontier = []
+    rooted_depths = {} if prefer_shallow_repairs else None
     while pending or frontier:
         while pending:
             node = pending.popleft()
             rooted.add(node)
+            if rooted_depths is not None:
+                parent = parents[node]
+                rooted_depths[node] = 0 if parent is None else rooted_depths[parent] + 1
             pending.extend(children[node])
             for neighbor in graph[node] - rooted:
                 # Attach at the old component root when possible so every
                 # surviving parent within that component can be retained.
-                heappush(frontier, (parents[neighbor] is not None, neighbor, node))
+                if rooted_depths is not None:
+                    heappush(frontier, (parents[neighbor] is not None, rooted_depths[node] + 1, neighbor, node))
+                else:
+                    heappush(frontier, (parents[neighbor] is not None, neighbor, node))
         if not frontier:
             break
-        _, node, parent = heappop(frontier)
+        if rooted_depths is not None:
+            _, _, node, parent = heappop(frontier)
+        else:
+            _, node, parent = heappop(frontier)
         if node in rooted:
             continue
         pending.append(node)
@@ -535,7 +545,7 @@ def _repair_constraint_parents(data, previous, *, detached_links=()):
 
 
 def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id, generation,
-                             detached_links=(), allow_target_additions=False):
+                             detached_links=(), allow_target_additions=False, prefer_shallow_repairs=False):
     """Initialize from BFS or repair the last validated tree on a newer graph."""
     if not isinstance(data, BFSRecoveryInput):
         raise TypeError("data must be BFSRecoveryInput")
@@ -554,7 +564,8 @@ def maintain_constraint_tree(data: BFSRecoveryInput, previous=None, *, anchor_id
             raise ValueError("recovery context or target scope changed")
         if previous.generation is None or generation <= previous.generation:
             raise ValueError("generation must increase")
-        parents = _repair_constraint_parents(data, previous, detached_links=detached_links)
+        parents = _repair_constraint_parents(
+            data, previous, detached_links=detached_links, prefer_shallow_repairs=prefer_shallow_repairs)
     result = build_constraint_tree(data, parents, anchor_id=anchor_id, generation=generation)
     validate_constraint_tree_snapshot(data, result, anchor_id=anchor_id)
     return result
@@ -576,10 +587,11 @@ class DynamicConstraintTree:
     def graph_input(self):
         return self._data
 
-    def update_graph(self, data, *, generation, detached_links=(), allow_target_additions=False):
+    def update_graph(self, data, *, generation, detached_links=(), allow_target_additions=False,
+                     prefer_shallow_repairs=False):
         snapshot = maintain_constraint_tree(
             data, self.snapshot, anchor_id=self._anchor_id, generation=generation, detached_links=detached_links,
-            allow_target_additions=allow_target_additions,
+            allow_target_additions=allow_target_additions, prefer_shallow_repairs=prefer_shallow_repairs,
         )
         self._data, self._snapshot = data, snapshot
         return snapshot

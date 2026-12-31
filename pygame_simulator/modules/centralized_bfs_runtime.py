@@ -152,7 +152,14 @@ class CentralizedBFSRuntime:
         )
         return ConstraintReparentCandidate(current, candidate)
 
-    def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight):
+    def queue_parent_review(self, ids, reason):
+        """Remember review work only. Safety and scores never survive a planning round."""
+        if not hasattr(self, 'pending_parent_reviews'):
+            self.pending_parent_reviews = {}
+        for rid in ids:
+            self.pending_parent_reviews[rid] = (reason, set())
+
+    def refresh(self, robots, *, root, anchor_id, comm_range, line_of_sight, prefer_shallow_repairs=False):
         ctx = self.context
         if (root is None or root.robot_id != ctx.root_id
                 or (not self.moving_root and (root.role != 'MARKER'
@@ -172,9 +179,11 @@ class CentralizedBFSRuntime:
                      and getattr(robot, 'recovery_target_session_id', None) == ctx.session_id)
             if not owned:
                 raise ValueError('target membership changed')
-        return self.refresh_measured_graph(robots, comm_range=comm_range, line_of_sight=line_of_sight)
+        return self.refresh_measured_graph(
+            robots, comm_range=comm_range, line_of_sight=line_of_sight,
+            prefer_shallow_repairs=prefer_shallow_repairs)
 
-    def refresh_measured_graph(self, robots, *, comm_range, line_of_sight):
+    def refresh_measured_graph(self, robots, *, comm_range, line_of_sight, prefer_shallow_repairs=False):
         """Refresh the measured graph, including a staged Global ownership transfer."""
         ctx = self.context
         graph = build_connectivity_graph(
@@ -186,13 +195,18 @@ class CentralizedBFSRuntime:
             prior_links = getattr(self, 'detached_links', ())
             candidate = self.tree.update_graph(
                 data, generation=self.generation + 1, detached_links=prior_links,
-                allow_target_additions=self.moving_root)
+                allow_target_additions=self.moving_root, prefer_shallow_repairs=prefer_shallow_repairs)
         else:
             candidate = self.tree.update_graph(data, generation=self.generation + 1)
         if before is not None:
             shared = before.participant_ids & candidate.participant_ids
-            self.parent_switches += sum(before.parent_by_id[i] != candidate.parent_by_id[i]
-                                        for i in shared if i != ctx.root_id)
+            if self.uses_constraint_tree and prefer_shallow_repairs:
+                changed_parents = {rid for rid in shared - {ctx.root_id}
+                                   if before.parent_by_id[rid] != candidate.parent_by_id[rid]}
+                self.parent_switches += len(changed_parents)
+            else:
+                self.parent_switches += sum(before.parent_by_id[i] != candidate.parent_by_id[i]
+                                            for i in shared if i != ctx.root_id)
             self.role_switches += sum(before.node_state_by_id[i] != candidate.node_state_by_id[i]
                                       for i in shared if i != ctx.root_id)
         self.generation += 1
@@ -215,6 +229,10 @@ class CentralizedBFSRuntime:
                                  if before is not None else frozenset())
             self.newly_detached_ids = (before.connected_ids & candidate.disconnected_ids
                                        if before is not None else candidate.disconnected_ids)
+            if prefer_shallow_repairs and before is not None:
+                repaired = candidate.connected_ids & (changed_parents | (candidate.participant_ids - shared))
+                if repaired:
+                    self.queue_parent_review(repaired, 'REPAIR')
             self.reconnection_states = dict.fromkeys(candidate.disconnected_ids, 'WAITING_FOR_GUIDANCE')
             if not hasattr(self, 'last_parent_bearing'):
                 self.last_parent_bearing = {}

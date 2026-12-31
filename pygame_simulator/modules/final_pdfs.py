@@ -244,7 +244,7 @@ from pygame_simulator.modules.recovery_boundary import (
 from pygame_simulator.modules.centralized_bfs_local_safety import (
     LocalSafetyObservation, bfs_risk_categories, local_wall_motion_risk,
     motion_safe_radio_graph, preserve_unresolved_joint_risks, recovery_motion_score,
-    recovery_reparent_nodes, rotate_recovery_ids,
+    recovery_parent_selection_key, recovery_reparent_nodes, rotate_recovery_ids,
     search_feasible_joint_motion,
     validate_local_joint_commands,
     swept_link_risk,
@@ -1571,6 +1571,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
     """Build one physics-substep BFS snapshot and independent local commands."""
     context = runtime.context
     constraint_mode = runtime.uses_constraint_tree
+    ranked_parent_selection = constraint_mode and ENABLE_HOP_DISTANCE_PARENT_SELECTION
     moving_root = runtime.moving_root
     if completion_ledger is not None and not runtime.matches_completion_ledger(completion_ledger):
         raise ValueError("BFS completion ledger does not match the frozen Recovery targets")
@@ -1578,7 +1579,8 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
     root = by_id.get(context.root_id)
     tree = runtime.refresh(robots, root=root, anchor_id=anchor.robot_id,
                            comm_range=environment.COMM_RANGE,
-                           line_of_sight=_marker_sensor_line_of_sight)
+                           line_of_sight=_marker_sensor_line_of_sight,
+                           prefer_shallow_repairs=ranked_parent_selection)
     live_edges = runtime.graph_input.connectivity_graph
     detached_links = runtime.detached_links if constraint_mode else ()
     if ENABLE_SIMULATION_EVENT_LOG and constraint_mode and (runtime.repaired_parent_ids or runtime.rejoined_ids or runtime.newly_detached_ids):
@@ -1940,7 +1942,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             tracking_by_plan[id(plan)] = tracking_vectors.get(rid)
         return plan
 
-    def follow_all(candidate, graph_input, previous=None):
+    def follow_all(candidate, graph_input, previous=None, *, replan_ids=()):
         if previous is not None:
             validate_plan_snapshot(graph_input, candidate)
         result = {}
@@ -1949,6 +1951,7 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             planned_ids = planned_ids | {context.root_id}
         for rid in sorted(planned_ids):
             if (previous is not None
+                    and rid not in replan_ids
                     and candidate.parent_by_id.get(rid) == previous.parent_by_id.get(rid)
                     and candidate.node_state_by_id.get(rid) == previous.node_state_by_id.get(rid)
                     and (not constraint_mode
@@ -2121,32 +2124,43 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
             runtime.constraint_child_cursor = {}
         parent_evaluations = 0
         best = None
-        for focus in rotate_recovery_ids(at_risk, parent_cursor)[:parent_budget]:
-            if parent_evaluations >= parent_budget:
-                break
-            runtime.constraint_reparent_cursor = focus
-            reparent_ids = rotate_recovery_ids(recovery_reparent_nodes(focus, joint.blocked_links),
-                                              runtime.constraint_child_cursor.get(focus))
-            # Rotate among a mover and its limiting children, then among live
-            # neighbors. A dense neighborhood cannot consume the round.
-            attempts = []
-            for rid in reparent_ids:
-                if rid in last_switch and current_time - last_switch[rid] < DMLST_MESSAGE_TIMEOUT:
-                    if metrics is not None:
-                        metrics.reparent_budget['hysteresis_deferred'] += 1
-                    continue
-                old = tree.parent_by_id[rid]
-                peers = rotate_recovery_ids(live.connectivity_graph[rid] - {old},
-                                            runtime.constraint_neighbor_cursor.get(rid))
-                if peers:
-                    attempts.append((rid, old, peers[0]))
-                if len(attempts) == 2:
-                    break
-            for rid, old, pid in attempts[:parent_budget - parent_evaluations]:
-                parent_evaluations += 1
-                runtime.constraint_neighbor_cursor[rid] = pid
-                runtime.constraint_child_cursor[focus] = rid
-                source = 'limiting_child' if rid != focus else 'alternative'
+        if ranked_parent_selection:
+            score_args = dict(dt=dt, comm_range=environment.COMM_RANGE, baseline=joint.commands,
+                              protected_links=detached_links)
+            minimum_gain = 0.025 * DMLST_MAX_SPEED * dt
+            reviews = getattr(runtime, 'pending_parent_reviews', {})
+            for rid in tuple(reviews):
+                if rid not in runtime.active_ids or rid in runtime.static_boundary_ids:
+                    del reviews[rid]
+            if not hasattr(runtime, 'constraint_neighbor_evaluated'):
+                runtime.constraint_neighbor_evaluated = {}
+            evaluated_neighbors = runtime.constraint_neighbor_evaluated
+            for rid in evaluated_neighbors.keys() - runtime.active_ids:
+                del evaluated_neighbors[rid]
+
+            def ranked_peers(rid, *, initial):
+                local = observations[rid].neighbors
+                peers = []
+                for pid in live.connectivity_graph[rid] & tree.connected_ids:
+                    if pid == rid:
+                        continue
+                    if initial and tree.bfs_hop_by_id[pid] != tree.bfs_hop_by_id[rid] - 1:
+                        continue
+                    observed = local.get(pid)
+                    if (observed is None or not 0 <= observed.distance <= environment.COMM_RANGE
+                            or not math.isfinite(observed.relative_heading)
+                            or not all(math.isfinite(value) for value in observed.relative_position)):
+                        continue
+                    depth = tree.tree_depth_by_id[pid] + 1
+                    if not initial or depth == tree.bfs_hop_by_id[rid]:
+                        peers.append((depth, observed.distance, pid))
+                return sorted(peers)
+
+            def advances(command, goal):
+                return sum(speed * direction for speed, direction in zip(command, goal)) > 0.0
+
+            def assess_ranked_parent(focus, rid, old, option, source, *, initial):
+                depth, distance, pid = option
                 try:
                     proposal = build_constraint_reparent_candidate(
                         live, tree, rid, pid, anchor_id=runtime.excluded_anchor_id)
@@ -2154,38 +2168,233 @@ def run_centralized_bfs_recovery_round(runtime, robots, anchor, swarm_robots, *,
                     if metrics is not None:
                         metrics.parent_outcomes[f'{source}/INVALID_TREE'] += 1
                         metrics.parent_outcomes[f'constraint_rejected/{error}'] += 1
-                    continue
+                    return None
                 candidate = proposal.snapshot
-                replans = follow_all(candidate, live, previous=tree)
+                if candidate.tree_depth_by_id[rid] != depth or candidate.connected_ids != tree.connected_ids:
+                    return None
+                affected_plans = {rid, old, pid} | tree.children_by_id[rid]
+                replans = follow_all(candidate, live, previous=tree, replan_ids=affected_plans)
                 velocities = {node: (replan.velocity_local if node == focus or replan is not plans.get(node)
                                      else joint.commands.get(node, (0, 0)))
                               for node, replan in replans.items()}
                 checked = check(candidate, velocities)
-                if (checked.blocked_ids - joint.blocked_ids
-                        or checked.commands.get(focus, (0, 0)) == (0, 0)):
+                if (focus in checked.blocked_ids or checked.blocked_ids - joint.blocked_ids
+                        or checked.blocked_links - joint.blocked_links
+                        or any(velocity != (0, 0) and checked.commands.get(node, (0, 0)) == (0, 0)
+                               for node, velocity in joint.commands.items())):
                     log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'JOINT_REJECTED')
-                    continue
+                    return None
                 affected = {node for node in commands.keys() | velocities.keys()
                             if joint.commands.get(node, (0, 0)) != checked.commands.get(node, (0, 0))}
+                affected.add(focus)
                 trial_goals = dict(goals)
                 for node in affected & replans.keys():
-                    if node == rid or trial_goals.get(node, (0, 0)) == (0, 0):
+                    if (node == rid and not initial) or goals.get(node, (0, 0)) == (0, 0):
                         trial_goals[node] = replans[node].nominal_velocity_local
-                score_args = dict(dt=dt, comm_range=environment.COMM_RANGE, baseline=joint.commands,
-                                  protected_links=detached_links)
+                focus_goal = goals.get(focus, (0, 0))
+                if focus_goal == (0, 0):
+                    focus_goal = trial_goals.get(focus, (0, 0))
+                if not advances(checked.commands.get(focus, (0, 0)), focus_goal):
+                    log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'NO_GUIDED_MOTION')
+                    return None
                 before = recovery_motion_score(tree, observations, joint.commands, goals, affected, **score_args)
                 after = recovery_motion_score(candidate, observations, checked.commands, trial_goals, affected, **score_args)
-                extra_depth = max(0, candidate.tree_depth_by_id[rid] - tree.tree_depth_by_id[rid])
-                gain = tuple(a - b for a, b in zip(after, before)) + (-extra_depth,)
-                minimum_gain = 0.025 * DMLST_MAX_SPEED * dt
-                if gain[0] <= minimum_gain:
+                improvement = after[0] - before[0]
+                if not initial and improvement <= minimum_gain:
                     log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'NO_MOTION_GAIN')
-                    continue
+                    return None
+                if initial:
+                    score = recovery_motion_score(candidate, observations, checked.commands, trial_goals,
+                                                  {focus}, **score_args)
+                    progress = score[0]
+                else:
+                    score, progress = after, improvement
+                key = recovery_parent_selection_key(depth, distance, progress, score, pid, initial=initial)
                 log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'FEASIBLE')
-                if best is None or gain > best[0]:
-                    best = gain, proposal, replans, checked, source, rid, old, pid
+                return key, proposal, replans, checked, source, rid, old, pid, improvement, focus
+
+            review_focuses = reviews.keys() & plans.keys() & tree.connected_ids
+            for focus in rotate_recovery_ids(at_risk | review_focuses, parent_cursor)[:parent_budget]:
+                if parent_evaluations >= parent_budget:
+                    break
+                runtime.constraint_reparent_cursor = focus
+                review = reviews.get(focus)
+                children = ([focus] if review is not None else rotate_recovery_ids(
+                    recovery_reparent_nodes(focus, joint.blocked_links), runtime.constraint_child_cursor.get(focus)))
+                focus_budget = parent_budget if review is not None else min(parent_budget, parent_evaluations + 2)
+                for rid in children:
+                    if parent_evaluations >= focus_budget:
+                        break
+                    if rid not in plans or rid not in tree.connected_ids or rid == context.root_id:
+                        continue
+                    if rid in last_switch and current_time - last_switch[rid] < DMLST_MESSAGE_TIMEOUT:
+                        if metrics is not None:
+                            metrics.reparent_budget['hysteresis_deferred'] += 1
+                        continue
+                    old = tree.parent_by_id[rid]
+                    initial = review is not None and review[0] == 'INITIAL'
+                    source = (review[0].lower() if review is not None else
+                              'limiting_child' if rid != focus else 'alternative')
+                    ordered = ranked_peers(rid, initial=initial)
+                    incumbent = next((option for option in ordered if option[2] == old), None)
+                    options = [option for option in ordered if option[2] != old]
+                    if not options:
+                        if review is not None:
+                            reviews.pop(rid, None)
+                        evaluated_neighbors.pop(rid, None)
+                        continue
+                    incumbent_key = None
+                    if initial and incumbent is not None and rid not in joint.blocked_ids and advances(
+                            joint.commands.get(rid, (0, 0)), goals.get(rid, (0, 0))):
+                        score = recovery_motion_score(tree, observations, joint.commands, goals, {rid}, **score_args)
+                        incumbent_key = recovery_parent_selection_key(
+                            incumbent[0], incumbent[1], score[0], score, old, initial=True)
+                    if review is not None:
+                        visited = review[1]
+                    else:
+                        # Keep a bounded sweep of IDs, never a previous safety result.
+                        # A change in distances cannot starve an unserved neighbor.
+                        visited = evaluated_neighbors.setdefault(rid, set())
+                    visited.intersection_update(option[2] for option in options)
+                    if review is None and len(visited) == len(options):
+                        visited.clear()
+                    trials = [option for option in options if option[2] not in visited]
+
+                    child_best = None
+                    assessed_ids = set()
+                    for option in trials[:focus_budget - parent_evaluations]:
+                        pid = option[2]
+                        if initial and ((incumbent_key is not None and option[:2] > incumbent_key[:2])
+                                        or (child_best is not None and option[:2] > child_best[0][:2])):
+                            break  # Later trials cannot outrank a feasible nearer Parent.
+                        parent_evaluations += 1
+                        runtime.constraint_neighbor_cursor[rid] = pid
+                        runtime.constraint_child_cursor[focus] = rid
+                        visited.add(pid)
+                        assessed_ids.add(pid)
+                        result = assess_ranked_parent(focus, rid, old, option, source, initial=initial)
+                        if result is not None and (child_best is None or result[0] < child_best[0]):
+                            child_best = result
+
+                    if initial:
+                        # An earlier attempt is not safety evidence at the current pose.
+                        # Publish only if every potentially better rank prefix was evaluated now.
+                        if child_best is not None and (
+                                (incumbent_key is not None and incumbent_key <= child_best[0])
+                                or any(option[:2] <= child_best[0][:2] and option[2] not in assessed_ids
+                                       for option in options)):
+                            child_best = None
+                    if review is not None and (all(option[2] in visited for option in options)
+                            or (initial and incumbent_key is not None
+                                and all(option[2] in visited or option[:2] > incumbent_key[:2]
+                                        for option in options))):
+                        reviews.pop(rid, None)
+                    if child_best is not None:
+                        best = child_best
+                        break
+                if best is not None:
+                    break
+        else:
+            for focus in rotate_recovery_ids(at_risk, parent_cursor)[:parent_budget]:
+                if parent_evaluations >= parent_budget:
+                    break
+                runtime.constraint_reparent_cursor = focus
+                reparent_ids = rotate_recovery_ids(recovery_reparent_nodes(focus, joint.blocked_links),
+                                                  runtime.constraint_child_cursor.get(focus))
+                # Rotate among a mover and its limiting children, then among live
+                # neighbors. A dense neighborhood cannot consume the round.
+                attempts = []
+                for rid in reparent_ids:
+                    if rid in last_switch and current_time - last_switch[rid] < DMLST_MESSAGE_TIMEOUT:
+                        if metrics is not None:
+                            metrics.reparent_budget['hysteresis_deferred'] += 1
+                        continue
+                    old = tree.parent_by_id[rid]
+                    peers = rotate_recovery_ids(live.connectivity_graph[rid] - {old},
+                                                runtime.constraint_neighbor_cursor.get(rid))
+                    if peers:
+                        attempts.append((rid, old, peers[0]))
+                    if len(attempts) == 2:
+                        break
+                for rid, old, pid in attempts[:parent_budget - parent_evaluations]:
+                    parent_evaluations += 1
+                    runtime.constraint_neighbor_cursor[rid] = pid
+                    runtime.constraint_child_cursor[focus] = rid
+                    source = 'limiting_child' if rid != focus else 'alternative'
+                    try:
+                        proposal = build_constraint_reparent_candidate(
+                            live, tree, rid, pid, anchor_id=runtime.excluded_anchor_id)
+                    except ValueError as error:
+                        if metrics is not None:
+                            metrics.parent_outcomes[f'{source}/INVALID_TREE'] += 1
+                            metrics.parent_outcomes[f'constraint_rejected/{error}'] += 1
+                        continue
+                    candidate = proposal.snapshot
+                    replans = follow_all(candidate, live, previous=tree)
+                    velocities = {node: (replan.velocity_local if node == focus or replan is not plans.get(node)
+                                         else joint.commands.get(node, (0, 0)))
+                                  for node, replan in replans.items()}
+                    checked = check(candidate, velocities)
+                    if (checked.blocked_ids - joint.blocked_ids
+                            or checked.commands.get(focus, (0, 0)) == (0, 0)):
+                        log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'JOINT_REJECTED')
+                        continue
+                    affected = {node for node in commands.keys() | velocities.keys()
+                                if joint.commands.get(node, (0, 0)) != checked.commands.get(node, (0, 0))}
+                    trial_goals = dict(goals)
+                    for node in affected & replans.keys():
+                        if node == rid or trial_goals.get(node, (0, 0)) == (0, 0):
+                            trial_goals[node] = replans[node].nominal_velocity_local
+                    score_args = dict(dt=dt, comm_range=environment.COMM_RANGE, baseline=joint.commands,
+                                      protected_links=detached_links)
+                    before = recovery_motion_score(tree, observations, joint.commands, goals, affected, **score_args)
+                    after = recovery_motion_score(candidate, observations, checked.commands, trial_goals, affected, **score_args)
+                    extra_depth = max(0, candidate.tree_depth_by_id[rid] - tree.tree_depth_by_id[rid])
+                    gain = tuple(a - b for a, b in zip(after, before)) + (-extra_depth,)
+                    minimum_gain = 0.025 * DMLST_MAX_SPEED * dt
+                    if gain[0] <= minimum_gain:
+                        log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'NO_MOTION_GAIN')
+                        continue
+                    log_candidate(source, rid, old, pid, candidate, replans.get(rid), checked, 'FEASIBLE')
+                    if best is None or gain > best[0]:
+                        best = gain, proposal, replans, checked, source, rid, old, pid
         if metrics is not None:
             metrics.reparent_budget['constraint_trials'] += parent_evaluations
+        if ranked_parent_selection and best is not None:
+            old_tree = tree
+            _, proposal, selected_plans, checked, source, rid, old, pid, improvement, focus = best
+            try:
+                tree = runtime.tree.publish_reparent(proposal)
+            except ValueError:
+                log_candidate(source, rid, old, pid, proposal.snapshot, selected_plans.get(rid),
+                              checked, 'PUBLICATION_REJECTED')
+                if source in ('initial', 'repair'):
+                    runtime.queue_parent_review({rid}, source.upper())
+                if runtime.tree.snapshot is not old_tree:
+                    # The retained commands also belong to the old revision.
+                    return runtime.tree.snapshot, {}
+            else:
+                last_switch[rid] = current_time
+                runtime.last_constraint_parent_switch = last_switch
+                runtime.parent_switches += 1
+                reviews.pop(rid, None)
+                evaluated_neighbors.pop(rid, None)
+                log_candidate(source, rid, old, pid, tree, selected_plans.get(rid), checked, 'SELECTED')
+                if ENABLE_SIMULATION_EVENT_LOG:
+                    old_observation = observations[rid].neighbors.get(old)
+                    trigger = (plans[focus].reason if source in ('alternative', 'limiting_child')
+                               else source.upper())
+                    simulation_event(
+                        f'[RecoveryParentSelection] session={context.session_id} branch={context.branch_id} '
+                        f'robot={rid} old={old} new={pid} t={current_time:.6f} '
+                        f'old_depth={old_tree.tree_depth_by_id[rid]} new_depth={tree.tree_depth_by_id[rid]} '
+                        f'old_distance={getattr(old_observation, "distance", None)} '
+                        f'new_distance={observations[rid].neighbors[pid].distance:.6f} '
+                        f'improvement={improvement:.9f} reason={source} focus={focus} prior_motion={trigger}')
+                plans = selected_plans
+                commands = checked.commands
+                joint = preserve_unresolved_joint_risks(tree, joint, checked, protected_links=detached_links)
+            best = None
         if best is not None:
             _, proposal, plans, checked, source, rid, old, pid = best
             tree = runtime.tree.publish_reparent(proposal)
@@ -2622,24 +2831,31 @@ def initialize_global_tree_and_transfer(global_recovery, robots, robots_by_id, a
                                         active_sessions, *, initial_follower_ids=None, previous_runtime=None):
     # The measured graph uses current positions. Validate it before releasing roles.
     tree = global_recovery.runtime.refresh_measured_graph(
-        robots, comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+        robots, comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+        prefer_shallow_repairs=ENABLE_HOP_DISTANCE_PARENT_SELECTION)
     carry_global_route_evidence(global_recovery, branch_history, robots_by_id, previous_runtime=previous_runtime)
     global_recovery.transfer_motion(anchor, robots_by_id, active_sessions, initial_follower_ids=initial_follower_ids)
+    if ENABLE_HOP_DISTANCE_PARENT_SELECTION and previous_runtime is None:
+        global_recovery.runtime.queue_parent_review(global_recovery.runtime.active_ids, 'INITIAL')
     simulation_event(f'[GlobalTreeInitialized] session={global_recovery.context.session_id} '
           f'root={tree.root_id} connected={len(tree.connected_ids) - 1} '
           f'disconnected={len(tree.disconnected_ids)}')
 
 
-def run_global_recovery_substep(global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, dt):
+def run_global_recovery_substep(global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, dt, *,
+                                reference_density):
     """Advance the shared planner and integrate each Global-owned robot once."""
     if global_recovery.phase is GlobalRecoveryPhase.COMPLETE:
         stop_anchor(anchor)
         return
     runtime = global_recovery.runtime
+    root_command = global_base_root_command(anchor, scan, dt)
+    prepare_swarm_sph(swarm_robots, reference_density)
     _, commands = run_centralized_bfs_recovery_round(
         runtime, robots, anchor, swarm_robots, boundary_context=None, state_deliveries={},
         current_time=environment.simulation_time, dt=dt,
-        root_command=global_base_root_command(anchor, scan, dt))
+        sph_accelerations={robot.robot_id: robot.acceleration.copy() for robot in swarm_robots},
+        root_command=root_command)
     # The shared joint preview checks all endpoint fractions. The physical
     # integrator also checks the live links before and after each committed pose.
     for rid in (anchor.robot_id, *sorted(global_recovery.target_ids)):
@@ -2810,7 +3026,8 @@ def advance_centralized_bfs_initialization(runtime, bfs_runtime, robots, robots_
     first_tree = ENABLE_SIMULATION_EVENT_LOG and bfs_runtime.tree.snapshot is None
     tree = bfs_runtime.refresh(
         robots, root=robots_by_id.get(runtime.context.root_id), anchor_id=anchor.robot_id,
-        comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight)
+        comm_range=environment.COMM_RANGE, line_of_sight=_marker_sensor_line_of_sight,
+        prefer_shallow_repairs=ENABLE_HOP_DISTANCE_PARENT_SELECTION and bfs_runtime.uses_constraint_tree)
     if first_tree:
         simulation_event(f'[RecoveryTreeInitialized] session={runtime.context.session_id} '
                          f'branch={runtime.context.branch_id} root={tree.root_id} '
@@ -4263,7 +4480,8 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                     anchor.heading_deg = anchor_yaw_deg
                     scan = anchor_lidar.scan(anchor.position, anchor_yaw_deg)
                     run_global_recovery_substep(
-                        global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, substep_dt)
+                        global_recovery, robots, robots_by_id, anchor, swarm_robots, scan, substep_dt,
+                        reference_density=reference_density)
                     anchor_motion_mode = global_recovery.phase.value
                     if save_global_checkpoint:
                         digest = save_checkpoint(
@@ -8536,6 +8754,10 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
                 if session is recovery:
                     distributed_backtracking_phase = BacktrackingPhase.DMLST_RECOVERY
                 session.dmlst_recovery_runtime_active = True
+                if (ENABLE_HOP_DISTANCE_PARENT_SELECTION and session.bfs_runtime is not None
+                        and session.bfs_runtime.uses_constraint_tree):
+                    session.bfs_runtime.queue_parent_review(
+                        session.bfs_runtime.active_ids - session.static_boundary_ids, 'INITIAL')
                 session.dmlst_recovery_started_at = environment.simulation_time
                 session.dmlst_recovery_last_progress_at = environment.simulation_time
                 motion_backend = ('DYNAMIC_SPANNING_TREE' if session.bfs_runtime is not None and session.bfs_runtime.uses_constraint_tree

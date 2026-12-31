@@ -544,6 +544,7 @@ ENABLE_DMLST_BACKTRACKING = True
 ENABLE_CENTRALIZED_BFS_RECOVERY = True
 # With centralized Recovery enabled, opt in to maintaining a constraint tree.
 ENABLE_DYNAMIC_SPANNING_TREE_RECOVERY = True
+ENABLE_HOP_DISTANCE_PARENT_SELECTION = False
 # Optional comparison mode; False permits connected internal and leaf nodes.
 CENTRALIZED_BFS_LEAF_ONLY = False
 

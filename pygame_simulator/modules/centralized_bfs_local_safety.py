@@ -370,6 +370,15 @@ def recovery_motion_score(snapshot, observations, commands, goals, affected, *, 
     return round(progress, 9), slack, clearance, -cost
 
 
+def recovery_parent_selection_key(depth, distance, progress, score, parent_id, *, initial):
+    """Order candidates for a single child after the Tree and motion checks."""
+    _, slack, clearance, negative_cost = score
+    prefix = (depth, distance, -progress, -slack)
+    if initial:
+        return (*prefix, parent_id)
+    return (*prefix, -clearance, -negative_cost, parent_id)
+
+
 @dataclass(frozen=True)
 class JointMotionSearchResult:
     joint: JointSafetyResult
