@@ -129,9 +129,10 @@ class RecoveryAnchorMotionTests(unittest.TestCase):
         anchor = SimpleNamespace(position=pygame.Vector2(), heading_deg=0)
         motion = control.RecoveryAnchorMotion()
         dt = 0.01
-        with (patch.object(control, 'find_branch_free_gap', return_value=20.0),
+        target_angle = 20.0
+        with (patch.object(control, 'find_branch_free_gap', return_value=target_angle),
               patch.object(control, 'lidar_range_at_local_angle', return_value=30.0),
-              patch.object(control, '_recovery_corridor_angle', return_value=20.0),
+              patch.object(control, '_recovery_corridor_angle', return_value=target_angle),
               patch.object(control, 'extract_lateral_wall_ranges', side_effect=[(10, 14), (14, 10)]),
               patch.object(control, '_corridor_centering_walls', return_value=(0, 14, 10)) as fit,
               patch.object(control, 'integrate_anchor_local_command', return_value=pygame.Vector2(0.03, 0)) as integrate):
@@ -139,8 +140,13 @@ class RecoveryAnchorMotionTests(unittest.TestCase):
         self.assertAlmostEqual(yaw, control.ANCHOR_MAX_TURN_RATE_DEG * dt)
         lidar.scan.assert_called_once_with(anchor.position, yaw)
         fit.assert_called_once_with(after, 0.0)
+        turn_ratio = 1.0 - target_angle / 90.0
+        expected_forward = control.ANCHOR_MIN_EXPLORE_SPEED + (
+            control.ANCHOR_FORWARD_SPEED - control.ANCHOR_MIN_EXPLORE_SPEED
+        ) * turn_ratio
+        self.assertLess(expected_forward, control.BACKTRACK_ANCHOR_FORWARD_SPEED)
         integrate.assert_called_once_with(
-            anchor, pygame.Vector2(control.BACKTRACK_ANCHOR_FORWARD_SPEED, control.corridor_lateral_speed(-4)), yaw, dt,
+            anchor, pygame.Vector2(expected_forward, control.corridor_lateral_speed(-4)), yaw, dt,
         )
 
     def test_stalled_anchor_turns_in_place_and_rejects_a_reverse_gap(self):

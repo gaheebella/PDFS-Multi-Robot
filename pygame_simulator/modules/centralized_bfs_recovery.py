@@ -610,7 +610,7 @@ class DynamicConstraintTree:
         self._snapshot = candidate
         return candidate
 
-    def remove_target(self, robot_id):
+    def remove_target(self, robot_id, *, prefer_shallow_repairs=False):
         """Shrink the live graph only if the remaining tree keeps its paths."""
         current = self.snapshot
         if current is None or robot_id not in self._data.recovery_target_ids:
@@ -622,7 +622,7 @@ class DynamicConstraintTree:
             {node: neighbors - {robot_id} for node, neighbors in data.connectivity_graph.items()
              if node != robot_id},
         )
-        parents = _repair_constraint_parents(reduced, current)
+        parents = _repair_constraint_parents(reduced, current, prefer_shallow_repairs=prefer_shallow_repairs)
         candidate = build_constraint_tree(
             reduced, parents, anchor_id=self._anchor_id, generation=current.generation,
             revision=current.revision + 1,

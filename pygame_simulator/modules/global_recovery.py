@@ -11,7 +11,7 @@ from .anchor_control import corridor_centering_speed, stop_anchor
 from .backtracking_shepherd import release_robot_to_normal
 from .centralized_bfs_recovery import validate_constraint_tree_snapshot
 from .centralized_bfs_runtime import CentralizedBFSRuntime
-from .config import BACKTRACK_ANCHOR_FORWARD_SPEED, DMLST_MAX_SPEED, WALL_CONTACT_RADIUS
+from .config import GLOBAL_RECOVERY_ANCHOR_MAX_SPEED, WALL_CONTACT_RADIUS
 from .dmlst_completion import BaseReturnLedger
 from .perception import lidar_range_at_local_angle
 from .recovery_boundary import stop_static_boundary_motion
@@ -212,9 +212,9 @@ def global_base_root_command(anchor, scan, dt):
     """Use the existing return-heading corridor controller and local wall clearance."""
     front = lidar_range_at_local_angle(scan, 0.0)
     clearance = math.ceil(max(anchor.radius, WALL_CONTACT_RADIUS)) + 0.5
-    speed = min(BACKTRACK_ANCHOR_FORWARD_SPEED, DMLST_MAX_SPEED, max(0.0, (front - clearance) / dt))
+    speed = min(GLOBAL_RECOVERY_ANCHOR_MAX_SPEED, max(0.0, (front - clearance) / dt))
     lateral, _ = corridor_centering_speed(scan, speed)
     velocity = pygame.Vector2(speed, lateral)
-    if velocity.length() > DMLST_MAX_SPEED:
-        velocity.scale_to_length(DMLST_MAX_SPEED)
+    if velocity.length() > GLOBAL_RECOVERY_ANCHOR_MAX_SPEED:
+        velocity.scale_to_length(GLOBAL_RECOVERY_ANCHOR_MAX_SPEED)
     return tuple(velocity)

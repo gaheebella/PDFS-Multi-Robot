@@ -28,8 +28,7 @@
 # [SHARED] FOLLOWING_GAIN: 2 1/s, F에서 v=K(d-d_target)방향의 비례 이득.
 # [SHARED] FOLLOWING_TARGET_DISTANCE: 4S=2.304, F의 목표 중심 간 거리.
 # [SHARED] FOLLOWING_MAX_SPEED: 11S=6.336 거리/초, F 추종/결합 상한 및 보정 기준.
-# [CURRENT] BACKTRACK_ANCHOR_SPEED_RATIO: 0.5, 다음 Anchor 속도 상한에 곱함.
-# [CURRENT] BACKTRACK_ANCHOR_FORWARD_SPEED: 3.168 거리/초, M의 활성 복귀 속도 상한.
+# [SHARED] BACKTRACK_ANCHOR_FORWARD_SPEED: 13.824 거리/초, Anchor Backtracking 전진 상한.
 # [SHARED] FOLLOWING_EPSILON: 1e-6 거리, F의 영거리 방향 정규화 회피 임계값.
 # [CURRENT] SHEPHERD_LOCAL_SPH_DENSITY_RATIO: 1.2, R.update_local_sph에서
 # local_density/reference_density가 이 값보다 클 때 보정 활성화.
@@ -182,14 +181,6 @@ FOLLOWING_MAX_SPEED = (
     11.0 * SIMULATION_LENGTH_SCALE
 )
 
-# Distributed Backtracking 중 Anchor 전진 속도
-BACKTRACK_ANCHOR_SPEED_RATIO = 0.5
-
-BACKTRACK_ANCHOR_FORWARD_SPEED = (
-    FOLLOWING_MAX_SPEED
-    * BACKTRACK_ANCHOR_SPEED_RATIO
-)
-
 # 0으로 나누는 문제 방지
 FOLLOWING_EPSILON = 1e-6
 
@@ -214,6 +205,12 @@ W_TAU_GRADIENT_MAD_SCALE = 4.0
 W_TAU_MIN_GRADIENT_THRESHOLD = 0.05
 ANCHOR_YAW_DEG = -90.0
 ANCHOR_FORWARD_SPEED = 24.0 * SIMULATION_LENGTH_SCALE
+BACKTRACK_ANCHOR_FORWARD_SPEED = ANCHOR_FORWARD_SPEED
+
+# Dynamic Spanning Tree followers and the moving Global Root have separate caps.
+RECOVERY_MAX_SPEED_RATIO = 1.25
+RECOVERY_MAX_SPEED = ANCHOR_FORWARD_SPEED * RECOVERY_MAX_SPEED_RATIO
+GLOBAL_RECOVERY_ANCHOR_MAX_SPEED = ANCHOR_FORWARD_SPEED
 
 # Junction center로 들어가는 최대 전후 속도
 ANCHOR_CENTERING_SPEED = 48.0 * SIMULATION_LENGTH_SCALE
@@ -599,7 +596,7 @@ DMLST_ROBOT_COLOR = (147, 51, 234)
 DMLST_TIE_BREAK_PROBABILITY = 0.5
 
 # Recovery 이동 속도 상한: 기존 추종 속도와 같은 시뮬레이터 거리/초 단위.
-DMLST_MAX_SPEED = FOLLOWING_MAX_SPEED
+DMLST_MAX_SPEED = FOLLOWING_MAX_SPEED  # Legacy and distributed DMLST motion
 
 # 안전 통신 거리는 이후 실제 실행 시점의 environment.COMM_RANGE에 이 비율을
 # 곱해 계산한다. import 시점의 COMM_RANGE로 거리를 고정하지 않는다.
