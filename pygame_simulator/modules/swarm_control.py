@@ -233,7 +233,7 @@ def compute_sph_pair_pressure_force(
     smoothing_length: float,
 ) -> pygame.Vector2:
 
-    # compute_sph_only_forces()가 호출한다. r² <= EPSILON 또는 r > h면 0.
+    # 단일 쌍 계산용 API. 전체 swarm 루프는 점성력과 gradient를 공유한다.
     # 0 < r <= h에서 q=1-r/h, ∇W=-30/(πh³)q²(r_ij/r).
     # f_ij=-(P_i/max(ρ_i²,ε)+P_j/max(ρ_j²,ε))∇W를 반환한다.
     # 압력이 음수일 수 있으므로 항상 반발력만 뜻하지는 않는다.
@@ -249,9 +249,8 @@ def compute_sph_pair_pressure_force(
         return pygame.Vector2()
 
     # 3. 기존 SPH Kernel Gradient
-    gradient = environment.spiky_gradient(
-        relative_offset,
-        smoothing_length,
+    gradient = environment.spiky_gradient_at_distance(
+        relative_offset, math.sqrt(distance_sq), smoothing_length
     )
 
     # 4. 기존 대칭형 Pressure coefficient
@@ -279,6 +278,13 @@ def compute_sph_pair_pressure_force(
 # limit_vector() 는 수식 자체의 구성 요소가 아닌, 
 # 시뮬레이션 구현 시 힘이나 가속도가 비정상적으로 커져 로봇이 튀는 것을 방지하기 위해 최대값에서 잘라서 더 이상 커지지 않도록 상한을 두는 것
 # =========================================================
+def _sph_coefficients(density, pressure):
+    epsilon = environment.EPSILON
+    pressure_factor = pressure / max(density**2, epsilon)
+    c_sq = (pressure + environment.PRESSURE_GAIN * density) / max(density, epsilon)
+    return pressure_factor, math.sqrt(max(c_sq, 0.0))
+
+
 def compute_sph_only_forces(
     robots: list[environment.Robot],
     physics_grid,
@@ -289,8 +295,8 @@ def compute_sph_only_forces(
 ) -> None:
     """Shared NORMAL / Shepherd SPH pressure and viscosity forces."""
     # Main Loop는 모든 swarm 로봇과 동일 시점 grid를 전달한다. 이전 개별
-    # Shepherd PUSH도 자체 대상·grid·h로 호출한다 [SHARED]. reference_density는
-    # 이 함수 본문에서 사용되지 않고, 앞선 compute_pressures()에서 사용된다.
+    # Shepherd PUSH도 자체 대상·grid·h로 호출한다 [SHARED]. static_passage
+    # 보정 시에는 같은 reference_density로 이동 로봇의 압력을 다시 구한다.
     # 반환값은 없고 각 로봇 acceleration 및 진단 필드를 갱신한다.
     #
     # 일반 밀도: W(r,h)=10/(πh²)(1-r/h)³ (0<=r<=h), 그 밖은 0;
@@ -303,6 +309,19 @@ def compute_sph_only_forces(
     h = environment.SMOOTHING_LENGTH if smoothing_length is None else smoothing_length
     # SPH 이웃 범위를 제곱거리 형태로 저장
     h_sq = h**2
+    epsilon = environment.EPSILON
+    sqrt = math.sqrt
+    gradient_scale = environment.spiky_gradient_scale(h) if h > 0.0 else 0.0
+    viscosity_offset = 0.01 * h_sq
+    xi1 = environment.VISCOSITY_XI1
+    xi2 = environment.VISCOSITY_XI2
+
+    # 이번 호출의 일반 밀도·압력만 사용한다. 고정 로봇도 이웃으로 참여한다.
+    coefficients = {
+        id(robot): _sph_coefficients(robot.density, robot.pressure)
+        for cell in physics_grid.values()
+        for robot in cell
+    }
 
     # 각 로봇 i에 대해 SPH force 계산
     for robot_i in robots:
@@ -322,76 +341,64 @@ def compute_sph_only_forces(
         pressure_force = pygame.Vector2()
         viscosity_force = pygame.Vector2()
         excluded = static_passage.get(robot_i.robot_id, ()) if static_passage else ()
-        density_i, pressure_i = robot_i.density, robot_i.pressure
+        position_i = robot_i.position
+        velocity_i = robot_i.velocity
+        density_i = robot_i.density
         if excluded:
             # Only this mover's force uses the reduced density. Other robots
             # still see its ordinary SPH density and pressure.
             density_i = environment.compute_robot_density(robot_i, physics_grid, excluded_neighbor_ids=excluded)
             pressure_i = environment.compute_individual_pressure(density_i, reference_density)
+            factor_i, c_i = _sph_coefficients(density_i, pressure_i)
+        else:
+            ordinary = coefficients.get(id(robot_i))
+            if ordinary is None:
+                ordinary = _sph_coefficients(density_i, robot_i.pressure)
+            factor_i, c_i = ordinary
 
         # Spatial grid의 주변 cell에서 이웃 후보 robot j 탐색
         for robot_j in environment.iter_physics_neighbor_candidates(robot_i, physics_grid):
 
             # 자기 자신은 이웃 계산에서 제외
-            if robot_i is robot_j or robot_j.robot_id in excluded:
+            if robot_i is robot_j or (excluded and robot_j.robot_id in excluded):
                 continue
 
             # 두 로봇 사이의 상대 위치와 거리 계산
-            r_ij = robot_i.position - robot_j.position
+            r_ij = position_i - robot_j.position
             distance_sq = r_ij.length_squared()
 
             # 너무 가깝거나 smoothing length h 밖이면 SPH 이웃에서 제외
-            if distance_sq <= environment.EPSILON or distance_sq > h_sq:
+            if distance_sq <= epsilon or distance_sq > h_sq:
                 continue
 
-            # 두 로봇 사이의 SPH kernel gradient 계산
-            gradient = environment.spiky_gradient(r_ij, h)
+            # spiky_gradient의 거리 경계와 정규화 순서를 유지한다.
+            distance = sqrt(distance_sq)
+            if distance <= epsilon or distance > h:
+                continue
+            q = 1.0 - distance / h
+            gradient = r_ij / distance
+            gradient *= gradient_scale * q**2
 
-            # 공통 SPH Pressure 계산 함수 재사용
-            pressure_force += compute_sph_pair_pressure_force(
-                relative_offset=r_ij,
-                density_i=density_i,
-                density_j=robot_j.density,
-                pressure_i=pressure_i,
-                pressure_j=robot_j.pressure,
-                smoothing_length=h,
-            )
+            factor_j, c_j = coefficients[id(robot_j)]
+            pressure_force += -(factor_i + factor_j) * gradient
 
             # 상대속도 v_ij=v_i-v_j와 r_ij의 내적이 음수일 때만 접근 중이다.
-            v_ij = robot_i.velocity - robot_j.velocity
+            v_ij = velocity_i - robot_j.velocity
             approach = v_ij.dot(r_ij)
 
             # 서로 접근하는 경우에만 artificial viscosity 적용
             if approach < 0.0:
 
                 # μ=h(v_ij·r_ij)/(r²+0.01h²); 분모 보정은 근거리 발산 완화.
-                mu_ij = (
-                    h * approach
-                    / (distance_sq + 0.01 * h**2)
-                )
-
-                # c_i²=(P_i+PRESSURE_GAIN×ρ_i)/max(ρ_i,ε), j도 동일.
-                c_i_sq = (
-                    pressure_i + environment.PRESSURE_GAIN * density_i
-                ) / max(density_i, environment.EPSILON)
-
-                c_j_sq = (
-                    robot_j.pressure + environment.PRESSURE_GAIN * robot_j.density
-                ) / max(robot_j.density, environment.EPSILON)
-
-                # c_ij=(√max(c_i²,0)+√max(c_j²,0))/2,
-                # 평균 밀도=(ρ_i+ρ_j)/2. c는 모델 내부 속도 척도다.
-                c_ij = 0.5 * (
-                    math.sqrt(max(c_i_sq, 0.0))
-                    + math.sqrt(max(c_j_sq, 0.0))
-                )
+                mu_ij = h * approach / (distance_sq + viscosity_offset)
+                c_ij = 0.5 * (c_i + c_j)
                 mean_density = 0.5 * (density_i + robot_j.density)
 
                 # π_ij=(-ξ1 c_ij μ+ξ2 μ²)/max(평균 밀도,ε).
                 pi_ij = (
-                    -environment.VISCOSITY_XI1 * c_ij * mu_ij
-                    + environment.VISCOSITY_XI2 * mu_ij**2
-                ) / max(mean_density, environment.EPSILON)
+                    -xi1 * c_ij * mu_ij
+                    + xi2 * mu_ij**2
+                ) / max(mean_density, epsilon)
 
                 # 점성 가속도 구성항 -π_ij∇W를 누적한다.
                 viscosity_force += -pi_ij * gradient

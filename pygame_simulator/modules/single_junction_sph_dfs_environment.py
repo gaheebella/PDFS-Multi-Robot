@@ -30,6 +30,8 @@ import sys
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Optional
 
@@ -1453,6 +1455,17 @@ def limit_vector(vector: pygame.Vector2, maximum_length: float) -> pygame.Vector
         vector.scale_to_length(maximum_length)
     return vector
 
+# 초기 배치와 Shepherd가 서로 다른 h를 쓸 수 있어 h에만 의존하는 값만 저장한다.
+@lru_cache(maxsize=8)
+def _spiky_kernel_scale(h):
+    return 10.0 / (math.pi * h * h)
+
+
+@lru_cache(maxsize=8)
+def spiky_gradient_scale(h):
+    return -30.0 / (math.pi * h**3)
+
+
 # Spiky_kernel : w(r,h) -> 가까운 로봇은 밀도에 많이 기여하고, 먼 로봇은 적게 기여한다
 # [SHARED] Main Loop 일반 밀도와 perception의 개별 local 밀도에서 사용하는
 # 2D kernel. 0<=r<=h면 W=10/(πh²)(1-r/h)³, 범위 밖은 0; 거리와 h는
@@ -1461,17 +1474,20 @@ def spiky_kernel(distance: float, h: float) -> float:
     if distance < 0.0 or distance > h:
         return 0.0
     q = 1.0 - distance / h
-    return 10.0 / (math.pi * h * h) * q**3
+    return _spiky_kernel_scale(h) * q**3
 
 # Spiky_kernel_gradient : Gradient(w(r,h)) -> 커널이 어느 방향으로 얼마나 변하는지 계산 /r_ij : 두 로봇 사이의 위치 차이 벡터 / (r_ij / distance) : 단위벡터
 # [SHARED] swarm_control의 압력·점성 계산에 사용. 0<r<=h에서
 # ∇W=-30/(πh³)(1-r/h)²(r_ij/r), 영거리/범위 밖은 영벡터다.
 def spiky_gradient(r_ij: pygame.Vector2, h: float) -> pygame.Vector2:
-    distance = r_ij.length()
+    return spiky_gradient_at_distance(r_ij, r_ij.length(), h)
+
+
+def spiky_gradient_at_distance(r_ij, distance, h):
     if distance <= EPSILON or distance > h:
         return pygame.Vector2()
     q = 1.0 - distance / h
-    magnitude = -30.0 / (math.pi * h**3) * q**2
+    magnitude = spiky_gradient_scale(h) * q**2
     return magnitude * (r_ij / distance) # "gradient의 크기 × 방향" 하여 벡터로 변환 
 
 # 이상적인 로봇 간격에서 기준 밀도 rho_0 계산 -> rho_0 : 로봇들이 원하는 간격으로 가지런히 배치되어 있을 때 밀도가 얼마여야 정상인가?
@@ -6519,9 +6535,12 @@ def build_physics_grid(robots):
 # 검사는 compute_densities/compute_sph_only_forces가 따로 한다.
 def iter_physics_neighbor_candidates(robot, grid):
     cx, cy = physics_cell_key(robot.position)
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            yield from grid.get((cx + dx, cy + dy), [])
+    # 기존 x 우선 순서를 유지하고 개별 후보 순회는 chain에 맡긴다.
+    return chain.from_iterable(
+        grid.get((x, y), ())
+        for x in (cx - 1, cx, cx + 1)
+        for y in (cy - 1, cy, cy + 1)
+    )
 
 # =========================================================
 # 10. Base-rooted communication
@@ -12764,23 +12783,55 @@ def release_shepherd_line_at_junction(
 # 자기 기여만 가진다. final_pdfs의 swarm에는 Anchor가 제외되고 고정 Guard·
 # Marker/Shepherd는 포함될 수 있다. 개별 센싱 기반 local density와는 다르다.
 def compute_densities(robots, grid):
+    h = SMOOTHING_LENGTH
+    h_sq = h**2
+    self_contribution = _spiky_kernel_scale(h)  # W(0,h)
+    # 같은 cell을 여러 번 방문하므로 역할 필터는 cell별로 한 번만 적용한다.
+    # 힘 계산에 쓰는 원본 grid와 각 cell 내 순서는 그대로 유지한다.
+    density_grid = grid
+    for key, cell in grid.items():
+        if all(map(_contributes_to_density, cell)):
+            continue
+        if density_grid is grid:
+            density_grid = grid.copy()
+        density_grid[key] = [neighbor for neighbor in cell if _contributes_to_density(neighbor)]
     for robot in robots:
-        robot.density = compute_robot_density(robot, grid)
+        if getattr(robot, "is_lidar_robot", False):
+            robot.density = self_contribution
+            continue
+        candidates = iter_physics_neighbor_candidates(robot, density_grid)
+        robot.density = _sum_robot_density(robot, candidates, h, h_sq, self_contribution)
+
+
+def _contributes_to_density(neighbor):
+    return neighbor.role != "PEBBLE" and not getattr(neighbor, "is_lidar_robot", False)
 
 
 def compute_robot_density(robot, grid, *, excluded_neighbor_ids=frozenset()):
-    self_contribution = spiky_kernel(0.0, SMOOTHING_LENGTH)
-    h_sq = SMOOTHING_LENGTH**2
+    h = SMOOTHING_LENGTH
+    self_contribution = _spiky_kernel_scale(h)
     if getattr(robot, "is_lidar_robot", False):
         return self_contribution
+    candidates = (
+        neighbor for neighbor in iter_physics_neighbor_candidates(robot, grid)
+        if _contributes_to_density(neighbor)
+        and neighbor.robot_id not in excluded_neighbor_ids
+    )
+    return _sum_robot_density(robot, candidates, h, h**2, self_contribution)
+
+
+def _sum_robot_density(robot, candidates, h, h_sq, self_contribution):
+    distance_squared_to = robot.position.distance_squared_to
+    sqrt = math.sqrt
     density = self_contribution
-    for neighbor in iter_physics_neighbor_candidates(robot, grid):
-        if (robot is neighbor or neighbor.role == "PEBBLE" or getattr(neighbor, "is_lidar_robot", False)
-                or neighbor.robot_id in excluded_neighbor_ids):
+    for neighbor in candidates:
+        if robot is neighbor:
             continue
-        distance_sq = robot.position.distance_squared_to(neighbor.position)
+        distance_sq = distance_squared_to(neighbor.position)
         if distance_sq <= h_sq:
-            density += spiky_kernel(math.sqrt(distance_sq), SMOOTHING_LENGTH)
+            distance = sqrt(distance_sq)
+            if distance <= h:
+                density += self_contribution * (1.0 - distance / h)**3
     return max(density, EPSILON)
 
 
@@ -13047,13 +13098,7 @@ def compute_individual_pressure(
     )
 
     # 2. 기존 SPH Pressure 수식
-    pressure = (
-        PRESSURE_GAIN
-        * density
-        * (
-            ratio**STIFFNESS_EXPONENT - 1.0
-        )
-    )
+    pressure = _pressure_from_ratio(density, ratio)
 
     # 3. 양압만 사용하는 옵션
     if positive_only:
@@ -13066,10 +13111,15 @@ def compute_individual_pressure(
     return pressure
 
 
+def _pressure_from_ratio(density, ratio):
+    return PRESSURE_GAIN * density * (ratio**STIFFNESS_EXPONENT - 1.0)
+
+
 # [SHARED] 각 Robot의 density_ratio와 pressure를 설정한다. LiDAR 로봇은
 # ratio=1, pressure=0; final_pdfs는 reference_density=0.025를 사용한다.
 def compute_pressures(robots, reference_density):
 
+    reference = max(reference_density, EPSILON)
     for robot in robots:
 
         if getattr(robot, "is_lidar_robot", False):
@@ -13077,18 +13127,10 @@ def compute_pressures(robots, reference_density):
             robot.pressure = 0.0
             continue
 
-        ratio = robot.density / max(
-            reference_density,
-            EPSILON,
-        )
-
+        density = robot.density
+        ratio = density / reference
         robot.density_ratio = ratio
-
-        robot.pressure = compute_individual_pressure(
-            density=robot.density,
-            reference_density=reference_density,
-            positive_only=False,
-        )
+        robot.pressure = _pressure_from_ratio(density, ratio)
 
 
 
