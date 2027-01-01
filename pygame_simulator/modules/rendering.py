@@ -16,10 +16,10 @@ from pygame_simulator.modules.config import (
 )
 
 from pygame_simulator.modules.map_geometry import (
-    OBSTACLE_RECT,
     BASE_POSITION,
     WINDOW_SIZE,
     current_floor_boundary,
+    current_obstacle_rect,
     current_outer_wall_segments,
 )
 
@@ -209,17 +209,18 @@ def draw_map(
         pygame.draw.polygon(surface, COLORS["wall"], floor_boundary, width=WALL_DRAW_WIDTH)
 
     # 중앙 장애물의 내부 영역 그리기
+    obstacle = current_obstacle_rect(multi_junction=multi_junction)
     pygame.draw.rect(
         surface,
         COLORS["background"],
-        OBSTACLE_RECT,
+        obstacle,
     )
 
     # 중앙 장애물의 벽 경계 그리기
     pygame.draw.rect(
         surface,
         COLORS["wall"],
-        OBSTACLE_RECT,
+        obstacle,
         width=WALL_DRAW_WIDTH,
     )
 

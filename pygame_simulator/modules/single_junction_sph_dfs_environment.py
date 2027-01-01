@@ -7311,7 +7311,7 @@ def get_communication_stats(robots):
     }
 
 
-def draw_communication_links(surface, robots):
+def draw_communication_links(surface, robots, *, show_warning_and_danger_links=True):
     if base_station is None:
         return
     for robot in robots:
@@ -7326,6 +7326,8 @@ def draw_communication_links(surface, robots):
             if distance <= COMM_BARRIER_START
             else COMM_LINK_DANGER_COLOR
         )
+        if not show_warning_and_danger_links and color in (COMM_LINK_WARNING_COLOR, COMM_LINK_DANGER_COLOR):
+            continue
         pygame.draw.line(
             surface,
             color,

@@ -287,11 +287,22 @@ def initial_static_boundary_candidate(robot, context, *, completed_attempt, outs
         and not _self_rmm_received(robot, context)
         and (not filter_hold or (allow_completed_filter_hold
                                  and getattr(robot, 'recovery_filter_hold_ready', False)))
+        and (not getattr(robot, 'recovery_initial_shepherd_hold', False)
+             or stationary_initial_shepherd(robot, context.recovery_session_id))
         and not any(getattr(robot, name, False) for name in (
-            'recovery_initial_shepherd_hold',
             'recovery_boundary_hold', 'recovery_boundary_static_hold', 'role_frozen',
             'dmlst_recovery_complete', 'recovery_junction_return_complete'))
     )
+
+
+def stationary_initial_shepherd(robot, session_id):
+    return (getattr(robot, 'recovery_initial_shepherd_session_id', None) == session_id
+            and robot.position.distance_to(robot.previous_position) <= 1.0e-6
+            and robot.velocity.length_squared() <= 1.0e-12
+            and robot.acceleration.length_squared() <= 1.0e-12
+            and robot.filtered_acceleration.length_squared() <= 1.0e-12
+            and robot.commanded_velocity.length_squared() <= 1.0e-12
+            and robot.observed_velocity.length_squared() <= 1.0e-12)
 
 
 @dataclass
@@ -368,7 +379,8 @@ def _static_guidance_in_robot_frame(robot, state):
                                    state.evidence_at)
 
 
-def static_boundary_navigation_direction(neighbors, context, *, robot_id, direct, current_time, timeout):
+def static_boundary_navigation_direction(neighbors, context, *, robot_id, direct, current_time, timeout,
+                                        rejections=None):
     """Select one currently audible same-session static reference or relay."""
     best = None
     scope = dict(anchor_id=context.anchor_id, marker_id=context.root_marker_id,
@@ -378,6 +390,12 @@ def static_boundary_navigation_direction(neighbors, context, *, robot_id, direct
     audible = [item for item in neighbors
                if item.direct_observation_valid and _finite(item.relative_heading_deg)
                and is_recovery_broadcast_message_valid(item.message, current_time, timeout, **scope)]
+    if rejections is not None:
+        guide_types = (RecoveryMessageType.BOUNDARY_STATE, RecoveryMessageType.JUNCTION_GUIDANCE)
+        if not any(item.message.message_type in guide_types for item in neighbors):
+            rejections.add('NO_OBSERVED_STATIC_GUIDANCE_PACKET')
+        elif not any(item.message.message_type in guide_types for item in audible):
+            rejections.add('STATIC_GUIDANCE_LOS_HEADING_OR_SCOPE_INVALID')
     observed_origins = {item.message.sender_id for item in audible
                         if item.message.message_type is RecoveryMessageType.BOUNDARY_STATE
                         and item.message.boundary_active}
@@ -389,14 +407,20 @@ def static_boundary_navigation_direction(neighbors, context, *, robot_id, direct
                 or not packet.target_member
                 or packet.boundary_ready or packet.boundary_predecessor_id is not None
                 or packet.boundary_bearing_deg is None or packet.origin_sender_id == robot_id):
+            if rejections is not None and packet.message_type in guide_types:
+                rejections.add('STATIC_GUIDANCE_STATE_OR_BEARING_INVALID')
             continue
         if relayed and packet.origin_sender_id in observed_origins:
             # A direct origin advertisement wins over a cached relay, including
             # a direct announcement that its direction is now unavailable.
+            if rejections is not None:
+                rejections.add('RELAY_SUPERSEDED_BY_DIRECT_ORIGIN')
             continue
         bearing = math.radians(packet.boundary_bearing_deg + item.relative_heading_deg)
         direction = (math.cos(bearing), math.sin(bearing))
         if direct.valid and not _aligned(direct.direction_local, direction):
+            if rejections is not None:
+                rejections.add('STATIC_GUIDANCE_CONFLICTS_WITH_OUTSIDE_BEARING')
             continue
         rank = (packet.timestamp, -(packet.recovery_hop or 0), -packet.sender_id)
         if best is None or rank > best[0]:

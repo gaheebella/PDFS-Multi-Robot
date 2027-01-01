@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
 import pygame
 
 WINDOW_SIZE = (640, 420)
@@ -118,8 +122,55 @@ _OPEN_MULTI_JUNCTION_BOUNDARY = tuple(
 )
 
 
+@dataclass(frozen=True)
+class _MultiJunctionLayout:
+    layout_id: str
+    boundary: tuple
+    open_boundary: tuple
+    obstacle: pygame.Rect
+    wall_segments: tuple
+    open_wall_segments: tuple
+    obstacle_wall_segments: tuple
+
+
+_active_multi_junction_layout: ContextVar[_MultiJunctionLayout | None] = ContextVar(
+    "multi_junction_layout", default=None)
+
+
+@contextmanager
+def use_multi_junction_geometry(layout_id, boundary, obstacle):
+    """Supply physical geometry to the existing multi-junction adapters for one run."""
+    boundary = tuple(boundary)
+    open_boundary = tuple(_BASE_OUTLET_CORNERS.get(point, point) for point in boundary)
+    obstacle = obstacle.copy()
+    layout = _MultiJunctionLayout(
+        layout_id, boundary, open_boundary, obstacle,
+        _outer_wall_segments(boundary),
+        _outer_wall_segments(open_boundary, opening=_OUTLET_BOTTOM_EDGE),
+        _rect_wall_segments(obstacle),
+    )
+    token = _active_multi_junction_layout.set(layout)
+    try:
+        yield
+    finally:
+        _active_multi_junction_layout.reset(token)
+
+
+def current_multi_junction_layout_id():
+    layout = _active_multi_junction_layout.get()
+    return layout.layout_id if layout is not None else None
+
+
+def current_obstacle_rect(*, multi_junction=False):
+    layout = _active_multi_junction_layout.get() if multi_junction else None
+    return layout.obstacle if layout is not None else OBSTACLE_RECT
+
+
 def current_floor_boundary(*, base_end_wall_removed, multi_junction=False):
     if multi_junction:
+        layout = _active_multi_junction_layout.get()
+        if layout is not None:
+            return layout.open_boundary if base_end_wall_removed else layout.boundary
         return _OPEN_MULTI_JUNCTION_BOUNDARY if base_end_wall_removed else _MULTI_JUNCTION_BOUNDARY
     return _OPEN_OUTER_BOUNDARY if base_end_wall_removed else OUTER_BOUNDARY
 
@@ -185,12 +236,17 @@ _OPEN_LIDAR_WALL_SEGMENTS = _OPEN_OUTER_WALL_SEGMENTS + _OBSTACLE_WALL_SEGMENTS
 
 def current_outer_wall_segments(*, base_end_wall_removed, multi_junction=False):
     if multi_junction:
+        layout = _active_multi_junction_layout.get()
+        if layout is not None:
+            return layout.open_wall_segments if base_end_wall_removed else layout.wall_segments
         return _OPEN_MULTI_OUTER_WALL_SEGMENTS if base_end_wall_removed else _MULTI_OUTER_WALL_SEGMENTS
     return _OPEN_OUTER_WALL_SEGMENTS if base_end_wall_removed else _OUTER_WALL_SEGMENTS
 
 
 def current_wall_segments(*, base_end_wall_removed, multi_junction=False):
     if multi_junction:
+        layout = _active_multi_junction_layout.get()
+        obstacle_walls = layout.obstacle_wall_segments if layout is not None else _OBSTACLE_WALL_SEGMENTS
         return (current_outer_wall_segments(base_end_wall_removed=base_end_wall_removed, multi_junction=True)
-                + _OBSTACLE_WALL_SEGMENTS)
+                + obstacle_walls)
     return _OPEN_LIDAR_WALL_SEGMENTS if base_end_wall_removed else LIDAR_WALL_SEGMENTS

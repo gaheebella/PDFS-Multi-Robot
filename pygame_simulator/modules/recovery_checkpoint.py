@@ -14,6 +14,8 @@ from types import MappingProxyType, SimpleNamespace
 DEFAULT_CHECKPOINT = Path("recovery_checkpoint.pkl")
 DEFAULT_BACKTRACKING_CHECKPOINT = Path("backtracking_start_checkpoint.pkl")
 DEFAULT_FILTER_CHECKPOINT = Path("marker_filter_checkpoint.pkl")
+DEFAULT_J1_BEFORE_B2_CHECKPOINT = Path("j1_before_b2_checkpoint.pkl")
+J1_BEFORE_B2_ENTRY = ("J1", "J1:B2")
 FILTER_FORMAT = b"PDFS marker filter checkpoint v7\n"
 FORMAT = b"PDFS recovery checkpoint v7\n"
 BACKTRACKING_FORMAT = b"PDFS backtracking start checkpoint v7\n"

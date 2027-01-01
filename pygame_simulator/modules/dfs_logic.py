@@ -136,14 +136,15 @@ def register_exploration_membership(robots, participant_ids, branch_id, explorat
         index[rid].exploration_session_id = exploration_session_id
 
 
-def resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id):
+def resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id, *, parent_link=False):
     """Resolve the Marker of an active or completed, still-open Branch."""
     index = _dmlst_robot_index(robots)
     if type(anchor_id) is not int or anchor_id not in index:
         raise ValueError('anchor must be present in robot inventory')
     state = branch_states.get(active_branch_id, {})
     if state.get('visit_state') != 'ACTIVE' and not (
-            state.get('visit_state') == 'VISITED' and state.get('opened')
+            (state.get('visit_state') == 'VISITED'
+             or (parent_link and state.get('visit_state') == 'ACTIVE_CHILD')) and state.get('opened')
             and not state.get('recovery_reclosed')):
         raise ValueError('active branch is required')
     root_id = branch_states[active_branch_id].get('marker_id')
@@ -186,7 +187,7 @@ def collect_dmlst_recovery_participants(robots, branch_id, exploration_session_i
 
 def build_dmlst_recovery_context(branch_states, active_branch_id, robots, exploration_session_id, anchor_id,
                                  allocator, *, participant_ids=None, scope_unknown_ids=(),
-                                 decentralized_recruitment=False):
+                                 decentralized_recruitment=False, parent_link=False):
     """Reserve a DMLST session from an explicit recovery-discovery snapshot.
 
     ``participant_ids`` is deliberately not inferred from exploration membership:
@@ -197,7 +198,8 @@ def build_dmlst_recovery_context(branch_states, active_branch_id, robots, explor
     if not isinstance(allocator, DMLSTSessionAllocator):
         raise TypeError('DMLST session allocator required')
     robots = tuple(robots)
-    root_id = resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id)
+    root_id = resolve_dmlst_root_marker(branch_states, active_branch_id, robots, anchor_id,
+                                       parent_link=parent_link)
     if decentralized_recruitment:
         # This context allocates only a session and Root identity.  Dynamic
         # participant activation is each Robot's local decision and must not
@@ -488,6 +490,24 @@ class DiscoveredDFSBranches:
         if self.descent_stack and self.descent_stack[-1].edge.target_node_id == junction_id:
             return self.descent_stack[-1]
         return None
+
+    def validate_parent_link_recovery(self, child_id, recovery, branch_id, exploration_session_id, anchor_id):
+        """Validate the live return frame before admitting its ACTIVE_CHILD edge."""
+        frame = self.current_descent(child_id)
+        parent = self.junctions.get(recovery.junction_id)
+        scope = recovery.recovery_filter_context
+        if (frame is None or not frame.returning or frame.parent_recovery is not recovery
+                or frame.edge.source_junction_id != recovery.junction_id or frame.edge.direction != branch_id
+                or frame.exploration_session_id != exploration_session_id
+                or not self.exploration_stack or self.exploration_stack[-1] != (recovery.junction_id, branch_id)
+                or parent is None or parent[1].get(branch_id) is not recovery.branch_state
+                or recovery.branch_state.get('visit_state') != 'ACTIVE_CHILD'
+                or recovery.branch_geometry.get('id') != branch_id
+                or recovery.branch_geometry.get('child_junction_id') != child_id
+                or recovery.recovery_marking_context is not None or scope is None
+                or (scope.branch_id, scope.exploration_session_id, scope.root_marker_id, scope.anchor_id)
+                != (branch_id, exploration_session_id, recovery.branch_state.get('marker_id'), anchor_id)):
+            raise ValueError('Parent Link Recovery does not match the active DFS return frame')
 
     def validate_restored_descent(self, current_junction_id):
         parent_id = self.root_junction_id
