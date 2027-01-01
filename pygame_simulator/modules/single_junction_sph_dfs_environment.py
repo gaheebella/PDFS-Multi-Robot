@@ -7311,7 +7311,7 @@ def get_communication_stats(robots):
     }
 
 
-def draw_communication_links(surface, robots, *, show_warning_and_danger_links=True):
+def draw_communication_links(surface, robots, *, multi_junction=False):
     if base_station is None:
         return
     for robot in robots:
@@ -7326,22 +7326,29 @@ def draw_communication_links(surface, robots, *, show_warning_and_danger_links=T
             if distance <= COMM_BARRIER_START
             else COMM_LINK_DANGER_COLOR
         )
-        if not show_warning_and_danger_links and color in (COMM_LINK_WARNING_COLOR, COMM_LINK_DANGER_COLOR):
-            continue
+        if multi_junction:
+            if distance > COMM_RANGE or not has_line_of_sight(robot.position, parent.position):
+                continue
+            color = (0, 0, 0)
         pygame.draw.line(
             surface,
             color,
             robot.position,
             parent.position,
-            width=COMM_LINK_WIDTH,
+            width=1 if multi_junction else COMM_LINK_WIDTH,
         )
     for bridge, neighbor in communication_redundant_links:
+        if multi_junction and (
+            bridge.position.distance_to(neighbor.position) > COMM_RANGE
+            or not has_line_of_sight(bridge.position, neighbor.position)
+        ):
+            continue
         pygame.draw.line(
             surface,
-            COMM_BRIDGE_LINK_COLOR,
+            (0, 0, 0) if multi_junction else COMM_BRIDGE_LINK_COLOR,
             bridge.position,
             neighbor.position,
-            width=max(2, COMM_LINK_WIDTH + 1),
+            width=1 if multi_junction else max(2, COMM_LINK_WIDTH + 1),
         )
 
 # =========================================================

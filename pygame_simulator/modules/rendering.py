@@ -139,8 +139,17 @@ def get_robot_body_color(robot, anchor):
     return COLORS['shepherd'] if robot.role == 'SHEPHERD' else (220, 225, 230)
 
 
-def draw_dmlst_confirmed_tree(surface, robots, anchor):
-    """현재 승인 기록에 근거한 논리 간선만 그린다. 실제 무선 연결 확인은 아니다."""
+def _draw_tree_link(surface, child, parent, color, multi_link_visible):
+    if multi_link_visible is not None:
+        if (child.position.distance_to(parent.position) > environment.COMM_RANGE
+                or not multi_link_visible(child, parent)):
+            return
+        color = (0, 0, 0)
+    pygame.draw.line(surface, color, child.position, parent.position, width=1)
+
+
+def draw_dmlst_confirmed_tree(surface, robots, anchor, *, multi_link_visible=None):
+    """승인된 간선 중 Multi-Junction에서는 현재 통신 가능한 간선만 그린다."""
     if not DMLST_DRAW_TREE_EDGES:
         return
     by_id = {}
@@ -171,7 +180,7 @@ def draw_dmlst_confirmed_tree(surface, robots, anchor):
                 continue
         elif not _dmlst_display_participant(parent, anchor):
             continue
-        pygame.draw.line(surface, DMLST_ROBOT_COLOR, child.position, parent.position, width=1)
+        _draw_tree_link(surface, child, parent, DMLST_ROBOT_COLOR, multi_link_visible)
 
 
 # Map Drawing
@@ -259,6 +268,9 @@ def draw_robots(
     lidar: AnchorLidar,
     junction_detected: bool,
     anchor_yaw_degrees: float,
+    *,
+    show_dmlst_links=True,
+    multi_link_visible=None,
 ) -> None:
 
     # 일반 NORMAL 로봇의 기본 색상과 표시 크기
@@ -292,8 +304,8 @@ def draw_robots(
             width=1,
         )
 
-    # 승인된 현재 Parent만 표시하며 실제 통신 거리·가시성의 증명은 아니다.
-    draw_dmlst_confirmed_tree(surface, robots, anchor)
+    if show_dmlst_links:
+        draw_dmlst_confirmed_tree(surface, robots, anchor, multi_link_visible=multi_link_visible)
 
     # Anchor를 제외한 모든 로봇을 역할에 따라 표시
     for robot in robots:
@@ -521,10 +533,10 @@ def draw_global_recovery_panel(surface, session, progress, base_end_wall_removed
         surface.blit(font.render(text, True, color), (panel.x + 8, panel.y + 8 + 16 * index))
 
 
-def draw_global_recovery_links(surface, snapshot, robots_by_id):
+def draw_global_recovery_links(surface, snapshot, robots_by_id, *, multi_link_visible=None):
     if snapshot is None:
         return
     for child, parent in snapshot.parent_by_id.items():
         if parent is not None:
-            pygame.draw.line(surface, BFS_RECOVERY_TARGET_COLOR,
-                             robots_by_id[child].position, robots_by_id[parent].position)
+            _draw_tree_link(surface, robots_by_id[child], robots_by_id[parent],
+                            BFS_RECOVERY_TARGET_COLOR, multi_link_visible)

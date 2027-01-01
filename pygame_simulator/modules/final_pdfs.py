@@ -10766,13 +10766,18 @@ def main(*, save_recovery_checkpoint=False, resume_recovery=False,
         # Communication link를 robot보다 먼저 그려 robot이 link 위에 표시되도록 함
         if show_comm_links:
             if global_recovery is not None and global_recovery.owns_motion:
-                draw_global_recovery_links(screen, global_recovery.runtime.tree.snapshot, robots_by_id)
+                draw_global_recovery_links(
+                    screen, global_recovery.runtime.tree.snapshot, robots_by_id,
+                    multi_link_visible=_marker_sensor_line_of_sight if multi_junction else None,
+                )
             else:
-                environment.draw_communication_links(screen, robots, show_warning_and_danger_links=not multi_junction)
+                environment.draw_communication_links(screen, robots, multi_junction=multi_junction)
 
         draw_robots(
             screen, robots, color_reference_density, anchor,
             anchor_lidar, junction_detected, anchor_yaw_deg,
+            show_dmlst_links=not multi_junction or show_comm_links,
+            multi_link_visible=_marker_sensor_line_of_sight if multi_junction else None,
         )
 
         # LiDAR가 선택한 왼쪽 벽 관측점: 빨강
