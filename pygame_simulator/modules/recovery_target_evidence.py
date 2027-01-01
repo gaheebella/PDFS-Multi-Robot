@@ -68,6 +68,12 @@ def classify_recovery_target(robot, context, filter_context, *, side_evidence=No
            and getattr(robot, 'recovery_marking_session_id', None) == context.session_id)
     basis = frozenset(name for name, selected in (
         ('FILTER', in_filter), ('BRANCH_RMM', rmm)) if selected)
+    # Preserve Filter evidence, but a transferred mover is never a Filter-only
+    # static guard. The old child ledger cannot certify its new arrival.
+    if (getattr(robot, 'parent_link_session_id', None) == context.session_id
+            and getattr(robot, 'recovery_recruitment_start_received', False)
+            and robot.recovery_recruitment_start_session_id == context.session_id and not rmm):
+        return RecoveryTargetDecision(True, basis | {'PARENT_LINK'}, 'PARENT_LINK_HANDOFF')
     if basis:
         return RecoveryTargetDecision(True, basis, 'EVIDENCED_TARGET')
     return RecoveryTargetDecision(False, basis, 'NO_CURRENT_RMM_OR_FINALIZED_FILTER')

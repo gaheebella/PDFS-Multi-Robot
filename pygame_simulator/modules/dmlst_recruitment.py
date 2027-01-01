@@ -667,7 +667,8 @@ def is_recovery_eligible(robot, context):
     """
     if _is_excluded_recovery_robot(robot, context) or robot.robot_id == context.root_id:
         return False
-    if not _is_current_rmm_receiver(robot, context):
+    if (not _is_current_rmm_receiver(robot, context)
+            and getattr(robot, 'parent_link_session_id', None) != context.session_id):
         return False
     phase = getattr(robot, 'recovery_recruitment_phase', RecruitmentPhase.INACTIVE)
     if phase is RecruitmentPhase.RECRUITED:
@@ -715,7 +716,8 @@ def receive_recruitment_start_control(robot, context, neighbor_messages, *,
     """Record a valid direct/relayed start control without recruiting the Robot."""
     if _is_excluded_recovery_robot(robot, context):
         return False
-    if robot.robot_id != context.root_id and not _is_current_rmm_receiver(robot, context):
+    if (robot.robot_id != context.root_id and not _is_current_rmm_receiver(robot, context)
+            and getattr(robot, 'parent_link_session_id', None) != context.session_id):
         return False
     for message in tuple(neighbor_messages or ()):
         if not isinstance(message, RecoveryBroadcastMessage):

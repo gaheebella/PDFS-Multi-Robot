@@ -56,8 +56,8 @@ def check_bfs_motion_eligibility(robot, root, context, target_ids, graph_input, 
         return stop('ROOT')
     rmm_received = (getattr(robot, 'recovery_marked', False) is True
                     and getattr(robot, 'recovery_marking_session_id', None) == context.session_id)
-    filter_eligible = ('FILTER' in classify_recovery_target(
-        robot, context, filter_context).basis) if filter_context is not None else False
+    filter_eligible = classify_recovery_target(
+        robot, context, filter_context).target if filter_context is not None else False
     in_session = (getattr(robot, 'global_recovery_session_id', None) == context.session_id
                   if moving_root else
                   getattr(robot, 'recovery_target_member', False)

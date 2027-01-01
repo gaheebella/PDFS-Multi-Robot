@@ -746,7 +746,8 @@ def compute_filter_target_jam_direction(robot, context, jam_messages, *,
     confirmed_filter = ('FILTER' in decision.basis and type(expected_attempt) is int
                         and expected_attempt > 0 and expected_attempt ==
                         getattr(robot, 'recovery_filter_formation_attempt_id', None))
-    if (not (confirmed_filter or direct_rmm_target)
+    inherited_target = frozen_basis == {'PARENT_LINK'} and 'PARENT_LINK' in decision.basis
+    if (not (confirmed_filter or direct_rmm_target or inherited_target)
             or not getattr(robot, 'recovery_target_member', False)
             or getattr(robot, 'recovery_target_session_id', None) != context.recovery_session_id):
         return BoundaryDirectionResult(False, None, 'NOT_CONFIRMED_FILTER_TARGET', 0)

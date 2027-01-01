@@ -196,6 +196,13 @@ class BranchRecoverySession:
     attempted_witness_ids: set[int] = field(default_factory=set)
     parallel_recovery_failure: str | None = None
     initial_backtracking_shepherd_ids: set[int] = field(default_factory=set)
+    transferred_to_parent_session_id: int | None = None
+    parent_link_child: str | None = None
+    parent_link_ids: frozenset[int] = frozenset()
+    parent_link_relay_ids: frozenset[int] = frozenset()
+    parent_link_blocked: str | None = None
+    parent_link_departed: bool = False
+    observed_branch_ids: frozenset[int] = frozenset()
 
     @property
     def key(self):
@@ -281,6 +288,8 @@ class BranchRecoverySession:
         if self.retired:
             return set()
         ids = {self.recovery_marking_context.root_id, *self.reclosure_corrections}
+        if self.parent_link_child is not None and self.bfs_runtime is None:
+            ids.update(self.parent_link_ids)
         if self.junction_handoff.robot_id is not None and not (
                 self.junction_handoff.departed and self.recovery_complete):
             ids.add(self.junction_handoff.robot_id)

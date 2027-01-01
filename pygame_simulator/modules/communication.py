@@ -1152,6 +1152,7 @@ class RecoveryMessageType(IntEnum):
     JUNCTION_WITNESS = 17
     JUNCTION_GUIDANCE = 18
     BOUNDARY_ACTIVATED = 19
+    PARENT_LINK_PROBE = 20
 
 
 # RECOVERY_STATE uses the existing filter_hop slot. None is an unknown
@@ -1318,6 +1319,9 @@ def _validate_recovery_broadcast_message(message):
         # Origin remains the Anchor even when a different robot sends it.
         if message.origin_sender_id != message.anchor_id:
             raise ValueError('Recruitment-start control must retain the Anchor origin')
+    elif message.message_type is RecoveryMessageType.PARENT_LINK_PROBE:
+        if message.origin_sender_id != message.marker_id or message.sender_id == message.anchor_id:
+            raise ValueError('Parent Link probe requires the original Marker')
     elif message.message_type is RecoveryMessageType.RECOVERY_STATUS:
         # Older direct status packets omit origin; a relayed status must retain
         # it, but schema compatibility is preserved for recorded runs.

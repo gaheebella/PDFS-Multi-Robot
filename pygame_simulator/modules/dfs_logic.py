@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import math
+import pygame
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -367,7 +368,7 @@ def find_branch_id_by_marker(
     for branch_id, state in branch_states.items():
 
         # 해당 Branch가 가지고 있는 marker_id가 찾는 Marker ID와 같으면
-        if state.get("marker_id") == marker_id:
+        if state.get("marker_id") == marker_id and not state.get("marker_released"):
 
             # 그 Marker가 속한 Branch ID 반환
             return branch_id
@@ -422,6 +423,8 @@ class JunctionSetup:
     parent_edge: environment.BranchEdge | None = None
     return_yaw_deg: float | None = None
     locally_explored: bool = False
+    # Anchor odometry since the last confirmed center, for retired landmarks.
+    departure_offset: pygame.Vector2 | None = None
 
 
 @dataclass
@@ -431,6 +434,7 @@ class JunctionDescent:
     exploration_session_id: int
     approach_yaw_deg: float
     returning: bool = False
+    blocked_reason: str | None = None
 
 
 @dataclass
@@ -491,12 +495,13 @@ class DiscoveredDFSBranches:
             return self.descent_stack[-1]
         return None
 
-    def validate_parent_link_recovery(self, child_id, recovery, branch_id, exploration_session_id, anchor_id):
+    def validate_parent_link_recovery(self, child_id, recovery, branch_id, exploration_session_id, anchor_id,
+                                      *, preparing=False):
         """Validate the live return frame before admitting its ACTIVE_CHILD edge."""
         frame = self.current_descent(child_id)
         parent = self.junctions.get(recovery.junction_id)
         scope = recovery.recovery_filter_context
-        if (frame is None or not frame.returning or frame.parent_recovery is not recovery
+        if (frame is None or frame.returning == preparing or frame.parent_recovery is not recovery
                 or frame.edge.source_junction_id != recovery.junction_id or frame.edge.direction != branch_id
                 or frame.exploration_session_id != exploration_session_id
                 or not self.exploration_stack or self.exploration_stack[-1] != (recovery.junction_id, branch_id)
@@ -508,6 +513,27 @@ class DiscoveredDFSBranches:
                 or (scope.branch_id, scope.exploration_session_id, scope.root_marker_id, scope.anchor_id)
                 != (branch_id, exploration_session_id, recovery.branch_state.get('marker_id'), anchor_id)):
             raise ValueError('Parent Link Recovery does not match the active DFS return frame')
+
+    def validate_child_exploration(self, child_id, frame):
+        setup = self.junction_setups[child_id]
+        branches, states = self.junctions[child_id]
+        if (setup.parent_edge != frame.edge or not states or set(setup.branch_order) != set(states)
+                or {branch['id'] for branch in branches} != set(states)):
+            raise ValueError('INCOMPLETE_CHILD_BRANCH_RECORDS')
+        for bid, state in states.items():
+            if (state.get('visit_state') != 'VISITED' or not state.get('exploration_complete')
+                    or state.get('marker_state') != 'VISITED' or state.get('marker_id') is None):
+                raise ValueError('CHILD_BRANCH_NOT_VISITED')
+            if state.get('visited_from_opposite_side'):
+                peer, other = state.get('opposite_entry_of') or (None, None)
+                source = self.junctions.get(peer, (None, {}))[1].get(other, {})
+                if (not source.get('exploration_complete') or source.get('visited_from_opposite_side')
+                        or (peer, other) == (child_id, bid)):
+                    raise ValueError('UNCONFIRMED_CYCLE_ENTRY')
+            else:
+                history = self.backtracking_history.get((bid, state.get('recovery_session_id')))
+                if history is None or history.junction_id != child_id or history.initial_boundary_report is None:
+                    raise ValueError('CHILD_BOUNDARY_REPORT_PENDING')
 
     def validate_restored_descent(self, current_junction_id):
         parent_id = self.root_junction_id

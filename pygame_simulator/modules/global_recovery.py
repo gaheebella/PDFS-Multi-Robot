@@ -91,7 +91,7 @@ class GlobalRecovery:
             for branch_id, state in branches.items():
                 guards = set(state.get('initial_shepherd_ids', ())) | set(state.get('backtrack_shepherd_ids', ()))
                 boundaries = set(state.get('initial_boundary_ids', ())) | set(state.get('static_boundary_ids', ()))
-                marker = state.get('marker_id')
+                marker = None if state.get('marker_released') else state.get('marker_id')
                 known.update(guards | boundaries)
                 group = groups.setdefault((junction_id, branch_id), set())
                 if marker is not None:
